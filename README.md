@@ -1,27 +1,15 @@
 # Muninn
 
-An MCP server fronting a plain-markdown vault for durable, multi-tenant
-agent memory. One server process serves many agents concurrently; each tool call
-carries its own scope (agent, user, …) so files are namespaced on disk while a
-human can still browse and hand-edit the vault directly with any editor (Obsidian
-works well for it). The name comes from Muninn, Odin's raven "memory" — twin
-to Huginn, "thought" — a fitting name for a long-term memory server.
+An MCP server fronting a plain-markdown vault for durable, multi-tenant agent memory. One server process serves many agents concurrently; each tool call carries its own scope (agent, user, …) so files are namespaced on disk while a human can still browse and hand-edit the vault directly with any editor (Obsidian works well for it). The name comes from Muninn, Odin's raven "memory" — twin to Huginn, "thought" — a fitting name for a long-term memory server.
 
-> **Status: released.** The current capability specs live under
-> [`openspec/specs/`](openspec/specs/); proposed and archived changes live under
-> [`openspec/changes/`](openspec/changes/).
+> **Status: released.** The current capability specs live under [`openspec/specs/`](openspec/specs/); proposed and archived changes live under [`openspec/changes/`](openspec/changes/).
 
 ## What it does
 
-- Exposes a small, generic tool surface (nine tools — see [Tools](#tools)).
-- Speaks the official MCP protocol over both **HTTP** (default, `127.0.0.1:8000`)
-  and **stdio** via the [`rmcp`](https://crates.io/crates/rmcp) SDK.
-- Namespaces each agent's files with a configurable VFS suffix scheme and
-  enforces a single server-wide policy across two regions (inside / outside the
-  agents folder).
-- Writes atomically (temp-file + fsync + rename), prevents path traversal, honours
-  `.ignore`/`.gitignore`/`.obsidianignore` (nested, per-directory) and hidden-file
-  filters, and keeps all logs on stderr.
+- Exposes a small, generic tool surface (thirteen tools — see [Tools](#tools)).
+- Speaks the official MCP protocol over both **HTTP** (default, `127.0.0.1:8000`) and **stdio** via the [`rmcp`](https://crates.io/crates/rmcp) SDK.
+- Namespaces each agent's files with a configurable VFS suffix scheme and enforces a single server-wide policy across two regions (inside / outside the agents folder).
+- Writes atomically (temp-file + fsync + rename), prevents path traversal, honours `.ignore`/`.gitignore`/`.obsidianignore` (nested, per-directory) and hidden-file filters, and keeps all logs on stderr.
 
 See [`docs/security.md`](docs/security.md) for the trust model.
 
@@ -32,30 +20,21 @@ cargo install muninn            # from crates.io (once published)
 cargo install --path .            # from a checkout
 ```
 
-Pre-built release binaries for `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`,
-and `x86_64-pc-windows-msvc` are attached to each tagged release.
+Pre-built release binaries for `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, and `x86_64-pc-windows-msvc` are attached to each tagged release.
 
 ## Container image
 
-A minimal multi-arch image (`linux/amd64`, `linux/arm64`) is published to the
-GitHub Container Registry on every tagged release. It is a statically linked
-binary on `scratch` (no shell or OS userland) running as a non-root user.
+A minimal multi-arch image (`linux/amd64`, `linux/arm64`) is published to the GitHub Container Registry on every tagged release. It is a statically linked binary on `scratch` (no shell or OS userland) running as a non-root user.
 
 ```sh
 docker pull ghcr.io/progamesigner/muninn:latest
 ```
 
-Tags per release: `:<version>` (e.g. `:0.1.0`), the moving `:latest`, and an
-immutable `:sha-<gitsha>`.
+Tags per release: `:<version>` (e.g. `:0.1.0`), the moving `:latest`, and an immutable `:sha-<gitsha>`.
 
-The published image is built with the [tantivy recall backend](#recall) and
-defaults `MUNINN_RECALL_BACKEND=tantivy`, so BM25 recall works out of the box;
-set `MUNINN_RECALL_BACKEND=simple` (or `off`) to opt out. The lightweight
-`simple` backend is not published as an image — build it from source
-(`cargo build`) or use a [release binary](#install).
+The published image is built with the [tantivy recall backend](#recall) and defaults `MUNINN_RECALL_BACKEND=tantivy`, so BM25 recall works out of the box; set `MUNINN_RECALL_BACKEND=simple` (or `off`) to opt out. The lightweight `simple` backend is not published as an image — build it from source (`cargo build`) or use a [release binary](#install).
 
-Run it with a vault mounted at `/vault` (the image sets `MUNINN_ROOT_DIR=/vault`
-and binds the HTTP transport to `0.0.0.0:8000`):
+Run it with a vault mounted at `/vault` (the image sets `MUNINN_ROOT_DIR=/vault` and binds the HTTP transport to `0.0.0.0:8000`):
 
 ```sh
 # The mounted vault must be writable by the image's non-root UID (65532).
@@ -65,14 +44,9 @@ docker run --rm -p 8000:8000 \
   ghcr.io/progamesigner/muninn:latest
 ```
 
-Set `MUNINN_HTTP_BEARER` for any deployment reachable off-host — the endpoint
-is otherwise unauthenticated (a startup `WARN` is logged). Override any
-[configuration variable](#configuration) with `-e`.
+Set `MUNINN_HTTP_BEARER` for any deployment reachable off-host — the endpoint is otherwise unauthenticated (a startup `WARN` is logged). Override any [configuration variable](#configuration) with `-e`.
 
-**Per-tenant scoped tokens.** When one server is shared by several agents, mount
-a tokens file and set `MUNINN_HTTP_TOKENS_FILE` so each client's bearer is
-confined to its own scopes (see [docs/security.md](docs/security.md) for the
-grant model):
+**Per-tenant scoped tokens.** When one server is shared by several agents, mount a tokens file and set `MUNINN_HTTP_TOKENS_FILE` so each client's bearer is confined to its own scopes (see [docs/security.md](docs/security.md) for the grant model):
 
 ```sh
 # tokens.json: { "tokens": [ { "token": "…", "scopes": { "agent": "jarvis", "user": "*" } } ] }
@@ -83,12 +57,7 @@ docker run --rm -p 8000:8000 \
   ghcr.io/progamesigner/muninn:latest
 ```
 
-**Reachable by hostname (Kubernetes, ingress).** The http transport applies
-DNS-rebinding protection and, by default, only accepts the loopback hosts
-`localhost`, `127.0.0.1`, and `::1` in the inbound `Host` header. When clients
-reach the server through a Kubernetes Service DNS name or an ingress hostname,
-set `MUNINN_HTTP_ALLOWED_HOSTS` to those hostnames or every request is
-rejected with `403`:
+**Reachable by hostname (Kubernetes, ingress).** The http transport applies DNS-rebinding protection and, by default, only accepts the loopback hosts `localhost`, `127.0.0.1`, and `::1` in the inbound `Host` header. When clients reach the server through a Kubernetes Service DNS name or an ingress hostname, set `MUNINN_HTTP_ALLOWED_HOSTS` to those hostnames or every request is rejected with `403`:
 
 ```sh
 docker run --rm -p 8000:8000 \
@@ -98,16 +67,9 @@ docker run --rm -p 8000:8000 \
   ghcr.io/progamesigner/muninn:latest
 ```
 
-A bare hostname matches any port; add `:port` to pin one. The single value `*`
-disables `Host` validation entirely — only appropriate when an upstream proxy or
-ingress already enforces `Host` trust.
+A bare hostname matches any port; add `:port` to pin one. The single value `*` disables `Host` validation entirely — only appropriate when an upstream proxy or ingress already enforces `Host` trust.
 
-**Health checks.** The image has no shell, so it cannot carry a Docker
-`HEALTHCHECK`. Probe the HTTP routes from your orchestrator instead. There are
-two: `GET /healthz` (liveness — succeeds as soon as the process is up, never
-gated on the recall index) and `GET /readyz` (readiness — `503` until the recall
-index has finished its eager build, `200` thereafter, or immediately when recall
-is disabled). Both are reachable without a bearer token.
+**Health checks.** The image has no shell, so it cannot carry a Docker `HEALTHCHECK`. Probe the HTTP routes from your orchestrator instead. There are two: `GET /healthz` (liveness — succeeds as soon as the process is up, never gated on the recall index) and `GET /readyz` (readiness — `503` until the recall index has finished its eager build, `200` thereafter, or immediately when recall is disabled). Both are reachable without a bearer token.
 
 ```yaml
 # Kubernetes — the kubelet probes over HTTP, nothing runs inside the container.
@@ -125,12 +87,9 @@ startupProbe:
   periodSeconds: 5
 ```
 
-A Docker Compose `healthcheck:` runs its command *inside* the container and so
-cannot work against this image (no shell, no `wget`/`curl`). Probe `/healthz`
-from outside instead — the orchestrator, a sidecar, or an external monitor.
+A Docker Compose `healthcheck:` runs its command *inside* the container and so cannot work against this image (no shell, no `wget`/`curl`). Probe `/healthz` from outside instead — the orchestrator, a sidecar, or an external monitor.
 
-Every published image carries the full set of dynamic OCI labels
-(`org.opencontainers.image.{created,revision,version,title,description,source,url,authors,documentation,vendor}`):
+Every published image carries the full set of dynamic OCI labels (`org.opencontainers.image.{created,revision,version,title,description,source,url,authors,documentation,vendor}`):
 
 ```sh
 docker inspect ghcr.io/progamesigner/muninn:latest -f '{{json .Config.Labels}}'
@@ -148,9 +107,7 @@ MUNINN_ROOT_DIR=/path/to/vault muninn --print-config
 
 ## Configuration
 
-Everything is configured through environment variables. Every CLI flag mirrors —
-and overrides — the matching variable (`--root-dir`, `--policy`, `--http-bind`, …).
-`MUNINN_ROOT_DIR` is the only required variable; all others have defaults.
+Everything is configured through environment variables. Every CLI flag mirrors — and overrides — the matching variable (`--root-dir`, `--policy`, `--http-bind`, …). `MUNINN_ROOT_DIR` is the only required variable; all others have defaults.
 
 | Variable | Default | Description |
 |---|---|---|
@@ -182,18 +139,13 @@ and overrides — the matching variable (`--root-dir`, `--policy`, `--http-bind`
 
 ### VFS scheme
 
-The scheme defines how scope keys are spelled into directory segments and
-filename stems. With the default `<agent>.<user>` scheme and caller
-`{agent: "jarvis", user: "tony"}`, the virtual path `Agents/tasks/plan.md`
-resolves to:
+The scheme defines how scope keys are spelled into directory segments and filename stems. With the default `<agent>.<user>` scheme and caller `{agent: "jarvis", user: "tony"}`, the virtual path `Agents/tasks/plan.md` resolves to:
 
 ```
 <root>/Agents/jarvis.tony/tasks/plan.jarvis.tony.md
 ```
 
-The scope appears both as the per-scope directory and as a suffix on the file
-stem, so a human opening the vault in any editor can immediately see whose file is
-whose, and another scope's file is structurally unaddressable.
+The scope appears both as the per-scope directory and as a suffix on the file stem, so a human opening the vault in any editor can immediately see whose file is whose, and another scope's file is structurally unaddressable.
 
 ### Worked layouts
 
@@ -210,9 +162,7 @@ vault/
 └── Actions/release.md            ← human-owned region (shared, no suffix)
 ```
 
-**Vault root as agents folder** (`MUNINN_AGENTS_DIR=.`): the whole vault is the
-agents folder, there is no "outside" region, and wrapper tools resolve to
-`PERSONA.jarvis.tony.md` at the vault root.
+**Vault root as agents folder** (`MUNINN_AGENTS_DIR=.`): the whole vault is the agents folder, there is no "outside" region, and core root files resolve to `PERSONA.jarvis.tony.md` at the vault root.
 
 ## Tools
 
@@ -221,139 +171,63 @@ agents folder, there is no "outside" region, and wrapper tools resolve to
 | `list_memory_notes` | Paginated listing of virtual paths visible to the scope (`limit` default 200, max 1000; opaque `cursor`; optional `path_prefix`, relative to the agents folder or to the vault root). |
 | `read_memory_note` | Read a note by virtual path. Optional `include_version: true` adds an opaque version of the full stored snapshot, composing with line ranges and backlinks. Default responses are unchanged. |
 | `read_memory_notes` | Read 1–20 notes in one call. Returns one `notes` entry per requested path, in request order: `{ path, content }` on success or `{ path, error: { code, message } }` on failure. Per-path semantics match `read_memory_note`; a per-path failure never fails the call (only malformed arguments do). |
-| `write_memory_note` | Atomic full-file write; returns the byte count. With `append: true`, `content` is appended verbatim instead (exact bytes, no separator; a missing note is created), serialised under the per-target lock; the byte count is the note's total size after the write. |
-| `edit_memory_note` | Atomic search/replace; the search string must occur exactly once in the note as `read_memory_note` returns it, links included. |
-| `delete_memory_note` | Delete a single file, then remove the folders it left empty (see `MUNINN_PRUNE_EMPTY_DIRS`). |
-| `rename_memory_note` | Move a note from `path` to `new_path`, rewriting every visible incoming link (aliases, headings, and embeds preserved) and the note's own self-references to resolve to the new location. The destination must not already exist (`destination_exists`); all preconditions are validated before the first write. |
+| `write_memory_note` | Atomic full-file write (or verbatim append with `append: true`); returns the byte count. Optional `expected_version` / `expected_absent: true` enables CAS writes and returns `{ bytes_written, version }` (required for `AGENTS.md`). |
+| `write_memory_notes` | Write 1–20 notes in one call, validated all-or-nothing before writes; supports cross-links within the batch and core root files except `AGENTS.md`. |
+| `edit_memory_note` | Atomic search/replace; the search string must occur exactly once in the note as `read_memory_note` returns it, links included. Optional `expected_version` enables CAS edits (required for `AGENTS.md`). |
+| `delete_memory_note` | Delete a single file, then remove the folders it left empty (see `MUNINN_PRUNE_EMPTY_DIRS`). Core root files cannot be deleted. |
+| `rename_memory_note` | Move a note from `path` to `new_path`, rewriting every visible incoming link (aliases, headings, and embeds preserved) and the note's own self-references to resolve to the new location. The destination must not already exist (`destination_exists`); core root files cannot be moved. |
 | `read_note_properties` | Read a note's frontmatter properties as a JSON object in `{ properties }`. Absent, unterminated, or malformed frontmatter yields an empty object — never an error. Read gating matches `read_memory_note`; root core files are readable. |
-| `update_note_properties` | Merge a JSON object into a note's frontmatter atomically under the per-target lock: each key is upserted with its JSON value, an explicit `null` deletes a key, and the body stays byte-identical. The block is created when absent, removed when the merge empties it, and re-serialized in normalized form (sorted keys; comments not preserved); a leading fence that is not valid YAML is refused with `invalid_argument`. The note must exist; write gating matches the generic write tools (root core files stay wrapper-only). Returns the full post-update `{ properties }`. |
-| `load_session_context` | Render the scope's session-context (see [Session context](#session-context)); returns `{ rendered, missing }`. |
-| `evolve_core_persona` | Atomically replace foundational files (`persona`/`prompt`/`rules`/`user`/`memory`) via the required `updates` array of 1–5 `{ which, content }` entries (no duplicate `which`); a single-file update is a one-element array. Validated as a unit before any write; the response always carries `results`, one `{ which, bytes_written }` entry per update. Enforces line caps: `USER.md` ≤ 100, `MEMORY.md` ≤ 200. |
-| `update_agents_file` | Conditional atomic replacement of the scoped collaboration brief `AGENTS.md` (200 lines, 65536 UTF-8 bytes). Supply `expected_version` from a versioned read or `expected_absent: true` for creation; returns `{ bytes_written, version }`. Mismatches return structured `conflict` without changing the file. |
-| `update_task_heartbeat` | Atomic write to `HEARTBEAT.md`. |
+| `update_note_properties` | Merge a JSON object into a note's frontmatter atomically under the per-target lock: each key is upserted with its JSON value, an explicit `null` deletes a key, and the body stays byte-identical. Supported on core root files too (enforcing line/byte caps, and requiring `expected_version` for `AGENTS.md`). Returns the full post-update `{ properties }` (plus `version` on CAS updates). |
+| `load_session_context` | Render the scope's session-context (see [Session context](#session-context)); returns `{ rendered, missing }`. Optional `include_layout: true` appends the layout and conventions document. |
 | `append_diary_entry` | Append a timestamped section to `diary/<YYYY-MM-DD>.md`; a newly created file opens with a `# <YYYY-MM-DD>` H1, and an optional `title` makes the heading `## <HH:MM:SS> — <title>`. |
 | `recall_memory_notes` | Search notes by content within the caller's visible set; returns ranked `{ path, score (0–1), snippets, modified_at }`. `filters` (frontmatter properties) is a required argument — pass `[]` for none. Supply at least one of `query` (full-text), `regex`, a non-empty `filters`, or the `modified_after`/`modified_before` time bounds. Paginated like `list_memory_notes`. Present unless `MUNINN_RECALL_BACKEND=off`. |
 
-Every tool's input schema includes the scope parameters derived from the active
-scheme; introspect them via the standard MCP `tools/list` call.
+Every tool's input schema includes the scope parameters derived from the active scheme; introspect them via the standard MCP `tools/list` call.
 
 ### Recall
 
-`recall_memory_notes` finds notes by content so an agent need not list-and-read to
-locate them. It is backed by an **in-memory** index by default, the way Obsidian
-works — nothing is written to disk; the index is built eagerly at startup, updated
-synchronously on the server's own writes, and reconciled against external edits by
-a filesystem watcher with a stat-diff backstop. The index is disposable: delete
-the process and it rebuilds from the vault. On a large vault that rebuild can be
-expensive enough to matter at restart, which is what
-[`MUNINN_RECALL_INDEX_DIR`](#persistent-recall-index) addresses.
+`recall_memory_notes` finds notes by content so an agent need not list-and-read to locate them. It is backed by an **in-memory** index by default, the way Obsidian works — nothing is written to disk; the index is built eagerly at startup, updated synchronously on the server's own writes, and reconciled against external edits by a filesystem watcher with a stat-diff backstop. The index is disposable: delete the process and it rebuilds from the vault. On a large vault that rebuild can be expensive enough to matter at restart, which is what [`MUNINN_RECALL_INDEX_DIR`](#persistent-recall-index) addresses.
 
-Isolation is **structural**: each scope has its own index plus one shared-region
-index, so a query opens only the caller's index and (policy permitting) the shared
-one — another scope's content is unreachable, not merely filtered.
+Isolation is **structural**: each scope has its own index plus one shared-region index, so a query opens only the caller's index and (policy permitting) the shared one — another scope's content is unreachable, not merely filtered.
 
 Two backends, selected by `MUNINN_RECALL_BACKEND`:
 
-- **`simple`** (default) — case-insensitive substring `query` and `regex`. No
-  ranking beyond match count; frontmatter property `filters` return `unsupported`.
-- **`tantivy`** — BM25-ranked full-text, snippet generation, and frontmatter
-  property `filters` (`eq`, `contains`, `exists`, numeric/lexical comparisons).
-  Requires building with the feature; otherwise the server logs a fallback to
-  `simple`:
+- **`simple`** (default) — case-insensitive substring `query` and `regex`. No ranking beyond match count; frontmatter property `filters` return `unsupported`.
+- **`tantivy`** — BM25-ranked full-text, snippet generation, and frontmatter property `filters` (`eq`, `contains`, `exists`, numeric/lexical comparisons). Requires building with the feature; otherwise the server logs a fallback to `simple`:
 
   ```sh
   cargo build --release --features recall-tantivy
   ```
 
-Cross-index scores are normalized to 0–1 per index before merging. On a large
-vault the eager cold build is gated by `GET /readyz` (see [Container image](#container-image)); a regex-only query is byte-capped and flags truncation in its result.
+Cross-index scores are normalized to 0–1 per index before merging. On a large vault the eager cold build is gated by `GET /readyz` (see [Container image](#container-image)); a regex-only query is byte-capped and flags truncation in its result.
 
-Every hit carries `modified_at` (RFC 3339, UTC), and the optional
-`modified_after`/`modified_before` arguments bound results by modification time.
-Each accepts an RFC 3339 timestamp or a bare `YYYY-MM-DD` date interpreted as
-start of day in `MUNINN_TIMEZONE`, forming a half-open interval
-(`modified_after ≤ mtime < modified_before`). A time bound is a sufficient
-predicate on its own: with no `query`/`regex`/`filters`, hits come straight from
-the in-memory manifest with no content scan, ordered by `modified_at` descending
-with `score: 1.0` and empty snippets — "what did I work on recently?" costs no
-reads. Combined with a content predicate, the bounds filter the hits and score
-ordering stands. The compared time is the filesystem mtime — restores and sync
-tools may carry old timestamps — and the behavior is identical on both backends.
+Every hit carries `modified_at` (RFC 3339, UTC), and the optional `modified_after`/`modified_before` arguments bound results by modification time. Each accepts an RFC 3339 timestamp or a bare `YYYY-MM-DD` date interpreted as start of day in `MUNINN_TIMEZONE`, forming a half-open interval (`modified_after ≤ mtime < modified_before`). A time bound is a sufficient predicate on its own: with no `query`/`regex`/`filters`, hits come straight from the in-memory manifest with no content scan, ordered by `modified_at` descending with `score: 1.0` and empty snippets — "what did I work on recently?" costs no reads. Combined with a content predicate, the bounds filter the hits and score ordering stands. The compared time is the filesystem mtime — restores and sync tools may carry old timestamps — and the behavior is identical on both backends.
 
-Inside the agents folder the root level is **wrapper-only**: the core files
-(`PERSONA.md`, `PROMPT.md`, `RULES.md`, `USER.md`, `MEMORY.md`, `HEARTBEAT.md`, `AGENTS.md`)
-are changed only through their dedicated wrappers.
-`write_memory_note` / `edit_memory_note` / `delete_memory_note` may only target
-paths under a subfolder; a root-level target is rejected with `path_not_permitted`.
-Reads of root files remain allowed.
+Inside the agents folder the root level is **whitelisted**: only the seven core files (`PERSONA.md`, `PROMPT.md`, `RULES.md`, `USER.md`, `MEMORY.md`, `HEARTBEAT.md`, `AGENTS.md`) may be written or edited there via the generic note tools (`write_memory_note`, `write_memory_notes`, `edit_memory_note`, `update_note_properties`), with line/byte caps and CAS enforced automatically. Any other root-level path is rejected with `path_not_permitted`, and core root files cannot be deleted or renamed. Reads of root files remain allowed.
 
 #### Collaboration briefs
 
-`AGENTS.md` holds recent agreements, summaries, and links for one scope. Current
-tasks and progress belong in `HEARTBEAT.md`; detailed knowledge stays in canonical
-notes. The brief is optional and is not included in foundational session context
-or its onboarding missing-file list. Personal command templates live under
-`commands/<name>.md` relative to the agents folder.
+`AGENTS.md` holds recent agreements, summaries, and links for one scope. Current tasks and progress belong in `HEARTBEAT.md`; detailed knowledge stays in canonical notes. The brief is optional and is not included in foundational session context or its onboarding missing-file list. Personal command templates live under `commands/<name>.md` relative to the agents folder.
 
-Read the brief using `read_memory_note` with `include_version: true`, then pass
-that exact version to `update_agents_file` with the complete replacement content.
-For an absent brief, pass `expected_absent: true` instead. Exactly one precondition
-is required. A conflict is an MCP error result with `code: "conflict"`; read again
-before deciding whether to retry. Generic writes, batch writes, edits, frontmatter
-updates, deletes, renames, and incoming-link rewrites cannot change the brief.
-The byte cap applies both before and after wikilink expansion.
+Read the brief using `read_memory_note` with `include_version: true`, then pass that exact version to `write_memory_note`, `edit_memory_note`, or `update_note_properties`. For an absent brief, pass `expected_absent: true` to `write_memory_note` instead. A conflict is an MCP error result with `code: "conflict"`; read again before deciding whether to retry. Batch writes, appends, deletes, renames, and incoming-link rewrites cannot change the brief. The byte cap applies both before and after wikilink expansion.
 
-Versions identify stored bytes (SHA-256), not ordered revisions: identical content
-has an identical version, including after an A-to-B-to-A sequence. Comparison and
-replacement hold an OS advisory lock on a persistent hidden sidecar next to the
-resolved brief (for example `.AGENTS.jarvis.tony.md.cas-lock`). Never delete these
-sidecars while writers may run: replacing a lock inode breaks mutual exclusion.
-They contain no note content. Independent Muninn processes sharing a vault must
-use a filesystem supporting advisory locks and atomic rename; validate those
-semantics on the actual shared mount before deployment. External editors must
-cooperate with the lock to obtain transactional guarantees. Ordinary generic-note
-writes retain their existing last-writer-wins behavior across processes.
+Versions identify stored bytes (SHA-256), not ordered revisions: identical content has an identical version, including after an A-to-B-to-A sequence. Comparison and replacement hold an OS advisory lock on a persistent hidden sidecar next to the resolved brief (for example `.AGENTS.jarvis.tony.md.cas-lock`). Never delete these sidecars while writers may run: replacing a lock inode breaks mutual exclusion. They contain no note content. Independent Muninn processes sharing a vault must use a filesystem supporting advisory locks and atomic rename; validate those semantics on the actual shared mount before deployment. External editors must cooperate with the lock to obtain transactional guarantees. Ordinary generic-note writes retain their existing last-writer-wins behavior across processes.
 
 #### Persistent recall index
 
-Set `MUNINN_RECALL_INDEX_DIR` (tantivy backend only) to keep the indexes on disk
-across restarts. Each region's index is memory-mapped under that directory, and
-every document additionally stores its source file's mtime and size — so opening a
-persisted index also recovers the reconcile manifest, and startup becomes "open the
-index, stat-walk the vault, re-index only what changed while the server was down"
-instead of reading and tokenizing everything. Recall results are identical either
-way; only the time to `GET /readyz` differs.
+Set `MUNINN_RECALL_INDEX_DIR` (tantivy backend only) to keep the indexes on disk across restarts. Each region's index is memory-mapped under that directory, and every document additionally stores its source file's mtime and size — so opening a persisted index also recovers the reconcile manifest, and startup becomes "open the index, stat-walk the vault, re-index only what changed while the server was down" instead of reading and tokenizing everything. Recall results are identical either way; only the time to `GET /readyz` differs.
 
-Unset is the default and behaves exactly as before: memory only, nothing written to
-disk. Rolling back is just unsetting the variable — nothing on disk is needed to
-start in memory-only mode, and a leftover index directory is inert.
+Unset is the default and behaves exactly as before: memory only, nothing written to disk. Rolling back is just unsetting the variable — nothing on disk is needed to start in memory-only mode, and a leftover index directory is inert.
 
-The layout is `<index_dir>/<fingerprint>/<region>/`, where the fingerprint covers
-the index format version plus the configuration that shapes what gets ingested
-(`MUNINN_VFS_SCHEME`, `MUNINN_AGENTS_DIR`, and the visibility settings). Change any
-of those, or upgrade to a server with a newer index format, and the old fingerprint
-directory is deleted and the index rebuilt — a persisted index is never read under
-a configuration it was not built for. The same fallback covers damage: an index
-that cannot be opened, or whose schema does not match, is wiped and rebuilt with a
-`WARN`. The process does not exit, and it never serves results from a foreign or
-half-read index.
+The layout is `<index_dir>/<fingerprint>/<region>/`, where the fingerprint covers the index format version plus the configuration that shapes what gets ingested (`MUNINN_VFS_SCHEME`, `MUNINN_AGENTS_DIR`, and the visibility settings). Change any of those, or upgrade to a server with a newer index format, and the old fingerprint directory is deleted and the index rebuilt — a persisted index is never read under a configuration it was not built for. The same fallback covers damage: an index that cannot be opened, or whose schema does not match, is wiped and rebuilt with a `WARN`. The process does not exit, and it never serves results from a foreign or half-read index.
 
 Operational constraints:
 
-- **One writer per directory.** tantivy takes a writer lock per index, so two
-  server processes must not share one index directory. Give each replica its own.
-- **Absolute, and outside the vault root.** The vault watcher watches the root
-  recursively; index writes inside it would mark the engine dirty on every commit.
-  A path inside the vault fails startup with a message naming both variables.
-- **Disk sizing.** Budget roughly the size of the vault's indexable text, plus
-  headroom for segment merges — 2–3× the text size is a safe starting point for a
-  volume. Stale fingerprint directories are pruned at startup, so disk use does not
-  accumulate across upgrades or configuration changes.
+- **One writer per directory.** tantivy takes a writer lock per index, so two server processes must not share one index directory. Give each replica its own.
+- **Absolute, and outside the vault root.** The vault watcher watches the root recursively; index writes inside it would mark the engine dirty on every commit. A path inside the vault fails startup with a message naming both variables.
+- **Disk sizing.** Budget roughly the size of the vault's indexable text, plus headroom for segment merges — 2–3× the text size is a safe starting point for a volume. Stale fingerprint directories are pruned at startup, so disk use does not accumulate across upgrades or configuration changes.
 
-In Kubernetes an `emptyDir` is usually the right volume: it survives the container
-restarts a liveness kill causes (the case where a slow cold build hurts most) and
-is discarded when the pod is rescheduled, which pays one full rebuild — correct by
-construction, since a fresh pod may land on a different node.
+In Kubernetes an `emptyDir` is usually the right volume: it survives the container restarts a liveness kill causes (the case where a slow cold build hurts most) and is discarded when the pod is rescheduled, which pays one full rebuild — correct by construction, since a fresh pod may land on a different node.
 
 ```yaml
 volumes:
@@ -369,74 +243,42 @@ containers:
       - { name: recall-index, mountPath: /var/lib/muninn/index }
 ```
 
-Watch the `recall index ready` log line's `elapsed` field to see the payoff: the
-second start over an unchanged vault should reach ready in a fraction of the cold
-build's time.
+Watch the `recall index ready` log line's `elapsed` field to see the payoff: the second start over an unchanged vault should reach ready in a fraction of the cold build's time.
 
 ### Cross-note links
 
-Notes may reference each other with Obsidian `[[wikilink]]` syntax and relative
-markdown links `[text](path.md)`. Write the **shortest unambiguous note name**
-(`[[rust]]`, or `[[topics/rust]]` when a bare basename is shared by two visible
-notes) — the server resolves it against your visible set (your own scope plus the
-shared region) exactly as Obsidian resolves by basename.
+Notes may reference each other with Obsidian `[[wikilink]]` syntax and relative markdown links `[text](path.md)`. Write the **shortest unambiguous note name** (`[[rust]]`, or `[[topics/rust]]` when a bare basename is shared by two visible notes) — the server resolves it against your visible set (your own scope plus the shared region) exactly as Obsidian resolves by basename.
 
-Links round-trip transparently. On read you only ever see clean shortest names; on
-write a link to your own scoped note is rewritten to its on-disk suffixed form so a
-human browsing the vault in Obsidian can follow it, and a link to a shared note is
-left clean. Aliases (`[[t|alias]]`), headings (`[[t#h]]`), and embeds (`![[t]]`)
-are preserved. A link that does not resolve is left verbatim as a dangling link.
-`edit_memory_note` matches against the clean view too, so a search string may
-start or end inside a link; only the edited range is rewritten on disk.
+Links round-trip transparently. On read you only ever see clean shortest names; on write a link to your own scoped note is rewritten to its on-disk suffixed form so a human browsing the vault in Obsidian can follow it, and a link to a shared note is left clean. Aliases (`[[t|alias]]`), headings (`[[t#h]]`), and embeds (`![[t]]`) are preserved. A link that does not resolve is left verbatim as a dangling link. `edit_memory_note` matches against the clean view too, so a search string may start or end inside a link; only the edited range is rewritten on disk.
 
-Because a suffixed link would expose your scope's existence, a note in the **shared
-region** that links to one of **your own scoped** notes is rejected with
-`write_denied`; link shared notes from shared notes, or scoped notes from scoped
-notes.
+Because a suffixed link would expose your scope's existence, a note in the **shared region** that links to one of **your own scoped** notes is rejected with `write_denied`; link shared notes from shared notes, or scoped notes from scoped notes.
 
 ## Session context
 
-A **session-context template** weaves the five foundational files
-(`PERSONA`/`PROMPT`/`RULES`/`USER`/`MEMORY`) together with operator prose into a
-single rendered bootstrap. It is an ordinary markdown document with `{{…}}`
-placeholders:
+A **session-context template** weaves the five foundational files (`PERSONA`/`PROMPT`/`RULES`/`USER`/`MEMORY`) together with operator prose into a single rendered bootstrap. It is an ordinary markdown document with `{{…}}` placeholders:
 
 - `{{files.persona}}`, `{{files.prompt}}`, `{{files.rules}}`, `{{files.user}}`, `{{files.memory}}` — the foundational file contents (a missing file renders a sentinel)
 - `{{scope.<key>}}` — a scope value (e.g. `{{scope.agent}}`); `<key>` is any scheme placeholder
+- `{{agents_dir}}` and `{{agents_prefix}}` — the configured agents folder name (`.` when the vault root is the agents folder) and its slash-terminated prefix (`Agents/` or empty)
 - `{{scope_directive}}` — the server-generated banner naming the active scope keys
-- `{{onboarding_directive}}` — empty unless foundational files are missing, then a directive to interview the user and commit them via `evolve_core_persona`
+- `{{onboarding_directive}}` — empty unless foundational files are missing, then a directive to interview the user and commit them via `write_memory_notes`
 
 The renderer produces two kinds, each with its own template family:
 
-- **Full context** (`AGENT_SESSION_CONTEXT.md`): orders the sections `PERSONA →
-  RULES → MEMORY → USER → PROMPT`, then the onboarding directive and a pointer to
-  the layout. For the model to pull its full operating context.
-- **Lean bootstrap** (`AGENT_SESSION_BOOTSTRAP.md`): scope banner + `PERSONA` +
-  `RULES` + onboarding directive + pointers to the full context and the layout —
-  small enough to fit a SessionStart byte budget.
+- **Full context** (`AGENT_SESSION_CONTEXT.md`): orders the sections `PERSONA → RULES → MEMORY → USER → PROMPT`, then the onboarding directive and a pointer to the layout. For the model to pull its full operating context.
+- **Lean bootstrap** (`AGENT_SESSION_BOOTSTRAP.md`): scope banner + `RULES` + onboarding directive + pointers to the full context and the layout — small enough to fit a SessionStart byte budget.
 
-The **layout** (vault structure, the core-files-vs-filesystem distinction, the
-path-addressing rule, and the documented line caps) lives in its own
-`AGENT_MEMORY_LAYOUT.md`, served on demand rather than embedded in every render.
-External-tool facts (camera, SSH, etc.) belong in `PROMPT.md`. Operators who
-supply their own templates fully control that prose.
+The **layout** (vault structure, the core-files-vs-filesystem distinction, the path-addressing rule, and the documented line caps) lives in its own `AGENT_MEMORY_LAYOUT.md`, served on demand rather than embedded in every render. External-tool facts (camera, SSH, etc.) belong in `PROMPT.md`. Operators who supply their own templates fully control that prose.
 
-A vault that only wants to add its own rules puts them in
-`AGENT_MEMORY_CONVENTIONS.md` instead. It is resolved the same way (per-scope,
-then `MUNINN_MEMORY_CONVENTIONS_FILE`, with no compiled-in default) and appended
-after whichever layout won, so the vault keeps the server's default layout as it
-changes. A blank conventions file adds nothing.
+A vault that only wants to add its own rules puts them in `AGENT_MEMORY_CONVENTIONS.md` instead. It is resolved the same way (per-scope, then `MUNINN_MEMORY_CONVENTIONS_FILE`, with no compiled-in default) and appended after whichever layout won, so the vault keeps the server's default layout as it changes. A blank conventions file adds nothing.
 
-Each template is resolved per request, first hit wins (the bootstrap and layout
-follow the same layering with their own filenames and env vars):
+Each template is resolved per request, first hit wins (the bootstrap and layout follow the same layering with their own filenames and env vars):
 
 1. a per-scope file inside the agents folder (suffix-resolved like any scoped file)
 2. the global file at `MUNINN_SESSION_CONTEXT_TEMPLATE_FILE` / `MUNINN_SESSION_BOOTSTRAP_TEMPLATE_FILE` / `MUNINN_MEMORY_LAYOUT_TEMPLATE_FILE`
 3. a compiled-in default
 
-Nothing errors on absence — a fresh vault renders an instructions-only bootstrap.
-Unknown `{{…}}` tokens are left literal. The renders are exposed through MCP
-resources/prompt/tool and plain-HTTP endpoints:
+Nothing errors on absence — a fresh vault renders an instructions-only bootstrap. Unknown `{{…}}` tokens are left literal. The renders are exposed through MCP resources/prompt/tool and plain-HTTP endpoints:
 
 | Surface | Shape | For |
 |---|---|---|
@@ -451,10 +293,7 @@ resources/prompt/tool and plain-HTTP endpoints:
 
 ### `GET /v1/context`, `/v1/bootstrap`, `/v1/layout`
 
-Versioned, stateless, read-only HTTP routes (HTTP transport only). `/v1/context`
-renders the full context, `/v1/bootstrap` the lean bootstrap (the recommended
-SessionStart hook target), and `/v1/layout` the vault-mechanics guidance. Each
-VFS-scheme placeholder is a query parameter; the scope is bound in scheme order:
+Versioned, stateless, read-only HTTP routes (HTTP transport only). `/v1/context` renders the full context, `/v1/bootstrap` the lean bootstrap (the recommended SessionStart hook target), and `/v1/layout` the vault-mechanics guidance. Each VFS-scheme placeholder is a query parameter; the scope is bound in scheme order:
 
 ```sh
 # Lean bootstrap — markdown by default, drop straight into a system prompt.
@@ -468,24 +307,13 @@ curl -H 'Accept: application/json' \
 curl 'http://127.0.0.1:8000/v1/layout?agent=jarvis&user=tony'
 ```
 
-All three share one behavior: missing, empty, or unexpected scope parameters
-return `400` with a `{ "error": … }` body; absent foundational files are never
-errors. They sit behind the same authentication gate as `/mcp` (add
-`-H "Authorization: Bearer <token>"` when `MUNINN_HTTP_BEARER` or
-`MUNINN_HTTP_TOKENS_FILE` is configured); a scoped token requesting a scope
-outside its grant gets `403`. Only the `/healthz` and `/readyz` probes are
-always reachable.
+All three share one behavior: missing, empty, or unexpected scope parameters return `400` with a `{ "error": … }` body; absent foundational files are never errors. They sit behind the same authentication gate as `/mcp` (add `-H "Authorization: Bearer <token>"` when `MUNINN_HTTP_BEARER` or `MUNINN_HTTP_TOKENS_FILE` is configured); a scoped token requesting a scope outside its grant gets `403`. Only the `/healthz` and `/readyz` probes are always reachable.
 
-To bootstrap this context automatically at the start of every session — via a
-Claude Code / Codex `SessionStart` hook, an opencode plugin, or the MCP
-fallback for other clients — see
-[`docs/session-context-hooks.md`](docs/session-context-hooks.md).
+To bootstrap this context automatically at the start of every session — via a Claude Code / Codex `SessionStart` hook, an opencode plugin, or the MCP fallback for other clients — see [`docs/session-context-hooks.md`](docs/session-context-hooks.md).
 
 ## Policies
 
-There are two regions per server: **inside** the agents folder (scoped,
-suffix-applied) and **outside** it (shared, no suffix). One server-wide policy
-governs both:
+There are two regions per server: **inside** the agents folder (scoped, suffix-applied) and **outside** it (shared, no suffix). One server-wide policy governs both:
 
 | Policy | Inside agents folder | Outside agents folder |
 |---|---|---|
@@ -500,21 +328,11 @@ Anything resolving outside the vault root is always denied.
 
 Every MCP client connects over one of the two transports:
 
-- **stdio sidecar** — the client *launches* `muninn` itself, so it owns the
-  process lifecycle. You supply `MUNINN_ROOT_DIR` and `MUNINN_TRANSPORT=stdio`
-  through the client's env block. The binary must be on `PATH` (or give an
-  absolute path).
-- **Local HTTP** — you run `muninn` yourself (HTTP is the default transport, on
-  `127.0.0.1:8000`) and point the client at `http://127.0.0.1:8000/mcp`. Start the
-  server *before* the client connects.
-- **Docker sidecar** — a stdio sidecar that needs no local `muninn` binary: the
-  client launches `docker run -i ... ghcr.io/progamesigner/muninn:latest`, which
-  speaks stdio over the container's stdin/stdout. The image already sets
-  `MUNINN_ROOT_DIR=/vault`, so mount your vault there.
+- **stdio sidecar** — the client *launches* `muninn` itself, so it owns the process lifecycle. You supply `MUNINN_ROOT_DIR` and `MUNINN_TRANSPORT=stdio` through the client's env block. The binary must be on `PATH` (or give an absolute path).
+- **Local HTTP** — you run `muninn` yourself (HTTP is the default transport, on `127.0.0.1:8000`) and point the client at `http://127.0.0.1:8000/mcp`. Start the server *before* the client connects.
+- **Docker sidecar** — a stdio sidecar that needs no local `muninn` binary: the client launches `docker run -i ... ghcr.io/progamesigner/muninn:latest`, which speaks stdio over the container's stdin/stdout. The image already sets `MUNINN_ROOT_DIR=/vault`, so mount your vault there.
 
-The snippets below show all three per client. When `MUNINN_HTTP_BEARER`
-is set, attach `Authorization: Bearer <token>` through whatever header mechanism
-the client exposes (noted inline where relevant).
+The snippets below show all three per client. When `MUNINN_HTTP_BEARER` is set, attach `Authorization: Bearer <token>` through whatever header mechanism the client exposes (noted inline where relevant).
 
 ### Claude Desktop
 
@@ -556,8 +374,7 @@ claude mcp add muninn \
 claude mcp add --transport http muninn http://127.0.0.1:8000/mcp
 ```
 
-Or commit a project-scoped `.mcp.json` (`mcpServers` key; `command`/`env` for
-stdio, `type`/`url` for HTTP):
+Or commit a project-scoped `.mcp.json` (`mcpServers` key; `command`/`env` for stdio, `type`/`url` for HTTP):
 
 ```json
 {
@@ -585,8 +402,7 @@ stdio, `type`/`url` for HTTP):
 
 ### Codex CLI
 
-`~/.codex/config.toml` — each server is a `[mcp_servers.<name>]` table. A `command`
-key makes it a stdio server; a `url` key (no `command`) makes it streamable HTTP:
+`~/.codex/config.toml` — each server is a `[mcp_servers.<name>]` table. A `command` key makes it a stdio server; a `url` key (no `command`) makes it streamable HTTP:
 
 ```toml
 # stdio sidecar
@@ -605,14 +421,11 @@ command = "docker"
 args = ["run", "-i", "--rm", "-e", "MUNINN_TRANSPORT=stdio", "-v", "/path/to/vault:/vault", "ghcr.io/progamesigner/muninn:latest"]
 ```
 
-`codex mcp add muninn -- muninn` is the stdio shortcut; HTTP servers are added
-by editing `config.toml`.
+`codex mcp add muninn -- muninn` is the stdio shortcut; HTTP servers are added by editing `config.toml`.
 
 ### Antigravity CLI
 
-Edit the MCP config at `~/.gemini/antigravity/mcp_config.json` (in the IDE: Agent
-panel → **MCP Servers** → **Manage MCP Servers** → **View raw config**). The
-top-level key is `mcpServers`, and HTTP uses **`serverUrl`** — *not* `url`:
+Edit the MCP config at `~/.gemini/antigravity/mcp_config.json` (in the IDE: Agent panel → **MCP Servers** → **Manage MCP Servers** → **View raw config**). The top-level key is `mcpServers`, and HTTP uses **`serverUrl`** — *not* `url`:
 
 ```json
 {
@@ -639,9 +452,7 @@ top-level key is `mcpServers`, and HTTP uses **`serverUrl`** — *not* `url`:
 
 ### GitHub Copilot
 
-Workspace `.vscode/mcp.json` — Copilot (agent mode) reads VS Code's MCP config.
-The top-level key is **`servers`** (not `mcpServers`) and every entry carries an
-explicit `type`. Optional `inputs` prompt for secrets:
+Workspace `.vscode/mcp.json` — Copilot (agent mode) reads VS Code's MCP config. The top-level key is **`servers`** (not `mcpServers`) and every entry carries an explicit `type`. Optional `inputs` prompt for secrets:
 
 ```json
 {
@@ -677,17 +488,11 @@ Drop the `inputs` block and the `headers` line when no bearer is configured.
 
 ### VS Code
 
-VS Code's native MCP support uses the **same `.vscode/mcp.json` format** shown for
-Copilot above (the `servers` key, `type: stdio` / `type: http`). The only
-difference is *where* it can live: per workspace in `.vscode/mcp.json`, or for all
-workspaces in your user profile — open the latter via the command palette
-(**MCP: Open User Configuration**) rather than editing it by hand.
+VS Code's native MCP support uses the **same `.vscode/mcp.json` format** shown for Copilot above (the `servers` key, `type: stdio` / `type: http`). The only difference is *where* it can live: per workspace in `.vscode/mcp.json`, or for all workspaces in your user profile — open the latter via the command palette (**MCP: Open User Configuration**) rather than editing it by hand.
 
 ### OpenCode
 
-`opencode.json` — servers live under the `mcp` key. OpenCode names the transports
-`local`/`remote`, takes `command` as an **array**, and uses `environment` (not
-`env`):
+`opencode.json` — servers live under the `mcp` key. OpenCode names the transports `local`/`remote`, takes `command` as an **array**, and uses `environment` (not `env`):
 
 ```json
 {
@@ -717,8 +522,7 @@ For a bearer-protected remote, add `"headers": { "Authorization": "Bearer …" }
 
 ### Generic MCP client
 
-Most clients accept the canonical `mcpServers` block — `command`/`env` for a
-stdio sidecar, `url` for Local HTTP:
+Most clients accept the canonical `mcpServers` block — `command`/`env` for a stdio sidecar, `url` for Local HTTP:
 
 ```json
 {
@@ -763,12 +567,7 @@ When `MUNINN_HTTP_BEARER` is set, add `-H "Authorization: Bearer <token>"`.
 
 ## Human-in-the-loop editing
 
-Because the on-disk layout is plain markdown, a human can open the vault in any
-editor — Obsidian is a convenient choice — and hand-edit any `Agents/<scope>/...`
-file directly. The agent will see
-the human's edits as if it had written them itself — this is the supported channel
-for curating or correcting an agent's memory. Creating `plan.jarvis.tony.md` by
-hand makes it appear to the `jarvis.tony` scope as the virtual note `plan.md`.
+Because the on-disk layout is plain markdown, a human can open the vault in any editor — Obsidian is a convenient choice — and hand-edit any `Agents/<scope>/...` file directly. The agent will see the human's edits as if it had written them itself — this is the supported channel for curating or correcting an agent's memory. Creating `plan.jarvis.tony.md` by hand makes it appear to the `jarvis.tony` scope as the virtual note `plan.md`.
 
 ## Development
 

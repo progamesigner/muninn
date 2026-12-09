@@ -9,7 +9,7 @@ This guide wires the `GET /v1/bootstrap` endpoint (see [Session context](../READ
 > - **`/v1/context`** — the **full** context (adds persona, memory, user profile, workflow prompt). What `load_session_context` returns; fetch it when you want everything injected up front.
 > - **`/v1/layout`** — the vault structure and conventions, on demand.
 >
-> Because `RULES.md` is inlined here, it is capped at **40 lines** (enforced on `evolve_core_persona` writes) so the bootstrap stays within the SessionStart budget; `USER.md` (≤ 100) and `MEMORY.md` (≤ 200) are not in the bootstrap.
+> Because `RULES.md` is inlined here, it is capped at **40 lines** (enforced on writes and edits) so the bootstrap stays within the SessionStart budget; `USER.md` (≤ 100) and `MEMORY.md` (≤ 200) are not in the bootstrap.
 
 ## The building block
 
