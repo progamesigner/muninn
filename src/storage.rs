@@ -253,7 +253,7 @@ impl Storage {
         }
     }
 
-    /// Atomically compare and replace a managed brief across Storage instances and
+    /// Atomically compare and replace a note across Storage instances and
     /// processes sharing this vault. The filesystem must support advisory locks.
     /// External editors must cooperate with this lock to serialize their writes.
     pub fn write_conditional(
@@ -262,6 +262,19 @@ impl Storage {
         content: &str,
         expected: ExpectedState<'_>,
     ) -> Result<usize, MuninnError> {
+        self.modify_conditional(physical, expected, |_| Ok(content.to_string()))
+            .map(|(written, _)| written)
+    }
+
+    /// Atomically check `expected` under the per-target OS advisory lock, run `f`
+    /// with the current UTF-8 content (or `None` when absent), and persist the
+    /// result. Returns `(bytes_written, new_version)`.
+    pub fn modify_conditional(
+        &self,
+        physical: &PhysicalPath,
+        expected: ExpectedState<'_>,
+        f: impl FnOnce(Option<String>) -> Result<String, MuninnError>,
+    ) -> Result<(usize, String), MuninnError> {
         self.with_target_lock(physical.as_path(), || {
             self.mkdirs_for(physical)?;
             let target = physical.as_path();
@@ -299,8 +312,18 @@ impl Storage {
             if !matches {
                 return Err(MuninnError::Conflict);
             }
+            let current_text = match current {
+                Some(bytes) => Some(String::from_utf8(bytes).map_err(|_| MuninnError::Io {
+                    kind: std::io::ErrorKind::InvalidData,
+                    context: "reading note (not valid UTF-8)",
+                })?),
+                None => None,
+            };
+            let next = f(current_text)?;
+            let version = content_version(next.as_bytes());
             // `lock` remains held until this closure returns, including the rename.
-            self.write_atomic_locked(physical, content)
+            let written = self.write_atomic_locked(physical, &next)?;
+            Ok((written, version))
         })
     }
 

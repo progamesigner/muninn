@@ -55,8 +55,8 @@ async fn resource_template_and_read_render_context() {
     // Seed a foundational file for jarvis/tony.
     service
         .call_tool(
-            CallToolRequestParams::new("evolve_core_persona").with_arguments(
-                json!({"agent":"jarvis","user":"tony","updates":[{"which":"persona","content":"PERSONA-BODY"}]})
+            CallToolRequestParams::new("write_memory_note").with_arguments(
+                json!({"agent":"jarvis","user":"tony","path":"Agents/PERSONA.md","content":"PERSONA-BODY"})
                     .as_object()
                     .unwrap()
                     .clone(),
@@ -111,8 +111,8 @@ async fn bootstrap_and_layout_resources_render() {
 
     service
         .call_tool(
-            CallToolRequestParams::new("evolve_core_persona").with_arguments(
-                json!({"agent":"jarvis","user":"tony","updates":[{"which":"rules","content":"RULES-BODY"}]})
+            CallToolRequestParams::new("write_memory_note").with_arguments(
+                json!({"agent":"jarvis","user":"tony","path":"Agents/RULES.md","content":"RULES-BODY"})
                     .as_object()
                     .unwrap()
                     .clone(),
@@ -146,7 +146,7 @@ async fn bootstrap_and_layout_resources_render() {
         .unwrap();
     let layout_text = resource_text(&layout);
     assert!(layout_text.contains("# Memory Layout"));
-    assert!(layout_text.contains("ordinary filesystem"));
+    assert!(layout_text.contains("fixed whitelist"));
 
     service.cancel().await.unwrap();
 }
@@ -168,8 +168,7 @@ async fn onboarding_directive_appears_for_a_fresh_scope() {
     // The onboarding directive prompts an interview, then a batch commit.
     assert!(text.contains("Onboarding needed"));
     assert!(text.contains("identity, role, working style, and boundaries"));
-    assert!(text.contains("evolve_core_persona"));
-    assert!(text.contains("`updates` array entry per file"));
+    assert!(text.contains("write_memory_notes"));
 
     service.cancel().await.unwrap();
 }
@@ -181,8 +180,8 @@ async fn prompt_lists_args_and_renders() {
 
     service
         .call_tool(
-            CallToolRequestParams::new("evolve_core_persona").with_arguments(
-                json!({"agent":"jarvis","user":"tony","updates":[{"which":"persona","content":"PROMPT-PERSONA"}]})
+            CallToolRequestParams::new("write_memory_note").with_arguments(
+                json!({"agent":"jarvis","user":"tony","path":"Agents/PERSONA.md","content":"PROMPT-PERSONA"})
                     .as_object()
                     .unwrap()
                     .clone(),

@@ -3,7 +3,7 @@ source: tests/schema_snapshots.rs
 expression: "recall_schema_for(\"<agent>.<user>\")"
 ---
 {
-  "description": "Search memory notes by content within the caller's visible set. Returns ranked hits as { path, score (0-1), snippets, modified_at }. `filters` (frontmatter properties; tantivy backend only) is a required argument — pass `[]` when you have no property filters. Supply at least one of `query` (full-text), `regex`, a non-empty `filters`, or the `modified_after`/`modified_before` time bounds. With time bounds alone, hits are ordered by recency. Paginated like list_memory_notes.",
+  "description": "Search notes by `query`, `regex`, `filters` (required; pass `[]` for none), or `modified_after`/`modified_before`. Returns ranked `{ path, score, snippets, modified_at }`.",
   "input_schema": {
     "additionalProperties": false,
     "properties": {
@@ -13,24 +13,24 @@ expression: "recall_schema_for(\"<agent>.<user>\")"
         "type": "string"
       },
       "cursor": {
-        "description": "Opaque pagination cursor returned by a previous call.",
+        "description": "Opaque pagination cursor from a previous call.",
         "type": [
           "string",
           "null"
         ]
       },
       "filters": {
-        "description": "Frontmatter property filters. Requires the tantivy backend; rejected with\n`unsupported` on the simple backend. An empty array means \"no property\nfilters\" — the same as omitting this argument.",
+        "description": "Frontmatter property filters (tantivy only); pass `[]` for none.",
         "items": {
           "additionalProperties": false,
           "description": "One frontmatter property predicate (tantivy backend only).",
           "properties": {
             "key": {
-              "description": "The frontmatter property key.",
+              "description": "Frontmatter property key.",
               "type": "string"
             },
             "op": {
-              "description": "The comparison: exists, eq, contains, gt, lt, ge, le.",
+              "description": "Comparison: `exists`, `eq`, `contains`, `gt`, `lt`, `ge`, `le`.",
               "enum": [
                 "exists",
                 "eq",
@@ -43,7 +43,7 @@ expression: "recall_schema_for(\"<agent>.<user>\")"
               "type": "string"
             },
             "value": {
-              "description": "The value to compare against (omitted for `exists`).",
+              "description": "Comparison value (omit for `exists`).",
               "type": [
                 "string",
                 "null"
@@ -60,42 +60,42 @@ expression: "recall_schema_for(\"<agent>.<user>\")"
         "type": "array"
       },
       "limit": {
-        "description": "Maximum number of hits to return (default 200, maximum 1000).",
+        "description": "Page size (default 200, max 1000).",
         "type": [
           "integer",
           "null"
         ]
       },
       "modified_after": {
-        "description": "Include only notes modified at or after this time. Accepts an RFC 3339\ntimestamp, or a bare `YYYY-MM-DD` date interpreted as start of day in the\nconfigured `MUNINN_TIMEZONE`. Bounds are half-open\n(`modified_after ≤ mtime < modified_before`) and compare the filesystem\nmtime, which restores and sync tools may have back-dated. Counts as a\nsufficient predicate on its own: with no `query`/`regex`/`filters`, hits\nare ordered by `modified_at` descending with `score: 1.0` and empty\n`snippets`.",
+        "description": "Include notes modified at or after this RFC 3339 timestamp or `YYYY-MM-DD` date.",
         "type": [
           "string",
           "null"
         ]
       },
       "modified_before": {
-        "description": "Include only notes modified strictly before this time. Same accepted\nformats, half-open semantics, and mtime caveat as `modified_after`.",
+        "description": "Include notes modified before this RFC 3339 timestamp or `YYYY-MM-DD` date.",
         "type": [
           "string",
           "null"
         ]
       },
       "path_prefix": {
-        "description": "Optional virtual-path prefix to filter by: relative to the agents folder\n(`topics/rust`) or to the vault root (`Agents/topics/rust`).",
+        "description": "Optional path prefix (`topics/rust` or `Agents/topics/rust`).",
         "type": [
           "string",
           "null"
         ]
       },
       "query": {
-        "description": "Full-text query. On the simple backend this is a case-insensitive\nsubstring match; on the tantivy backend it is BM25-ranked.",
+        "description": "Full-text query (substring on `simple`, BM25 on `tantivy`).",
         "type": [
           "string",
           "null"
         ]
       },
       "regex": {
-        "description": "Regular-expression query matched over note content.",
+        "description": "Regular-expression query over note content.",
         "type": [
           "string",
           "null"

@@ -2317,22 +2317,39 @@ fn write_append_round_trips_links() {
 }
 
 #[test]
-fn write_append_root_core_file_is_rejected() {
+fn write_append_non_whitelisted_root_is_rejected_and_core_append_enforces_cap() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
     assert_code(
         call(
             &tb,
             "write_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":"Agents/MEMORY.md",
+            json!({"agent":"jarvis","user":"tony","path":"Agents/INDEX.md",
                    "content":"x","append":true}),
         ),
         "path_not_permitted",
     );
     assert!(
         !tmp.path()
-            .join("Agents/jarvis.tony/MEMORY.jarvis.tony.md")
+            .join("Agents/jarvis.tony/INDEX.jarvis.tony.md")
             .exists()
+    );
+    // Appending to a capped core file succeeds within cap and fails past cap.
+    call(
+        &tb,
+        "write_memory_note",
+        json!({"agent":"jarvis","user":"tony","path":"Agents/RULES.md",
+               "content":"a\n".repeat(39),"append":true}),
+    )
+    .unwrap();
+    assert_code(
+        call(
+            &tb,
+            "write_memory_note",
+            json!({"agent":"jarvis","user":"tony","path":"Agents/RULES.md",
+                   "content":"b\nc\n","append":true}),
+        ),
+        "invalid_argument",
     );
 }
 
@@ -2528,7 +2545,7 @@ fn batch_write_intra_batch_link_resolution_is_order_independent() {
 }
 
 #[test]
-fn batch_write_reserved_root_entry_rejects_whole_batch() {
+fn batch_write_non_whitelisted_root_entry_rejects_whole_batch() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
     let res = call(
@@ -2537,16 +2554,15 @@ fn batch_write_reserved_root_entry_rejects_whole_batch() {
         json!({"agent":"jarvis","user":"tony","notes":[
             {"path":"Agents/topics/a.md","content":"alpha"},
             {"path":"Agents/topics/b.md","content":"beta"},
-            {"path":"Agents/MEMORY.md","content":"index"},
+            {"path":"Agents/INDEX.md","content":"index"},
         ]}),
     );
-    // The error names the reserved path and the wrapper tool.
     match res {
         Err(e) => {
             assert_eq!(e.code().as_str(), "path_not_permitted");
             let msg = e.to_string();
-            assert!(msg.contains("Agents/MEMORY.md"), "message: {msg}");
-            assert!(msg.contains("evolve_core_persona"), "message: {msg}");
+            assert!(msg.contains("Agents/INDEX.md"), "message: {msg}");
+            assert!(msg.contains("subfolder"), "message: {msg}");
         }
         Ok(r) => panic!("expected error, got: {:?}", r.structured_content),
     }
@@ -2554,7 +2570,7 @@ fn batch_write_reserved_root_entry_rejects_whole_batch() {
     for rel in [
         "Agents/jarvis.tony/topics/a.jarvis.tony.md",
         "Agents/jarvis.tony/topics/b.jarvis.tony.md",
-        "Agents/jarvis.tony/MEMORY.jarvis.tony.md",
+        "Agents/jarvis.tony/INDEX.jarvis.tony.md",
     ] {
         assert!(!tmp.path().join(rel).exists(), "{rel} must not exist");
     }
@@ -2743,7 +2759,8 @@ fn batch_write_error_codes_match_single_write() {
         (Policy::Namespaced, "Agents/topics/.hidden.md", "x"),
         (Policy::Namespaced, "Actions/release.md", "x"),
         (Policy::Readonly, "Agents/topics/n.md", "x"),
-        (Policy::Namespaced, "Agents/HEARTBEAT.md", "x"),
+        (Policy::Namespaced, "Agents/INDEX.md", "x"),
+        (Policy::Namespaced, "Agents/AGENTS.md", "x"),
     ];
     for (policy, path, content) in cases {
         let tmp = TempDir::new().unwrap();
@@ -3040,8 +3057,8 @@ fn properties_read_root_core_file_is_readable() {
     let tb = default_tb(&tmp);
     call(
         &tb,
-        "evolve_core_persona",
-        json!({"agent":"jarvis","user":"tony","updates":[{"which":"persona","content":"soul"}]}),
+        "write_memory_note",
+        json!({"agent":"jarvis","user":"tony","path":"Agents/PERSONA.md","content":"soul"}),
     )
     .unwrap();
     let body = structured(call(
@@ -3186,32 +3203,56 @@ fn properties_update_non_object_json_is_invalid_argument_and_unchanged() {
 }
 
 #[test]
-fn properties_update_root_core_file_is_reserved_naming_wrapper() {
+fn properties_update_root_core_files_allowed_with_caps_and_non_whitelisted_rejected() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
-    for (f, wrapper) in [
-        ("MEMORY.md", "evolve_core_persona"),
-        ("HEARTBEAT.md", "update_task_heartbeat"),
-    ] {
-        let res = call(
+    for f in ["MEMORY.md", "HEARTBEAT.md"] {
+        call(
+            &tb,
+            "write_memory_note",
+            json!({"agent":"jarvis","user":"tony","path":format!("Agents/{f}"),"content":"body\n"}),
+        )
+        .unwrap();
+        let body = structured(call(
             &tb,
             "update_note_properties",
             json!({
                 "agent":"jarvis","user":"tony","path":format!("Agents/{f}"),
                 "properties_json": json!({ "status": "done" }).to_string(),
             }),
-        );
-        match res {
-            Err(e) => {
-                assert_eq!(e.code().as_str(), "path_not_permitted", "for {f}");
-                assert!(
-                    e.to_string().contains(wrapper),
-                    "message should name the wrapper for {f}: {e}"
-                );
-            }
-            Ok(_) => panic!("expected rejection updating root {f}"),
-        }
+        ));
+        assert_eq!(body["properties"], json!({ "status": "done" }));
     }
+    // Non-whitelisted root file is still rejected.
+    assert_code(
+        call(
+            &tb,
+            "update_note_properties",
+            json!({
+                "agent":"jarvis","user":"tony","path":"Agents/INDEX.md",
+                "properties_json": json!({ "status": "done" }).to_string(),
+            }),
+        ),
+        "path_not_permitted",
+    );
+    // Line cap is enforced when frontmatter pushes a core file over its cap.
+    call(
+        &tb,
+        "write_memory_note",
+        json!({"agent":"jarvis","user":"tony","path":"Agents/RULES.md","content":"r\n".repeat(39)}),
+    )
+    .unwrap();
+    assert_code(
+        call(
+            &tb,
+            "update_note_properties",
+            json!({
+                "agent":"jarvis","user":"tony","path":"Agents/RULES.md",
+                "properties_json": json!({ "a": 1, "b": 2 }).to_string(),
+            }),
+        ),
+        "invalid_argument",
+    );
 }
 
 #[test]
@@ -3472,29 +3513,21 @@ fn properties_update_is_immediately_recallable_via_filters() {
     assert_eq!(paths, vec!["Agents/topics/task.md"]);
 }
 
-// --- wrapper-only root files ---
+// --- whitelisted root files ---
 
 #[test]
-fn write_root_core_file_is_rejected_naming_wrapper() {
+fn non_whitelisted_root_files_are_rejected_while_core_files_are_writable() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
-    for f in ["MEMORY.md", "USER.md", "PERSONA.md"] {
-        let res = call(
-            &tb,
-            "write_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":format!("Agents/{f}"),"content":"x"}),
+    for f in ["INDEX.md", "TODO.md", "random.md"] {
+        assert_code(
+            call(
+                &tb,
+                "write_memory_note",
+                json!({"agent":"jarvis","user":"tony","path":format!("Agents/{f}"),"content":"x"}),
+            ),
+            "path_not_permitted",
         );
-        match res {
-            Err(e) => {
-                assert_eq!(e.code().as_str(), "path_not_permitted", "for {f}");
-                assert!(
-                    e.to_string().contains("evolve_core_persona"),
-                    "message should name the wrapper for {f}: {e}"
-                );
-            }
-            Ok(_) => panic!("expected rejection writing root {f}"),
-        }
-        // File was never created.
         assert!(
             !tmp.path()
                 .join(format!(
@@ -3504,49 +3537,56 @@ fn write_root_core_file_is_rejected_naming_wrapper() {
                 .exists()
         );
     }
-}
-
-#[test]
-fn write_root_heartbeat_names_heartbeat_wrapper() {
-    let tmp = TempDir::new().unwrap();
-    let tb = default_tb(&tmp);
-    let res = call(
-        &tb,
-        "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/HEARTBEAT.md","content":"x"}),
-    );
-    match res {
-        Err(e) => {
-            assert_eq!(e.code().as_str(), "path_not_permitted");
-            assert!(e.to_string().contains("update_task_heartbeat"), "got: {e}");
-        }
-        Ok(_) => panic!("expected rejection"),
+    for f in ["MEMORY.md", "USER.md", "PERSONA.md", "HEARTBEAT.md"] {
+        call(
+            &tb,
+            "write_memory_note",
+            json!({"agent":"jarvis","user":"tony","path":format!("Agents/{f}"),"content":"ok"}),
+        )
+        .unwrap();
     }
 }
 
 #[test]
-fn edit_root_core_file_is_rejected_and_unchanged() {
+fn edit_root_core_file_succeeds_and_enforces_line_caps() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
-    // Seed MEMORY.md through the wrapper so a file exists on disk.
     call(
         &tb,
-        "evolve_core_persona",
-        json!({"agent":"jarvis","user":"tony","updates":[{"which":"memory","content":"alpha beta"}]}),
+        "write_memory_note",
+        json!({"agent":"jarvis","user":"tony","path":"Agents/MEMORY.md","content":"alpha beta"}),
+    )
+    .unwrap();
+    call(
+        &tb,
+        "edit_memory_note",
+        json!({"agent":"jarvis","user":"tony","path":"Agents/MEMORY.md","search_string":"beta","replace_string":"BETA"}),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("Agents/jarvis.tony/MEMORY.jarvis.tony.md"))
+            .unwrap(),
+        "alpha BETA"
+    );
+    // Editing RULES.md past its 40-line cap is rejected and leaves the file unchanged.
+    call(
+        &tb,
+        "write_memory_note",
+        json!({"agent":"jarvis","user":"tony","path":"Agents/RULES.md","content":"rule\n"}),
     )
     .unwrap();
     assert_code(
         call(
             &tb,
             "edit_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":"Agents/MEMORY.md","search_string":"beta","replace_string":"BETA"}),
+            json!({"agent":"jarvis","user":"tony","path":"Agents/RULES.md","search_string":"rule","replace_string":"r\n".repeat(41)}),
         ),
-        "path_not_permitted",
+        "invalid_argument",
     );
     assert_eq!(
-        std::fs::read_to_string(tmp.path().join("Agents/jarvis.tony/MEMORY.jarvis.tony.md"))
+        std::fs::read_to_string(tmp.path().join("Agents/jarvis.tony/RULES.jarvis.tony.md"))
             .unwrap(),
-        "alpha beta"
+        "rule\n"
     );
 }
 
@@ -3556,8 +3596,8 @@ fn delete_root_core_file_is_rejected_and_unchanged() {
     let tb = default_tb(&tmp);
     call(
         &tb,
-        "evolve_core_persona",
-        json!({"agent":"jarvis","user":"tony","updates":[{"which":"persona","content":"soul"}]}),
+        "write_memory_note",
+        json!({"agent":"jarvis","user":"tony","path":"Agents/PERSONA.md","content":"soul"}),
     )
     .unwrap();
     assert_code(
@@ -3625,24 +3665,38 @@ fn outside_region_policy_behavior_is_unaffected_by_root_rule() {
 fn load_session_context_all_present() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
-    for which in ["persona", "prompt", "rules", "user", "memory"] {
-        call(
-            &tb,
-            "evolve_core_persona",
-            json!({"agent":"jarvis","user":"tony","updates":[{"which":which,"content":format!("BODY-{which}")}]}),
-        )
-        .unwrap();
-    }
+    call(
+        &tb,
+        "write_memory_notes",
+        json!({"agent":"jarvis","user":"tony","notes":[
+            {"path":"Agents/PERSONA.md","content":"BODY-persona"},
+            {"path":"Agents/PROMPT.md","content":"BODY-prompt"},
+            {"path":"Agents/RULES.md","content":"BODY-rules"},
+            {"path":"Agents/USER.md","content":"BODY-user"},
+            {"path":"Agents/MEMORY.md","content":"BODY-memory"},
+        ]}),
+    )
+    .unwrap();
     let body = structured(call(
         &tb,
         "load_session_context",
         json!({"agent":"jarvis","user":"tony"}),
     ));
     let rendered = body["rendered"].as_str().unwrap();
-    // Each foundational file's contents are woven into the rendered output.
     assert!(rendered.contains("BODY-persona"));
     assert!(rendered.contains("BODY-memory"));
+    assert!(!rendered.contains("# Memory Layout"));
     assert_eq!(body["missing"].as_array().unwrap().len(), 0);
+
+    // Optional `include_layout: true` appends the layout document.
+    let with_layout = structured(call(
+        &tb,
+        "load_session_context",
+        json!({"agent":"jarvis","user":"tony","include_layout":true}),
+    ));
+    let rendered_with_layout = with_layout["rendered"].as_str().unwrap();
+    assert!(rendered_with_layout.contains("BODY-persona"));
+    assert!(rendered_with_layout.contains("# Memory Layout"));
 }
 
 #[test]
@@ -3651,14 +3705,11 @@ fn load_session_context_some_missing() {
     let tb = default_tb(&tmp);
     call(
         &tb,
-        "evolve_core_persona",
-        json!({"agent":"jarvis","user":"tony","updates":[{"which":"persona","content":"p"}]}),
-    )
-    .unwrap();
-    call(
-        &tb,
-        "evolve_core_persona",
-        json!({"agent":"jarvis","user":"tony","updates":[{"which":"rules","content":"r"}]}),
+        "write_memory_notes",
+        json!({"agent":"jarvis","user":"tony","notes":[
+            {"path":"Agents/PERSONA.md","content":"p"},
+            {"path":"Agents/RULES.md","content":"r"},
+        ]}),
     )
     .unwrap();
     let body = structured(call(
@@ -3705,259 +3756,93 @@ fn load_session_context_rejects_extra_args() {
     );
 }
 
-// --- evolve_core_persona ---
+// --- core foundational files via generic writes ---
 
 #[test]
-fn evolve_writes_each_foundational_file() {
+fn core_root_writes_each_foundational_file_and_heartbeat() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
-    for (which, file) in [
-        ("persona", "PERSONA.md"),
-        ("prompt", "PROMPT.md"),
-        ("rules", "RULES.md"),
-        ("user", "USER.md"),
-        ("memory", "MEMORY.md"),
+    for file in [
+        "PERSONA.md",
+        "PROMPT.md",
+        "RULES.md",
+        "USER.md",
+        "MEMORY.md",
+        "HEARTBEAT.md",
     ] {
         call(
             &tb,
-            "evolve_core_persona",
-            json!({"agent":"jarvis","user":"tony","updates":[{"which":which,"content":which}]}),
+            "write_memory_note",
+            json!({"agent":"jarvis","user":"tony","path":format!("Agents/{file}"),"content":file}),
         )
         .unwrap();
         let physical = tmp.path().join(format!(
             "Agents/jarvis.tony/{}",
             file.replace(".md", ".jarvis.tony.md")
         ));
-        assert_eq!(std::fs::read_to_string(physical).unwrap(), which);
+        assert_eq!(std::fs::read_to_string(physical).unwrap(), file);
     }
 }
 
 #[test]
-fn evolve_invalid_which_is_rejected() {
-    let tmp = TempDir::new().unwrap();
-    let tb = default_tb(&tmp);
-    assert_code(
-        call(
-            &tb,
-            "evolve_core_persona",
-            json!({"agent":"jarvis","user":"tony","updates":[{"which":"bogus","content":"x"}]}),
-        ),
-        "invalid_argument",
-    );
-}
-
-#[test]
-fn evolve_rejects_path_arg() {
-    let tmp = TempDir::new().unwrap();
-    let tb = default_tb(&tmp);
-    assert_code(
-        call(
-            &tb,
-            "evolve_core_persona",
-            json!({"agent":"jarvis","user":"tony","updates":[{"which":"persona","content":"x"}],"path":"y"}),
-        ),
-        "invalid_argument",
-    );
-}
-
-#[test]
-fn evolve_under_readonly_is_denied() {
+fn core_root_under_readonly_is_denied() {
     let tmp = TempDir::new().unwrap();
     let tb = toolbox(&tmp, "Agents", "<agent>.<user>", Policy::Readonly);
     assert_code(
         call(
             &tb,
-            "evolve_core_persona",
-            json!({"agent":"jarvis","user":"tony","updates":[{"which":"persona","content":"x"}]}),
+            "write_memory_note",
+            json!({"agent":"jarvis","user":"tony","path":"Agents/PERSONA.md","content":"x"}),
         ),
         "write_denied",
     );
 }
 
 #[test]
-fn evolve_user_within_cap_succeeds() {
+fn core_root_line_caps_are_enforced_and_unchanged_on_error() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
-    let content = "line\n".repeat(100);
-    call(
-        &tb,
-        "evolve_core_persona",
-        json!({"agent":"jarvis","user":"tony","updates":[{"which":"user","content":content}]}),
-    )
-    .unwrap();
-}
-
-#[test]
-fn evolve_user_over_cap_is_rejected_and_unchanged() {
-    let tmp = TempDir::new().unwrap();
-    let tb = default_tb(&tmp);
-    let content = "line\n".repeat(101);
-    assert_code(
+    for (file, cap) in [("RULES.md", 40), ("USER.md", 100), ("MEMORY.md", 200)] {
+        let within = "line\n".repeat(cap);
         call(
             &tb,
-            "evolve_core_persona",
-            json!({"agent":"jarvis","user":"tony","updates":[{"which":"user","content":content}]}),
-        ),
-        "invalid_argument",
-    );
-    assert!(
-        !tmp.path()
-            .join("Agents/jarvis.tony/USER.jarvis.tony.md")
-            .exists()
-    );
-}
-
-#[test]
-fn evolve_memory_within_cap_succeeds() {
-    let tmp = TempDir::new().unwrap();
-    let tb = default_tb(&tmp);
-    let content = "line\n".repeat(200);
-    call(
-        &tb,
-        "evolve_core_persona",
-        json!({"agent":"jarvis","user":"tony","updates":[{"which":"memory","content":content}]}),
-    )
-    .unwrap();
-}
-
-#[test]
-fn evolve_memory_over_cap_is_rejected_and_unchanged() {
-    let tmp = TempDir::new().unwrap();
-    let tb = default_tb(&tmp);
-    let content = "line\n".repeat(201);
-    assert_code(
-        call(
+            "write_memory_note",
+            json!({"agent":"jarvis","user":"tony","path":format!("Agents/{file}"),"content":within}),
+        )
+        .unwrap();
+        let over = "line\n".repeat(cap + 1);
+        let err = call(
             &tb,
-            "evolve_core_persona",
-            json!({"agent":"jarvis","user":"tony","updates":[{"which":"memory","content":content}]}),
-        ),
-        "invalid_argument",
-    );
-    assert!(
-        !tmp.path()
-            .join("Agents/jarvis.tony/MEMORY.jarvis.tony.md")
-            .exists()
-    );
-}
-
-#[test]
-fn evolve_rules_within_cap_succeeds() {
-    let tmp = TempDir::new().unwrap();
-    let tb = default_tb(&tmp);
-    let content = "line\n".repeat(40);
-    call(
-        &tb,
-        "evolve_core_persona",
-        json!({"agent":"jarvis","user":"tony","updates":[{"which":"rules","content":content}]}),
-    )
-    .unwrap();
-}
-
-#[test]
-fn evolve_rules_over_cap_is_rejected_and_unchanged() {
-    let tmp = TempDir::new().unwrap();
-    let tb = default_tb(&tmp);
-    let content = "line\n".repeat(41);
-    let res = call(
-        &tb,
-        "evolve_core_persona",
-        json!({"agent":"jarvis","user":"tony","updates":[{"which":"rules","content":content}]}),
-    );
-    match res {
-        Err(e) => {
-            assert_eq!(e.code().as_str(), "invalid_argument");
-            assert!(e.to_string().contains("40"), "message: {e}");
-        }
-        Ok(r) => panic!("expected error, got: {:?}", r.structured_content),
+            "write_memory_note",
+            json!({"agent":"jarvis","user":"tony","path":format!("Agents/{file}"),"content":over}),
+        )
+        .unwrap_err();
+        assert_eq!(err.code().as_str(), "invalid_argument");
+        assert!(err.to_string().contains(&cap.to_string()), "got: {err}");
+        let physical = tmp.path().join(format!(
+            "Agents/jarvis.tony/{}",
+            file.replace(".md", ".jarvis.tony.md")
+        ));
+        assert_eq!(std::fs::read_to_string(physical).unwrap(), within);
     }
-    assert!(
-        !tmp.path()
-            .join("Agents/jarvis.tony/RULES.jarvis.tony.md")
-            .exists()
-    );
 }
 
 #[test]
-fn evolve_single_entry_response_is_the_results_array_shape() {
-    let tmp = TempDir::new().unwrap();
-    let tb = default_tb(&tmp);
-    let body = structured(call(
-        &tb,
-        "evolve_core_persona",
-        json!({"agent":"jarvis","user":"tony","updates":[{"which":"persona","content":"soul"}]}),
-    ));
-    // A one-element `updates` array still returns the `results` array shape,
-    // never a bare `{ bytes_written }`.
-    assert_eq!(
-        body,
-        json!({"results": [{"which":"persona","bytes_written": "soul".len()}]})
-    );
-}
-
-#[test]
-fn evolve_batch_writes_files_with_results_in_request_order() {
-    let tmp = TempDir::new().unwrap();
-    let tb = default_tb(&tmp);
-    let body = structured(call(
-        &tb,
-        "evolve_core_persona",
-        json!({"agent":"jarvis","user":"tony","updates":[
-            {"which":"memory","content":"the index\n"},
-            {"which":"persona","content":"the persona"},
-            {"which":"user","content":"the user\n"},
-        ]}),
-    ));
-    assert_eq!(
-        body["results"],
-        json!([
-            {"which":"memory","bytes_written":"the index\n".len()},
-            {"which":"persona","bytes_written":"the persona".len()},
-            {"which":"user","bytes_written":"the user\n".len()},
-        ])
-    );
-    for (file, content) in [
-        ("MEMORY", "the index\n"),
-        ("PERSONA", "the persona"),
-        ("USER", "the user\n"),
-    ] {
-        assert_eq!(
-            std::fs::read_to_string(
-                tmp.path()
-                    .join(format!("Agents/jarvis.tony/{file}.jarvis.tony.md"))
-            )
-            .unwrap(),
-            content
-        );
-    }
-    // Unselected foundational files stay absent.
-    assert!(
-        !tmp.path()
-            .join("Agents/jarvis.tony/RULES.jarvis.tony.md")
-            .exists()
-    );
-}
-
-#[test]
-fn evolve_batch_over_cap_entry_rejects_whole_batch_unchanged() {
+fn core_root_batch_over_cap_rejects_whole_batch_unchanged() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
     let over_cap = "line\n".repeat(41);
-    let res = call(
+    let err = call(
         &tb,
-        "evolve_core_persona",
-        json!({"agent":"jarvis","user":"tony","updates":[
-            {"which":"persona","content":"soul"},
-            {"which":"rules","content":over_cap},
+        "write_memory_notes",
+        json!({"agent":"jarvis","user":"tony","notes":[
+            {"path":"Agents/PERSONA.md","content":"soul"},
+            {"path":"Agents/RULES.md","content":over_cap},
         ]}),
-    );
-    match res {
-        Err(e) => {
-            assert_eq!(e.code().as_str(), "invalid_argument");
-            assert!(e.to_string().contains("40"), "message: {e}");
-        }
-        Ok(r) => panic!("expected error, got: {:?}", r.structured_content),
-    }
-    // Neither file — including the valid persona entry — was created.
+    )
+    .unwrap_err();
+    assert_eq!(err.code().as_str(), "invalid_argument");
+    assert!(err.to_string().contains("40"), "message: {err}");
     for rel in [
         "Agents/jarvis.tony/PERSONA.jarvis.tony.md",
         "Agents/jarvis.tony/RULES.jarvis.tony.md",
@@ -3967,80 +3852,9 @@ fn evolve_batch_over_cap_entry_rejects_whole_batch_unchanged() {
 }
 
 #[test]
-fn evolve_batch_duplicate_which_is_rejected_and_unchanged() {
+fn core_root_memory_link_persists_suffixed_and_renders_clean() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
-    assert_code(
-        call(
-            &tb,
-            "evolve_core_persona",
-            json!({"agent":"jarvis","user":"tony","updates":[
-                {"which":"rules","content":"first"},
-                {"which":"rules","content":"second"},
-            ]}),
-        ),
-        "invalid_argument",
-    );
-    assert!(
-        !tmp.path()
-            .join("Agents/jarvis.tony/RULES.jarvis.tony.md")
-            .exists()
-    );
-}
-
-#[test]
-fn evolve_batch_empty_updates_is_rejected() {
-    let tmp = TempDir::new().unwrap();
-    let tb = default_tb(&tmp);
-    assert_code(
-        call(
-            &tb,
-            "evolve_core_persona",
-            json!({"agent":"jarvis","user":"tony","updates":[]}),
-        ),
-        "invalid_argument",
-    );
-}
-
-#[test]
-fn evolve_missing_updates_is_rejected() {
-    let tmp = TempDir::new().unwrap();
-    let tb = default_tb(&tmp);
-    assert_code(
-        call(
-            &tb,
-            "evolve_core_persona",
-            json!({"agent":"jarvis","user":"tony"}),
-        ),
-        "invalid_argument",
-    );
-}
-
-#[test]
-fn evolve_top_level_which_content_is_rejected_and_unchanged() {
-    let tmp = TempDir::new().unwrap();
-    let tb = default_tb(&tmp);
-    assert_code(
-        call(
-            &tb,
-            "evolve_core_persona",
-            json!({"agent":"jarvis","user":"tony","which":"persona","content":"soul"}),
-        ),
-        "invalid_argument",
-    );
-    assert!(
-        !tmp.path()
-            .join("Agents/jarvis.tony/PERSONA.jarvis.tony.md")
-            .exists()
-    );
-}
-
-#[test]
-fn evolve_batch_memory_link_persists_suffixed_and_renders_clean() {
-    let tmp = TempDir::new().unwrap();
-    let tb = default_tb(&tmp);
-    // The link target must exist for [[rust]] to resolve, expand on write, and
-    // be stored in the suffixed on-disk form.
     call(
         &tb,
         "write_memory_note",
@@ -4049,15 +3863,13 @@ fn evolve_batch_memory_link_persists_suffixed_and_renders_clean() {
     .unwrap();
     call(
         &tb,
-        "evolve_core_persona",
-        json!({"agent":"jarvis","user":"tony",
-               "updates":[{"which":"memory","content":"see [[rust]]"}]}),
+        "write_memory_note",
+        json!({"agent":"jarvis","user":"tony","path":"Agents/MEMORY.md","content":"see [[rust]]"}),
     )
     .unwrap();
     let raw = std::fs::read_to_string(tmp.path().join("Agents/jarvis.tony/MEMORY.jarvis.tony.md"))
         .unwrap();
     assert_eq!(raw, "see [[rust.jarvis.tony]]");
-    // The rendered session-context strips the suffix back out.
     let body = structured(call(
         &tb,
         "load_session_context",
@@ -4066,25 +3878,20 @@ fn evolve_batch_memory_link_persists_suffixed_and_renders_clean() {
     assert!(body["rendered"].as_str().unwrap().contains("see [[rust]]"));
 }
 
-// --- update_task_heartbeat ---
-
 #[test]
-fn heartbeat_writes_state_file() {
+fn write_denied_outside_agents_suggests_agents_prefix() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
-    call(
+    let err = call(
         &tb,
-        "update_task_heartbeat",
-        json!({"agent":"jarvis","user":"tony","content":"working"}),
+        "write_memory_note",
+        json!({"agent":"jarvis","user":"tony","path":"topics/rust.md","content":"x"}),
     )
-    .unwrap();
-    assert_eq!(
-        std::fs::read_to_string(
-            tmp.path()
-                .join("Agents/jarvis.tony/HEARTBEAT.jarvis.tony.md")
-        )
-        .unwrap(),
-        "working"
+    .unwrap_err();
+    assert_eq!(err.code().as_str(), "write_denied");
+    assert!(
+        err.to_string().contains("Agents/topics/rust.md"),
+        "message should suggest prefix: {err}"
     );
 }
 
@@ -4943,8 +4750,8 @@ fn brief_update(
 ) -> Result<CallToolResult, MuninnError> {
     call(
         tb,
-        "update_agents_file",
-        json!({"agent":"jarvis", "user":"tony", "content":content, "expected_version":version, "expected_absent":version.is_none()}),
+        "write_memory_note",
+        json!({"agent":"jarvis", "user":"tony", "path":"Agents/AGENTS.md", "content":content, "expected_version":version, "expected_absent":version.is_none()}),
     )
 }
 
@@ -5001,11 +4808,12 @@ fn brief_preconditions_are_required_and_unambiguous() {
         json!({"expected_absent":"true"}),
         json!({"expected_version":7}),
     ] {
-        let mut args = json!({"agent":"jarvis", "user":"tony", "content":"lost"});
+        let mut args =
+            json!({"agent":"jarvis", "user":"tony", "path":"Agents/AGENTS.md", "content":"lost"});
         args.as_object_mut()
             .unwrap()
             .extend(precondition.as_object().unwrap().clone());
-        assert_code(call(&tb, "update_agents_file", args), "invalid_argument");
+        assert_code(call(&tb, "write_memory_note", args), "invalid_argument");
     }
     assert_code(brief_update(&tb, "lost", Some("v1")), "conflict");
     assert!(
@@ -5108,23 +4916,15 @@ fn brief_obeys_scope_grants_policy_visibility_and_configured_agents_folder() {
     assert_code(
         call(
             &tb,
-            "update_agents_file",
-            json!({"agent":"jarvis", "content":"lost", "expected_absent":true}),
+            "write_memory_note",
+            json!({"agent":"jarvis", "path":"Agents/AGENTS.md", "content":"lost", "expected_absent":true}),
         ),
         "missing_scope",
     );
-    assert_code(
-        call(
-            &tb,
-            "update_agents_file",
-            json!({"agent":"jarvis","user":"tony","path":"Agents/elsewhere.md","content":"lost","expected_absent":true}),
-        ),
-        "invalid_argument",
-    );
     let grant = Grant::Entries(Arc::new(vec![]));
-    let args = json!({"agent":"jarvis","user":"tony","content":"lost","expected_absent":true});
+    let args = json!({"agent":"jarvis","user":"tony","path":"Agents/AGENTS.md","content":"lost","expected_absent":true});
     assert_code(
-        tb.call("update_agents_file", args.as_object().unwrap(), &grant)
+        tb.call("write_memory_note", args.as_object().unwrap(), &grant)
             .unwrap(),
         "scope_denied",
     );
@@ -5134,8 +4934,8 @@ fn brief_obeys_scope_grants_policy_visibility_and_configured_agents_folder() {
     let tb = toolbox(&tmp, "", "", Policy::Namespaced);
     structured(call(
         &tb,
-        "update_agents_file",
-        json!({"content":"root brief","expected_absent":true}),
+        "write_memory_note",
+        json!({"path":"AGENTS.md","content":"root brief","expected_absent":true}),
     ));
     assert_eq!(
         std::fs::read_to_string(tmp.path().join("AGENTS.md")).unwrap(),
@@ -5144,11 +4944,15 @@ fn brief_obeys_scope_grants_policy_visibility_and_configured_agents_folder() {
 }
 
 #[test]
-fn brief_generic_mutations_and_indirect_rename_are_refused_before_writes() {
+fn brief_unversioned_and_destructive_mutations_are_refused_while_versioned_edit_and_props_succeed()
+{
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
     call(&tb, "write_memory_note", json!({"agent":"jarvis","user":"tony","path":"Agents/topics/decision.md","content":"decision"})).unwrap();
-    structured(brief_update(&tb, "[[topics/decision]]", None));
+    let created = structured(brief_update(&tb, "[[topics/decision]]", None));
+    let mut version = created["version"].as_str().unwrap().to_string();
+
+    // Unversioned writes, appends, batch writes, edits, and property updates fail with invalid_argument.
     for (tool, fields) in [
         (
             "write_memory_note",
@@ -5166,11 +4970,21 @@ fn brief_generic_mutations_and_indirect_rename_are_refused_before_writes() {
             "edit_memory_note",
             json!({"path":"Agents/AGENTS.md","search_string":"decision","replace_string":"lost"}),
         ),
-        ("delete_memory_note", json!({"path":"Agents/AGENTS.md"})),
         (
             "update_note_properties",
             json!({"path":"Agents/AGENTS.md","properties_json":"{}"}),
         ),
+    ] {
+        let mut args = json!({"agent":"jarvis","user":"tony"});
+        args.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        assert_code(call(&tb, tool, args), "invalid_argument");
+    }
+
+    // Delete, rename, and indirect rename touching AGENTS.md fail with path_not_permitted.
+    for (tool, fields) in [
+        ("delete_memory_note", json!({"path":"Agents/AGENTS.md"})),
         (
             "rename_memory_note",
             json!({"path":"Agents/AGENTS.md","new_path":"Agents/topics/moved.md"}),
@@ -5188,10 +5002,9 @@ fn brief_generic_mutations_and_indirect_rename_are_refused_before_writes() {
         args.as_object_mut()
             .unwrap()
             .extend(fields.as_object().unwrap().clone());
-        let err = call(&tb, tool, args).unwrap_err();
-        assert_eq!(err.code().as_str(), "path_not_permitted", "{tool}: {err}");
-        assert!(err.to_string().contains("update_agents_file"));
+        assert_code(call(&tb, tool, args), "path_not_permitted");
     }
+
     assert!(
         tmp.path()
             .join("Agents/jarvis.tony/topics/decision.jarvis.tony.md")
@@ -5207,12 +5020,21 @@ fn brief_generic_mutations_and_indirect_rename_are_refused_before_writes() {
             .join("Agents/jarvis.tony/topics/untouched.jarvis.tony.md")
             .exists()
     );
-    let brief = structured(call(
+
+    // Versioned edit_memory_note and update_note_properties succeed and advance version.
+    let edited = structured(call(
         &tb,
-        "read_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/AGENTS.md"}),
+        "edit_memory_note",
+        json!({"agent":"jarvis","user":"tony","path":"Agents/AGENTS.md","search_string":"[[decision]]","replace_string":"[[decision]] updated","expected_version":version}),
     ));
-    assert_eq!(brief["content"], "[[decision]]");
+    version = edited["version"].as_str().unwrap().to_string();
+    let props = structured(call(
+        &tb,
+        "update_note_properties",
+        json!({"agent":"jarvis","user":"tony","path":"Agents/AGENTS.md","properties_json":json!({"owner":"tony"}).to_string(),"expected_version":version}),
+    ));
+    assert_eq!(props["properties"], json!({"owner":"tony"}));
+    assert_ne!(props["version"].as_str().unwrap(), version);
 }
 
 #[test]
@@ -5260,6 +5082,14 @@ fn brief_directory_alias_cannot_bypass_conditional_updates() {
             &tb,
             "write_memory_note",
             json!({"agent":"jarvis","user":"tony","path":"Agents/alias/AGENTS.md","content":"lost"}),
+        ),
+        "invalid_argument",
+    );
+    assert_code(
+        call(
+            &tb,
+            "write_memory_note",
+            json!({"agent":"jarvis","user":"tony","path":"Agents/alias/INDEX.md","content":"lost"}),
         ),
         "path_not_permitted",
     );

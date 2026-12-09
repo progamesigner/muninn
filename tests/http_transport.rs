@@ -175,8 +175,8 @@ async fn http_default_bind_health_and_mcp_roundtrip() {
     );
     let service = ().serve(transport).await.expect("mcp initialize");
     let tools = service.list_tools(Default::default()).await.unwrap();
-    // Fourteen core tools plus recall_memory_notes (default `simple` backend).
-    assert_eq!(tools.tools.len(), 16);
+    // Twelve base tools plus recall_memory_notes (default `simple` backend).
+    assert_eq!(tools.tools.len(), 13);
     assert!(tools.tools.iter().any(|t| t.name == "recall_memory_notes"));
     service.cancel().await.unwrap();
 
@@ -665,7 +665,7 @@ async fn layout_endpoint_renders_and_reuses_context_behavior() {
     assert_eq!(resp.status().as_u16(), 200);
     let body = resp.text().await.unwrap();
     assert!(body.contains("# Memory Layout"));
-    assert!(body.contains("ordinary filesystem"));
+    assert!(body.contains("fixed whitelist"));
     // Onboarding guidance is not part of the layout surface.
     assert!(!body.contains("Onboarding needed"));
 

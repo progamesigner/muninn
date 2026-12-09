@@ -297,11 +297,11 @@ fn core_file_links_expand_on_disk_and_strip_in_session_context() {
     let tmp = TempDir::new().unwrap();
     let tb = toolbox(&tmp, Policy::Namespaced);
     seed_rust(&tb);
-    // A MEMORY.md index linking to an own-scope note via evolve_core_persona.
+    // A MEMORY.md index linking to an own-scope note via write_memory_note.
     call(
         &tb,
-        "evolve_core_persona",
-        json!({"agent":"jarvis","user":"tony","updates":[{"which":"memory","content":"- [[rust]] — the rust note"}]}),
+        "write_memory_note",
+        json!({"agent":"jarvis","user":"tony","path":"Agents/MEMORY.md","content":"- [[rust]] — the rust note"}),
     )
     .unwrap();
 
@@ -335,8 +335,8 @@ fn heartbeat_links_expand_on_disk() {
     seed_rust(&tb);
     call(
         &tb,
-        "update_task_heartbeat",
-        json!({"agent":"jarvis","user":"tony","content":"working on [[rust]]"}),
+        "write_memory_note",
+        json!({"agent":"jarvis","user":"tony","path":"Agents/HEARTBEAT.md","content":"working on [[rust]]"}),
     )
     .unwrap();
     let physical = tmp

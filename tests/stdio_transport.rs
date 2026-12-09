@@ -31,10 +31,10 @@ async fn stdio_initialize_list_and_roundtrip() {
     // initialize handshake populated peer info.
     assert!(service.peer_info().is_some());
 
-    // tools/list returns the fourteen core tools plus recall_memory_notes, which
+    // tools/list returns the twelve base tools plus recall_memory_notes, which
     // the default `simple` recall backend enables.
     let tools = service.list_tools(Default::default()).await.unwrap();
-    assert_eq!(tools.tools.len(), 16);
+    assert_eq!(tools.tools.len(), 13);
     assert!(tools.tools.iter().any(|t| t.name == "recall_memory_notes"));
 
     // write then read a memory note round-trip.

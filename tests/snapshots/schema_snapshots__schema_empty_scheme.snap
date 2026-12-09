@@ -4,16 +4,16 @@ expression: "schemas_for(\"\")"
 ---
 {
   "append_diary_entry": {
-    "description": "Append a timestamped section to today's diary file for the active scope. Accepts an optional `title` for the entry heading.",
+    "description": "Append a timestamped entry to today's `diary/<YYYY-MM-DD>.md` using the server timezone.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
         "content": {
-          "description": "The diary entry body.",
+          "description": "Diary entry body.",
           "type": "string"
         },
         "title": {
-          "description": "Optional short title for the entry; when present the heading reads\n`## <HH:MM:SS> — <title>`, otherwise `## <HH:MM:SS>`.",
+          "description": "Optional heading title (`## <HH:MM:SS> — <title>`).",
           "type": [
             "string",
             "null"
@@ -28,12 +28,12 @@ expression: "schemas_for(\"\")"
     }
   },
   "delete_memory_note": {
-    "description": "Delete a single memory note by its virtual path. Folders left empty by the delete are removed (unless the server disables it) and listed in `removed_dirs`.",
+    "description": "Delete one note and prune empty parent directories. Core root files cannot be deleted.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
         "path": {
-          "description": "The virtual path of the note, relative to the vault root.",
+          "description": "Vault-root-relative virtual path.",
           "type": "string"
         }
       },
@@ -44,24 +44,32 @@ expression: "schemas_for(\"\")"
     }
   },
   "edit_memory_note": {
-    "description": "Replace the unique occurrence of a search string in a note and persist atomically.",
+    "description": "Atomically replace the unique occurrence of `search_string` in a note. Supports optional `expected_version` CAS (required for `AGENTS.md`).",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
+        "expected_version": {
+          "description": "Optional `version` from a read with `include_version: true` (required for `AGENTS.md`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "path": {
-          "description": "The virtual path of the note, relative to the vault root.",
+          "description": "Vault-root-relative virtual path.",
           "type": "string"
         },
         "replace_string": {
-          "description": "The replacement string.",
+          "description": "Replacement text.",
           "type": "string"
         },
         "search_string": {
-          "description": "The exact string to replace. It must occur exactly once in the file.",
+          "description": "Exact text to replace (must occur once).",
           "type": "string"
         }
       },
       "required": [
+        "expected_version",
         "path",
         "replace_string",
         "search_string"
@@ -69,56 +77,14 @@ expression: "schemas_for(\"\")"
       "type": "object"
     }
   },
-  "evolve_core_persona": {
-    "description": "Atomically replace foundational session files (persona|prompt|rules|user|memory) via the single required argument `updates`: an array of 1–5 { which, content } entries (no duplicate `which`) — a single-file update is a one-element array. Every entry is validated as a unit before any write; the response always carries `results`, one { which, bytes_written } entry per update, in request order, even for a single entry. When bootstrapping missing foundational files, interview the user first (identity, role, working style, boundaries), distill the answers into your own concise wording, then commit all affected files in one batch call. Enforces caps: RULES.md ≤ 40 lines, USER.md ≤ 100 lines, MEMORY.md ≤ 200 lines.",
-    "input_schema": {
-      "additionalProperties": false,
-      "properties": {
-        "updates": {
-          "description": "1 to 5 `{ which, content }` entries; a single-file update is a\none-element array. Duplicate `which` values are rejected. Every entry\nis validated — `which` domain, line caps, link expansion — before any\nfile is written: any failure rejects the whole call leaving every\nfoundational file unchanged. Entries are applied in request order; the\nresult carries one `{ which, bytes_written }` entry per update, in\nrequest order, even when there is only one. Each applied entry is\natomic, but the call is not transactional across files: a crash\nmid-apply may leave a prefix of the entries applied.",
-          "items": {
-            "additionalProperties": false,
-            "description": "One `evolve_core_persona` `updates` entry: a foundational file and its full\nnew contents.",
-            "properties": {
-              "content": {
-                "description": "The full new contents of the selected file. `rules` content must be ≤ 40\nlines, `user` content ≤ 100 lines, and `memory` content ≤ 200 lines.",
-                "type": "string"
-              },
-              "which": {
-                "description": "Which foundational file to replace: one of persona, prompt, rules, user, memory.",
-                "enum": [
-                  "persona",
-                  "prompt",
-                  "rules",
-                  "user",
-                  "memory"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "content",
-              "which"
-            ],
-            "type": "object"
-          },
-          "type": "array"
-        }
-      },
-      "required": [
-        "updates"
-      ],
-      "type": "object"
-    }
-  },
   "list_memory_notes": {
-    "description": "List the virtual paths of memory notes visible to the given scope, with pagination.",
+    "description": "List visible note paths (`view`: `files` or `dirs`), with `path_prefix`, `glob`, `order`, and pagination.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
         "cursor": {
           "default": null,
-          "description": "Opaque pagination cursor returned by a previous call.",
+          "description": "Opaque pagination cursor from a previous call.",
           "type": [
             "string",
             "null"
@@ -126,7 +92,7 @@ expression: "schemas_for(\"\")"
         },
         "glob": {
           "default": null,
-          "description": "Optional glob pattern matched against each entry's clean, vault-root-relative\nvirtual path (e.g. `Agents/diary/2026-*`, `**/release.md`). Supports `*`, `**`,\n`?`, and character classes. Composes with `path_prefix` via AND (both must\nmatch). Filters paths only; reads no note contents.",
+          "description": "Optional glob matched against vault-root paths (e.g. `Agents/diary/2026-*`).",
           "type": [
             "string",
             "null"
@@ -134,7 +100,7 @@ expression: "schemas_for(\"\")"
         },
         "limit": {
           "default": null,
-          "description": "Maximum number of entries to return (default 200, maximum 1000).",
+          "description": "Page size (default 200, max 1000).",
           "type": [
             "integer",
             "null"
@@ -142,7 +108,7 @@ expression: "schemas_for(\"\")"
         },
         "order": {
           "default": null,
-          "description": "Optional ordering of results by clean virtual path: `name_asc` (the\ndefault) returns ascending path order; `name_desc` returns descending.\nOrdering is applied before pagination, so `limit`/`cursor` page over the\nordered set.",
+          "description": "Sort order: `name_asc` (default) or `name_desc`.",
           "type": [
             "string",
             "null"
@@ -150,7 +116,7 @@ expression: "schemas_for(\"\")"
         },
         "path_prefix": {
           "default": null,
-          "description": "Optional virtual-path prefix to filter by: relative to the agents folder\n(`topics/rust`) or to the vault root (`Agents/topics/rust`).",
+          "description": "Optional path prefix (e.g. `topics/rust` or `Agents/topics/rust`).",
           "type": [
             "string",
             "null"
@@ -158,7 +124,7 @@ expression: "schemas_for(\"\")"
         },
         "view": {
           "default": null,
-          "description": "Optional selector for what the items represent: `files` (the default)\nreturns individual note virtual paths; `dirs` returns the distinct\ndirectory virtual paths derived from the visible set — every ancestor\ndirectory of a visible note, deduplicated and deterministically ordered.\nThe `dirs` view honors `path_prefix`/`glob` and pagination and reads no\nnote contents.",
+          "description": "Return `files` (default) or distinct ancestor `dirs`.",
           "type": [
             "string",
             "null"
@@ -177,49 +143,59 @@ expression: "schemas_for(\"\")"
     }
   },
   "load_session_context": {
-    "description": "Render the full session-context for the active scope: the five foundational files (persona, prompt, rules, user, memory) woven into the configured template, plus a pointer to the layout surface. Returns { rendered, missing }.",
+    "description": "Render the full session context (`{ rendered, missing }`). Set `include_layout: true` to append vault layout rules.",
     "input_schema": {
       "additionalProperties": false,
-      "properties": {},
-      "required": [],
+      "properties": {
+        "include_layout": {
+          "description": "When `true`, also append the vault layout and conventions document.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "include_layout"
+      ],
       "type": "object"
     }
   },
   "read_memory_note": {
-    "description": "Read the UTF-8 contents of a single memory note by its virtual path. Optional `offset`/`limit` select a 1-based line range and add `total_lines` (the full note's line count) to the result. Set `backlinks` to also return the visible notes whose links resolve to it. Set `include_version` for an opaque version of the complete stored snapshot, usable with update_agents_file.",
+    "description": "Read a note by vault-root path. Supports `offset`/`limit` line slicing, `backlinks`, and `include_version` for CAS writes.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
         "backlinks": {
-          "description": "When `true`, the structured result additionally carries a `backlinks`\narray: the clean virtual path of every visible note containing at least\none link that resolves to this note, deduplicated and sorted ascending.\nAbsent or `false` leaves the response unchanged.",
+          "description": "When `true`, also return sorted `backlinks` to this note.",
           "type": [
             "boolean",
             "null"
           ]
         },
         "include_version": {
-          "description": "Include an opaque version of the complete stored bytes in the structured\nresult, before link stripping or line slicing. Absent or false preserves\nthe default response. Pass the version to update_agents_file.",
+          "description": "When `true`, include an opaque `version` token for CAS writes/edits.",
           "type": [
             "boolean",
             "null"
           ]
         },
         "limit": {
-          "description": "Optional maximum number of lines to return, counted from `offset`\n(default: all remaining lines).",
+          "description": "Optional maximum lines to return.",
           "type": [
             "integer",
             "null"
           ]
         },
         "offset": {
-          "description": "Optional 1-based line number of the first returned line (default 1).\nWhen `offset` or `limit` is supplied, the structured result additionally\ncarries `total_lines` — the line count of the full note — and an offset\npast the last line returns empty content rather than an error.",
+          "description": "Optional 1-based start line (adds `total_lines` to the result).",
           "type": [
             "integer",
             "null"
           ]
         },
         "path": {
-          "description": "The virtual path of the note, relative to the vault root.",
+          "description": "Vault-root-relative virtual path.",
           "type": "string"
         }
       },
@@ -234,38 +210,38 @@ expression: "schemas_for(\"\")"
     }
   },
   "read_memory_notes": {
-    "description": "Read up to 20 memory notes in one call. Each `paths` entry is a virtual path string (whole note) or `{ path, offset?, limit? }` requesting a line range plus `total_lines`. Returns one `notes` entry per requested path, in request order: `{ path, content }` on success or `{ path, error: { code, message } }` on failure. Per-path failures do not fail the call.",
+    "description": "Read 1 to 20 notes in one call (`paths`: path string or `{ path, offset?, limit? }`). Per-path errors do not fail the call.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
         "paths": {
-          "description": "1 to 20 entries, each either a vault-root-relative virtual path string\n(the whole note) or an object `{ path, offset?, limit? }` requesting a\nline range of that note. The result carries one `notes` entry per\nrequested path, in request order: `{ path, content }` on success or\n`{ path, error: { code, message } }` on failure, plus `total_lines` when\na range was requested. Per-path failures (e.g. `not_found`,\n`path_not_permitted`) do not fail the call.",
+          "description": "1 to 20 paths or `{ path, offset?, limit? }` objects.",
           "items": {
             "anyOf": [
               {
-                "description": "A virtual path, relative to the vault root; the whole note is returned.",
+                "description": "Vault-root-relative virtual path (whole note).",
                 "type": "string"
               },
               {
                 "additionalProperties": false,
-                "description": "A path with an optional line range, with the same `offset`/`limit`\nsemantics as `read_memory_note`; the entry's result additionally carries\n`total_lines`.",
+                "description": "Path with an optional 1-based line range.",
                 "properties": {
                   "limit": {
-                    "description": "Maximum number of lines to return (default: all remaining lines).",
+                    "description": "Maximum lines to return.",
                     "type": [
                       "integer",
                       "null"
                     ]
                   },
                   "offset": {
-                    "description": "1-based line number of the first returned line.",
+                    "description": "1-based start line.",
                     "type": [
                       "integer",
                       "null"
                     ]
                   },
                   "path": {
-                    "description": "The virtual path of the note, relative to the vault root.",
+                    "description": "Vault-root-relative virtual path.",
                     "type": "string"
                   }
                 },
@@ -276,8 +252,7 @@ expression: "schemas_for(\"\")"
                 ],
                 "type": "object"
               }
-            ],
-            "description": "One `read_memory_notes` entry: a bare virtual path (the whole note) or an\nobject requesting a line range of that note."
+            ]
           },
           "type": "array"
         }
@@ -289,12 +264,12 @@ expression: "schemas_for(\"\")"
     }
   },
   "read_note_properties": {
-    "description": "Read a note's frontmatter properties as a JSON object in `{ properties }`. Absent or malformed frontmatter yields an empty object. `[[wikilink]]` targets in string values (including inside arrays and nested objects) are returned in their clean agent-facing form, matching the body view of `read_memory_note`.",
+    "description": "Read a note's YAML frontmatter as `{ properties }` (empty object if absent).",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
         "path": {
-          "description": "The virtual path of the note, relative to the vault root.",
+          "description": "Vault-root-relative virtual path.",
           "type": "string"
         }
       },
@@ -305,16 +280,16 @@ expression: "schemas_for(\"\")"
     }
   },
   "rename_memory_note": {
-    "description": "Move a single note from `path` to `new_path`, rewriting every visible incoming link (decorations preserved) to resolve to the new location. The destination must not already exist. Folders the move leaves empty at the source are removed (unless the server disables it) and listed in `removed_dirs`.",
+    "description": "Move one note to `new_path` and rewrite all visible incoming links. Core root files cannot be moved.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
         "new_path": {
-          "description": "The destination virtual path, relative to the vault root. Must not\nalready name an existing note.",
+          "description": "Destination vault-root-relative virtual path (must not exist).",
           "type": "string"
         },
         "path": {
-          "description": "The current virtual path of the note, relative to the vault root.",
+          "description": "Current vault-root-relative virtual path.",
           "type": "string"
         }
       },
@@ -325,128 +300,103 @@ expression: "schemas_for(\"\")"
       "type": "object"
     }
   },
-  "update_agents_file": {
-    "description": "Atomically replace the scope's AGENTS.md collaboration brief (200 lines, 65536 UTF-8 bytes). Supply exactly one of expected_version from a versioned read or expected_absent=true for creation. A stale state returns structured conflict without overwriting. Task progress belongs in HEARTBEAT.md.",
+  "update_note_properties": {
+    "description": "Merge a JSON object string (`properties_json`) into frontmatter; `null` deletes a key and the body stays untouched. Supports optional `expected_version` (required for `AGENTS.md`).",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
-        "content": {
-          "description": "Complete replacement collaboration brief: at most 200 lines and 65536\nUTF-8 bytes, including after wikilink expansion. Tasks belong in HEARTBEAT.",
-          "type": "string"
-        },
-        "expected_absent": {
-          "description": "True only when creating a brief previously observed to be absent. An\nexisting brief causes conflict; never falls back to unconditional overwrite.",
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
         "expected_version": {
-          "description": "Version returned by a read with include_version=true, or null for initial\ncreation. Exactly one of a nonempty version or expected_absent=true is required.",
+          "description": "Optional `version` from a read with `include_version: true` (required for `AGENTS.md`).",
           "type": [
             "string",
             "null"
           ]
-        }
-      },
-      "required": [
-        "content",
-        "expected_absent",
-        "expected_version"
-      ],
-      "type": "object"
-    }
-  },
-  "update_note_properties": {
-    "description": "Merge a JSON object into a note's frontmatter atomically. The object is supplied as `properties_json`, a JSON-encoded string (e.g. `\"{\\\"status\\\":\\\"done\\\",\\\"priority\\\":null}\"`), since the caller's key set is arbitrary and cannot be described as a fixed schema; each decoded key is upserted, an explicit `null` deletes a key, and the note body is untouched. `properties_json` must decode to a JSON object — malformed JSON or a non-object value is rejected with `invalid_argument`. The block is created when absent, removed when the merge empties it, and re-serialized in normalized form (stable key order; comments and formatting are not preserved). `[[wikilink]]` targets in string values (including inside arrays and nested objects) are persisted in their resolvable on-disk form, exactly as a whole-file write would store them. Returns the full post-update `{ properties }` (a JSON object, not JSON-encoded) in the clean agent-facing form — what you write is what you read back.",
-    "input_schema": {
-      "additionalProperties": false,
-      "properties": {
+        },
         "path": {
-          "description": "The virtual path of the note, relative to the vault root. The note must\nalready exist.",
+          "description": "Vault-root-relative virtual path (must already exist).",
           "type": "string"
         },
         "properties_json": {
-          "description": "The properties to merge into the note's frontmatter, JSON-encoded as a\nstring (e.g. `\"{\\\"status\\\":\\\"done\\\",\\\"priority\\\":null}\"`) — the caller's\nkey set is arbitrary, which a closed JSON Schema object cannot describe,\nso it is carried as an opaque string instead of a nested object. Each\ndecoded key is upserted with its JSON value (strings, numbers, booleans,\narrays, and nested objects round-trip); a key supplied with an explicit\n`null` is deleted. The string must decode to a JSON object; malformed\nJSON or a non-object top-level value is rejected with `invalid_argument`.",
+          "description": "JSON-encoded object of frontmatter keys to upsert (`null` deletes a key), e.g. `{\"status\":\"done\",\"old\":null}`.",
           "type": "string"
         }
       },
       "required": [
+        "expected_version",
         "path",
         "properties_json"
       ],
       "type": "object"
     }
   },
-  "update_task_heartbeat": {
-    "description": "Atomically replace the scope's HEARTBEAT.md.",
-    "input_schema": {
-      "additionalProperties": false,
-      "properties": {
-        "content": {
-          "description": "The content to write.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "content"
-      ],
-      "type": "object"
-    }
-  },
   "write_memory_note": {
-    "description": "Atomically write the full contents of a memory note at the given virtual path.",
+    "description": "Atomically write or append (`append: true`) a note. Supports optional `expected_version` or `expected_absent: true` CAS (required for `AGENTS.md`).",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
         "append": {
-          "description": "When `true`, `content` is appended to the existing note verbatim —\nexact bytes, no implicit separator — and a missing note is created with\n`content` as its full body. Absent or `false` replaces the whole note.",
+          "description": "Append verbatim to the existing note instead of replacing it.",
           "type": [
             "boolean",
             "null"
           ]
         },
         "content": {
-          "description": "The full new contents of the note; with `append: true`, the bytes to\nappend instead.",
+          "description": "Full note content, or verbatim bytes to append when `append: true`.",
           "type": "string"
         },
+        "expected_absent": {
+          "description": "Set `true` only when creating a note expected to be absent (CAS create; mutually exclusive with `expected_version`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "expected_version": {
+          "description": "Expected `version` from a read with `include_version: true` (CAS write; required for `AGENTS.md`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "path": {
-          "description": "The virtual path of the note, relative to the vault root.",
+          "description": "Vault-root-relative virtual path.",
           "type": "string"
         }
       },
       "required": [
         "append",
         "content",
+        "expected_absent",
+        "expected_version",
         "path"
       ],
       "type": "object"
     }
   },
   "write_memory_notes": {
-    "description": "Write up to 20 memory notes in one call. Each `notes` entry is `{ path, content, append? }` with the same semantics as `write_memory_note`. Every entry is validated before any file is touched — any failure rejects the whole call with no writes — and a `[[wikilink]]` may target a note created by another entry of the same call. Entries are applied in request order; returns one `{ path, bytes_written }` result per entry, in request order.",
+    "description": "Write 1 to 20 notes in one call, validated all-or-nothing before writes; supports cross-links within the batch. Cannot target `AGENTS.md`.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
         "notes": {
-          "description": "1 to 20 entries, each `{ path, content, append? }` with the same\nper-entry semantics as `write_memory_note`. Every entry is fully\nvalidated (path, policy, visibility, link expansion) before any file is\ntouched: any failure rejects the whole call with no writes, as do an\nempty or oversized array, a malformed entry, and two entries resolving\nto the same virtual path. A `[[wikilink]]` may target a note created by\nanother entry of the same call — resolution is order-independent. The\nresult carries one `{ path, bytes_written }` entry per note, in request\norder. Each applied entry is atomic and indexed for recall\nsynchronously, but the batch is not transactional across entries: a\ncrash mid-apply may leave a prefix of the batch applied.",
+          "description": "1 to 20 `{ path, content, append? }` entries.",
           "items": {
             "additionalProperties": false,
-            "description": "One `write_memory_notes` entry: a note to write, with the same per-entry\nsemantics as `write_memory_note`.",
             "properties": {
               "append": {
-                "description": "When `true`, `content` is appended to the existing note verbatim —\nexact bytes, no implicit separator — and a missing note is created with\n`content` as its full body. Absent or `false` replaces the whole note.",
+                "description": "Append verbatim instead of replacing.",
                 "type": [
                   "boolean",
                   "null"
                 ]
               },
               "content": {
-                "description": "The full new contents of the note; with `append: true`, the bytes to\nappend instead.",
+                "description": "Full note content, or verbatim bytes to append when `append: true`.",
                 "type": "string"
               },
               "path": {
-                "description": "The virtual path of the note, relative to the vault root.",
+                "description": "Vault-root-relative virtual path.",
                 "type": "string"
               }
             },

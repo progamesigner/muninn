@@ -298,10 +298,9 @@ impl ServerHandler for MuninnServer {
             .enable_prompts()
             .build();
         info.instructions = Some(
-            "Durable, namespaced markdown memory for agents. Every tool call must \
-             carry the scope keys defined by the server's VFS scheme; paths are \
-             virtual and relative to the vault root. The `session-context` resource \
-             and prompt render the per-scope bootstrap."
+            "Namespaced markdown memory. Pass the server's VFS scope keys on every \
+             tool call; paths are virtual and relative to the vault root (your own \
+             notes live under the agents folder)."
                 .to_string(),
         );
         info
@@ -388,8 +387,7 @@ impl ServerHandler for MuninnServer {
             )
             .with_title("Session bootstrap")
             .with_description(
-                "The lean session bootstrap for a scope: scope, persona, rules, and \
-                     pointers to the full context and the layout.",
+                "Lean session bootstrap: scope, rules, and pointers to full context and layout.",
             )
             .with_mime_type("text/markdown"),
             ResourceTemplate::new(

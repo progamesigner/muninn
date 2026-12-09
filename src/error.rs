@@ -68,17 +68,34 @@ pub enum MuninnError {
     #[error("path '{virtual_path}' is not permitted under the active policy or visibility filters")]
     PathNotPermitted { virtual_path: String },
 
-    /// A generic write/edit/delete targeted an agents-folder root-level core file.
-    /// Reported with the `path_not_permitted` code; the message names the wrapper
-    /// tool that owns the file.
-    #[error("path '{virtual_path}' is a reserved root-level core file; use {wrapper} instead")]
-    RootPathReserved {
+    /// A generic write/edit/delete/rename targeted a non-whitelisted agents-folder
+    /// root file (e.g. `Agents/INDEX.md`). Reported with `path_not_permitted`.
+    #[error(
+        "path '{virtual_path}' is not an allowed root file; place general notes in a subfolder{}",
+        if agents_dir.is_empty() { String::new() } else { format!(" under '{agents_dir}/'") }
+    )]
+    RootPathNotAllowed {
         virtual_path: String,
-        wrapper: &'static str,
+        agents_dir: String,
     },
+
+    /// Attempted to delete or rename one of the protected root core files.
+    /// Reported with `path_not_permitted`.
+    #[error("core file '{virtual_path}' cannot be deleted or renamed")]
+    CoreFileProtected { virtual_path: String },
 
     #[error("write denied: path '{virtual_path}' is in a read-only region under the active policy")]
     WriteDenied { virtual_path: String },
+
+    /// A write landed outside the agents folder while the agents folder itself is
+    /// writable; suggests prepending the agents folder prefix.
+    #[error(
+        "write denied: '{virtual_path}' is in a read-only region; did you mean '{suggested_path}'?"
+    )]
+    WriteDeniedOutsideAgents {
+        virtual_path: String,
+        suggested_path: String,
+    },
 
     /// A shared note linked to a target in the caller's own scope; persisting its
     /// suffixed form would leak the scope's existence. Reported with the
@@ -108,7 +125,7 @@ pub enum MuninnError {
     DestinationExists { virtual_path: String },
 
     #[error(
-        "brief update conflict: the expected state no longer matches; read the brief again before retrying"
+        "version conflict: the expected state no longer matches; read the note again with include_version=true before retrying"
     )]
     Conflict,
 
@@ -149,8 +166,10 @@ impl MuninnError {
         match self {
             MuninnError::PathEscapesRoot { .. } => ErrorCode::PathEscapesRoot,
             MuninnError::PathNotPermitted { .. } => ErrorCode::PathNotPermitted,
-            MuninnError::RootPathReserved { .. } => ErrorCode::PathNotPermitted,
+            MuninnError::RootPathNotAllowed { .. } => ErrorCode::PathNotPermitted,
+            MuninnError::CoreFileProtected { .. } => ErrorCode::PathNotPermitted,
             MuninnError::WriteDenied { .. } => ErrorCode::WriteDenied,
+            MuninnError::WriteDeniedOutsideAgents { .. } => ErrorCode::WriteDenied,
             MuninnError::CrossScopeLink { .. } => ErrorCode::WriteDenied,
             MuninnError::MissingScope { .. } => ErrorCode::MissingScope,
             MuninnError::ScopeDenied { .. } => ErrorCode::ScopeDenied,

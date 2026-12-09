@@ -51,12 +51,11 @@ const PER_SCOPE_LAYOUT_FILE: &str = "AGENT_MEMORY_LAYOUT.md";
 const PER_SCOPE_CONVENTIONS_FILE: &str = "AGENT_MEMORY_CONVENTIONS.md";
 
 /// Substituted for a `{{files.*}}` placeholder whose file does not exist.
-const MISSING_SENTINEL: &str = "(not yet recorded — set via evolve_core_persona)";
+const MISSING_SENTINEL: &str = "(not yet recorded)";
 
 /// The compiled-in default full-context template. Self-contained: the scope
 /// banner, a slot for each foundational file, the onboarding directive (empty in
-/// steady state), and a pointer to the layout surface. The tools guide and the
-/// layout prose are no longer embedded here.
+/// steady state), and a pointer to the layout surface.
 const DEFAULT_CONTEXT: &str = "\
 # Session Context
 
@@ -83,22 +82,18 @@ const DEFAULT_CONTEXT: &str = "\
 </PROMPT>
 
 {{onboarding_directive}}
-> **Vault layout & conventions.** Read the `session-layout` resource (`muninn://session-layout/…`) or `GET /v1/layout` before organizing memory. Writes that violate the line caps or the wrapper-only rules will error.
+> **Vault layout:** Call `load_session_context` with `include_layout: true` (or read `muninn://session-layout/…`) before organizing notes.
 ";
 
 /// The compiled-in default lean-bootstrap template, ordered server-owned-content
-/// first: the `# Session Bootstrap` heading, the scope banner, a pointer to the
-/// full context and the layout surface, the onboarding directive, and finally the
-/// untagged `RULES.md` contents as the last (truncatable) content. It deliberately
-/// omits persona/memory/user/prompt, the wrapper tags, the tools guide, the layout
-/// prose, and any server-defined memory loop, to stay within a SessionStart byte
-/// budget; memory discipline is left to the user's own `RULES.md`/`PROMPT.md`.
+/// first: the `# Session Bootstrap` heading, the scope banner, pointers to full
+/// context and layout, the onboarding directive, and finally untagged `RULES.md`.
 const DEFAULT_BOOTSTRAP: &str = "\
 # Session Bootstrap
 
 {{scope_directive}}
 
-> **Lean bootstrap.** Call the `load_session_context` tool for the full context (persona, working memory, user profile, workflow prompt). Read the `session-layout` resource (`muninn://session-layout/…`) or `GET /v1/layout` for vault structure and conventions; writes that violate the line caps or the wrapper-only rules will error.
+> Call `load_session_context` for full context (persona, memory, user, prompt). Pass `include_layout: true` (or read `muninn://session-layout/…`) for vault rules.
 
 {{onboarding_directive}}
 {{files.rules}}
@@ -107,82 +102,28 @@ const DEFAULT_BOOTSTRAP: &str = "\
 const DEFAULT_LAYOUT: &str = "\
 # Memory Layout
 
-The following layout is a suggestion. The server enforces wrapper-only core
-files and the documented content bounds below. Everything else here is guidance
-you may adapt.
+Paths in generic tools start from the vault root: use `{{agents_prefix}}...` for your own notes (e.g. `{{agents_prefix}}topics/rust.md`); paths outside `{{agents_dir}}` are shared and usually read-only. `path_prefix` accepts either form.
 
-A small set of core files are special: they are changed only through their
-dedicated wrapper tools and are bounded by the line caps. Every other path
-behaves like an ordinary filesystem — read, write, and organize it however you
-like with the generic note tools.
+## Root files (fixed whitelist; no other root files allowed)
 
-Core files (changed only through the dedicated wrapper tools):
-- `PERSONA.md` — your identity, soul, and style.
-- `RULES.md` — safety boundaries and hard constraints.
-- `MEMORY.md` — your working-memory index (≤ 200 lines). Its internal structure
-  is up to you; keep it a concise index, not a dumping ground.
-- `USER.md` — the user profile (≤ 100 lines).
-- `PROMPT.md` — workflow rules, plus facts about external tools you operate.
-- `HEARTBEAT.md` — current tasks and progress.
-- `AGENTS.md` — optional collaboration brief: recent agreements, summaries, and
-  links (≤ 200 lines and 65536 UTF-8 bytes). Keep detailed knowledge in its
-  canonical notes; this brief is separate from task heartbeat and session context.
+Root core files support `read_memory_note`, `write_memory_note`, `edit_memory_note`, and `update_note_properties`, and cannot be deleted or renamed:
 
-Addressing: every path below is shown relative to the agents folder. The wrapper
-tools (`append_diary_entry`, `evolve_core_persona`, `update_task_heartbeat`,
-`update_agents_file`) add
-your agents-folder name for you. The generic note tools (`write_memory_note`,
-`edit_memory_note`, `delete_memory_note`, `read_memory_note`) take the full path
-from the vault root, so you must prepend your agents-folder name yourself — e.g.
-when the agents folder is `Agents`, write a topic note as
-`Agents/topics/<topic>/<fact>.md`, not `topics/<topic>/<fact>.md`. A path without
-that leading segment lands outside the agents folder, where most policies are
-read-only. The `path_prefix` filter of `list_memory_notes` and
-`recall_memory_notes` accepts either form (in that example, `topics/rust` or
-`Agents/topics/rust`).
+| File | Purpose | Limits / Rules |
+|---|---|---|
+| `{{agents_prefix}}PERSONA.md` | Identity and style | None |
+| `{{agents_prefix}}RULES.md` | Safety boundaries and hard rules | <= 40 lines |
+| `{{agents_prefix}}USER.md` | User profile | <= 100 lines |
+| `{{agents_prefix}}MEMORY.md` | Concise working-memory index | <= 200 lines |
+| `{{agents_prefix}}PROMPT.md` | Workflow rules and external-tool facts | None |
+| `{{agents_prefix}}HEARTBEAT.md` | Current tasks and progress | None |
+| `{{agents_prefix}}AGENTS.md` | Optional collaboration brief (update on explicit user request only) | <= 200 lines, <= 64 KB; requires `expected_version` (from `include_version: true`) or `expected_absent: true` |
 
-Links between notes:
-- Link with `[[name]]`, `[[name|text]]`, `[[name#heading]]`, `![[name]]`, or
-  `[text](path.md)`. Write the shortest name that is unambiguous among the notes
-  you can see: `[[rust]]`, or `[[topics/rust]]` when two notes share the name.
-  Use the names that reads return, never names copied from files on disk.
-- The server resolves link targets when you write and shows clean names when you
-  read, so links keep working in Obsidian. A target that matches no note is kept
-  as written (a dangling link).
-- A note outside the agents folder cannot link to a note inside it; the write
-  fails with `write_denied`.
-- `edit_memory_note` matches its search string against the text as you read it,
-  links included.
-- Rename or move a note with `rename_memory_note`, which rewrites every link to
-  it. Writing a copy and deleting the original leaves those links dangling.
+## Subfolders and links
 
-Subfolders (free-form notes via `write_memory_note`/`edit_memory_note`):
-- `diary/<YYYY-MM-DD>.md` — daily diary.
-- `workspaces/INDEX.md` and `workspaces/<project>/<item>.md` — per-project work.
-- `topics/INDEX.md`, `topics/LOG.md`, and `topics/<topic>/<fact>.md` — durable facts.
-- `skills/<skill>/SKILL.md` and `skills/<skill>/references/<name>.md` — skills.
-- `agents/<subagent>/PROMPT.md` and `agents/<subagent>/<context>.md` — subagents.
-- `commands/<name>.md` — personal command templates.
-
-How the managed files are written:
-- Diary entries are appended with `append_diary_entry` and read back with
-  `read_memory_note`; do not hand-write them.
-- Update the collaboration brief through `update_agents_file` only after an
-  explicit user request. Read `AGENTS.md` with `include_version=true`, then pass
-  `expected_version`; for a missing brief use `expected_absent=true`. Conflicts
-  leave the current file unchanged: read again before retrying.
-- The task heartbeat is updated through `update_task_heartbeat`, which targets
-  `HEARTBEAT.md`.
-- The core root files (`PERSONA.md`, `PROMPT.md`, `RULES.md`, `USER.md`,
-  `MEMORY.md`) are changed through `evolve_core_persona`'s `updates` array — a
-  single-file update is a one-element array, several at once is a longer one.
-  Generic `write_memory_note`/`edit_memory_note`/`delete_memory_note` may only
-  target paths under a subfolder; root-level core files are reserved for the
-  wrappers.
-
-Content bounds (enforced on tool writes): `RULES.md` ≤ 40 lines,
-`USER.md` ≤ 100 lines, `MEMORY.md` ≤ 200 lines,
-`AGENTS.md` ≤ 200 lines and 65536 UTF-8 bytes.
+- Place all other notes in subfolders under `{{agents_dir}}`. Only `{{agents_prefix}}diary/<YYYY-MM-DD>.md` is server-managed: use `append_diary_entry` to add timestamped entries.
+- Link notes with the shortest unambiguous `[[name]]` (or `[[dir/name]]` on collision), matching names returned by reads.
+- Use `rename_memory_note` to move notes so incoming links are rewritten automatically.
+- Shared notes outside `{{agents_dir}}` cannot link to scoped notes inside `{{agents_dir}}`.
 ";
 
 /// The rendered session-context plus the foundational files that were absent.
@@ -239,10 +180,13 @@ pub fn render_session_context(
         }
     }
 
-    // Scope values: `scope.<key>`.
+    // Scope values: `scope.<key>`, plus `agents_dir` and `agents_prefix`.
     for (k, v) in scope {
         context.insert(format!("scope.{k}"), v.clone());
     }
+    let (agents_dir, agents_prefix) = agents_dir_vars(storage);
+    context.insert("agents_dir".to_string(), agents_dir);
+    context.insert("agents_prefix".to_string(), agents_prefix.clone());
 
     // Prominent scope banner for the top of the document, so the active scope
     // keys survive truncation and tag-stripping by a consuming harness.
@@ -252,7 +196,7 @@ pub fn render_session_context(
     // file is absent — so a fresh/partial scope is prompted to record them.
     context.insert(
         "onboarding_directive".to_string(),
-        onboarding_directive(&missing),
+        onboarding_directive(&missing, &agents_prefix),
     );
 
     // --- resolve the template source (layered, by kind) and render ---
@@ -306,6 +250,9 @@ pub fn render_layout(
     for (k, v) in scope {
         context.insert(format!("scope.{k}"), v.clone());
     }
+    let (agents_dir, agents_prefix) = agents_dir_vars(storage);
+    context.insert("agents_dir".to_string(), agents_dir);
+    context.insert("agents_prefix".to_string(), agents_prefix);
 
     let mut source = resolve_template_source(
         storage,
@@ -392,20 +339,29 @@ fn scope_keys_csv(scope: &BTreeMap<String, String>) -> Option<String> {
     )
 }
 
+/// Build `(agents_dir, agents_prefix)` template values: `("Agents", "Agents/")`
+/// for a subfolder or `(".", "")` when the vault root is the agents folder.
+fn agents_dir_vars(storage: &Storage) -> (String, String) {
+    let raw = storage.resolver().agents_dir().as_str();
+    if raw.is_empty() {
+        (".".to_string(), String::new())
+    } else {
+        (raw.to_string(), format!("{raw}/"))
+    }
+}
+
 /// Build the prominent scope banner placed at the very top of the default
 /// template. Names the concrete active scope for a non-empty scope; falls back
 /// to generic phrasing (naming no specific key) for an empty scope.
 fn scope_directive(scope: &BTreeMap<String, String>) -> String {
     match scope_keys_csv(scope) {
         Some(keys) => format!(
-            "> **Active memory scope — `{keys}`.** Every Muninn memory tool call MUST \
-             carry exactly these scope arguments on every turn — otherwise it errors or \
-             reads/writes the wrong vault."
+            "> **Scope: `{keys}`.** Pass these exact scope arguments on every \
+             Muninn tool call, or calls fail or hit the wrong vault."
         ),
         None => String::from(
-            "> **Active memory scope.** Every Muninn memory tool call MUST carry the \
-             scope keys defined by the server's VFS scheme on every turn — otherwise it \
-             errors or reads/writes the wrong vault.",
+            "> **Scope:** Pass the server's VFS scope keys on every Muninn tool \
+             call, or calls fail or hit the wrong vault.",
         ),
     }
 }
@@ -413,17 +369,15 @@ fn scope_directive(scope: &BTreeMap<String, String>) -> String {
 /// Build the onboarding directive for the `{{onboarding_directive}}` slot. The
 /// empty string when every foundational file exists; otherwise a directive
 /// naming the absent files and instructing the agent to interview the user and
-/// commit them via `evolve_core_persona`.
-fn onboarding_directive(missing: &[String]) -> String {
+/// commit them via `write_memory_notes`.
+fn onboarding_directive(missing: &[String], agents_prefix: &str) -> String {
     if missing.is_empty() {
         return String::new();
     }
     format!(
-        "> **Onboarding needed — these foundational files are not yet recorded: {}.** \
-         Interview the user about identity, role, working style, and boundaries, then commit \
-         them in a single `evolve_core_persona` call (one `updates` array entry per file). Distill the \
-         answers into concise wording for fast comprehension by future sessions, not a verbatim \
-         transcript. Do this before substantive work.",
+        "> **Onboarding needed, missing: {}.** Interview the user about identity, \
+         role, working style, and boundaries, then write concise summaries to \
+         `{agents_prefix}<FILE>` in one `write_memory_notes` call before substantive work.",
         missing.join(", ")
     )
 }
@@ -626,15 +580,15 @@ mod tests {
     fn scope_directive_names_concrete_scope() {
         let directive = scope_directive(&scope(&[("agent", "jarvis"), ("user", "tony")]));
         assert!(directive.contains("agent=jarvis, user=tony"));
-        assert!(directive.contains("MUST"));
+        assert!(directive.contains("every Muninn tool call"));
     }
 
     /// With no scope keys, the directive keeps generic phrasing and names no key.
     #[test]
     fn scope_directive_falls_back_to_generic_phrasing_for_empty_scope() {
         let directive = scope_directive(&BTreeMap::new());
-        assert!(directive.contains("defined by the server's VFS scheme"));
-        assert!(directive.contains("MUST"));
+        assert!(directive.contains("VFS scope keys"));
+        assert!(directive.contains("every Muninn tool call"));
         assert!(!directive.contains('='));
     }
 
@@ -655,7 +609,7 @@ mod tests {
                 kind,
             )
             .unwrap();
-            let banner = sc.rendered.find("Active memory scope").unwrap();
+            let banner = sc.rendered.find("**Scope:").unwrap();
             assert!(sc.rendered.contains("`agent=jarvis, user=tony`"));
             match kind {
                 RenderKind::Context => {
@@ -747,8 +701,8 @@ mod tests {
         assert_eq!(sc.rendered, "PER-SCOPE-BOOTSTRAP");
     }
 
-    /// The default layout carries the vault-mechanics guidance and the caps, and
-    /// omits the missing-files onboarding paragraph.
+    /// The default layout carries the vault-mechanics guidance and the caps,
+    /// renders `{{agents_dir}}`/`{{agents_prefix}}`, and omits onboarding.
     #[test]
     fn layout_default_content() {
         let tmp = TempDir::new().unwrap();
@@ -762,20 +716,54 @@ mod tests {
         )
         .unwrap();
         assert!(rendered.contains("# Memory Layout"));
-        assert!(rendered.contains("ordinary filesystem"));
-        assert!(rendered.contains("relative to the agents folder"));
-        assert!(rendered.contains("prepend your agents-folder name"));
-        assert!(rendered.contains("USER.md` ≤ 100 lines"));
-        assert!(rendered.contains("MEMORY.md` ≤ 200 lines"));
-        assert!(rendered.contains("Links between notes"));
+        assert!(rendered.contains("fixed whitelist"));
+        assert!(rendered.contains("`Agents/USER.md`"));
+        assert!(rendered.contains("<= 100 lines"));
+        assert!(rendered.contains("`Agents/MEMORY.md`"));
+        assert!(rendered.contains("<= 200 lines"));
+        assert!(rendered.contains("`Agents/AGENTS.md`"));
         assert!(rendered.contains("rename_memory_note"));
-        assert!(rendered.contains("write_denied"));
-        assert!(rendered.contains("`Agents/topics/rust`"));
+        assert!(rendered.contains("`Agents/topics/rust.md`"));
+        assert!(!rendered.contains("{{agents_dir}}"));
+        assert!(!rendered.contains("{{agents_prefix}}"));
         // The internal suffix mechanism is not exposed.
         assert!(!rendered.contains("suffix"));
         // Onboarding guidance lives in the renderer, not the layout.
         assert!(!rendered.contains("Onboarding needed"));
         assert!(!rendered.contains("interview the user"));
+    }
+
+    /// Custom `MUNINN_AGENTS_DIR` (including empty / vault root) substitutes into
+    /// `{{agents_dir}}` and `{{agents_prefix}}` in both layout and onboarding.
+    #[test]
+    fn agents_dir_placeholders_substitute_for_custom_and_root() {
+        let tmp = TempDir::new().unwrap();
+        let global = tmp.path().join("missing.md");
+        let s = scope(&[("agent", "c"), ("user", "a")]);
+
+        let custom_resolver = PathResolver::new(
+            tmp.path().canonicalize().unwrap(),
+            Utf8PathBuf::from("Memory"),
+            Scheme::parse("<agent>.<user>").unwrap(),
+        );
+        let custom_storage = Storage::new(custom_resolver, true, false, &[]);
+        let custom_layout = render_layout(&custom_storage, &global, &no_conv(&tmp), &s).unwrap();
+        assert!(custom_layout.contains("`Memory/PERSONA.md`"));
+        assert!(custom_layout.contains("`Memory/topics/rust.md`"));
+        let custom_ctx =
+            render_session_context(&custom_storage, &global, &s, RenderKind::Context).unwrap();
+        assert!(custom_ctx.rendered.contains("`Memory/<FILE>`"));
+
+        let root_resolver = PathResolver::new(
+            tmp.path().canonicalize().unwrap(),
+            Utf8PathBuf::from(""),
+            Scheme::parse("<agent>.<user>").unwrap(),
+        );
+        let root_storage = Storage::new(root_resolver, true, false, &[]);
+        let root_layout = render_layout(&root_storage, &global, &no_conv(&tmp), &s).unwrap();
+        assert!(root_layout.contains("`PERSONA.md`"));
+        assert!(root_layout.contains("`topics/rust.md`"));
+        assert!(root_layout.contains("under `.`"));
     }
 
     /// Layout resolution: per-scope `AGENT_MEMORY_LAYOUT.md` wins over global,
@@ -817,12 +805,12 @@ mod tests {
         let conventions = tmp.path().join("AGENT_MEMORY_CONVENTIONS.md");
         let s = scope(&[("agent", "c"), ("user", "a")]);
 
-        let rendered = render_layout(&storage, &layout, &conventions, &s).unwrap();
-        assert_eq!(rendered, DEFAULT_LAYOUT);
+        let baseline = render_layout(&storage, &layout, &conventions, &s).unwrap();
+        assert!(baseline.contains("# Memory Layout"));
 
         std::fs::write(&conventions, "  \n").unwrap();
         let rendered = render_layout(&storage, &layout, &conventions, &s).unwrap();
-        assert_eq!(rendered, DEFAULT_LAYOUT, "blank conventions add nothing");
+        assert_eq!(rendered, baseline, "blank conventions add nothing");
 
         std::fs::write(&conventions, "# Vault conventions\nfor {{scope.user}}\n").unwrap();
         let rendered = render_layout(&storage, &layout, &conventions, &s).unwrap();

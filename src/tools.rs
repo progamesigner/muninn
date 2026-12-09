@@ -39,9 +39,6 @@ const MAX_LIMIT: u64 = 1000;
 const MAX_BATCH_READ: usize = 20;
 /// The maximum number of entries accepted by `write_memory_notes`.
 const MAX_BATCH_WRITE: usize = 20;
-/// The maximum number of entries accepted by `evolve_core_persona`'s `updates`
-/// array (one per foundational file).
-const MAX_BATCH_EVOLVE: usize = 5;
 
 /// The set of tool names this server exposes, in advertised order.
 pub const TOOL_NAMES: &[&str] = &[
@@ -56,45 +53,88 @@ pub const TOOL_NAMES: &[&str] = &[
     "read_note_properties",
     "update_note_properties",
     "load_session_context",
-    "evolve_core_persona",
-    "update_agents_file",
-    "update_task_heartbeat",
     "append_diary_entry",
 ];
+
+/// Policy metadata for one of the seven whitelisted root files inside the agents folder.
+#[derive(Clone, Copy)]
+struct CoreRootSpec {
+    filename: &'static str,
+    line_cap: Option<usize>,
+    byte_cap: Option<usize>,
+    require_cas: bool,
+}
+
+/// Look up the root-file policy for a whitelisted core filename.
+fn core_root_spec(filename: &str) -> Option<CoreRootSpec> {
+    match filename {
+        "PERSONA.md" => Some(CoreRootSpec {
+            filename: "PERSONA.md",
+            line_cap: None,
+            byte_cap: None,
+            require_cas: false,
+        }),
+        "PROMPT.md" => Some(CoreRootSpec {
+            filename: "PROMPT.md",
+            line_cap: None,
+            byte_cap: None,
+            require_cas: false,
+        }),
+        "RULES.md" => Some(CoreRootSpec {
+            filename: "RULES.md",
+            line_cap: Some(40),
+            byte_cap: None,
+            require_cas: false,
+        }),
+        "USER.md" => Some(CoreRootSpec {
+            filename: "USER.md",
+            line_cap: Some(100),
+            byte_cap: None,
+            require_cas: false,
+        }),
+        "MEMORY.md" => Some(CoreRootSpec {
+            filename: "MEMORY.md",
+            line_cap: Some(200),
+            byte_cap: None,
+            require_cas: false,
+        }),
+        "HEARTBEAT.md" => Some(CoreRootSpec {
+            filename: "HEARTBEAT.md",
+            line_cap: None,
+            byte_cap: None,
+            require_cas: false,
+        }),
+        "AGENTS.md" => Some(CoreRootSpec {
+            filename: "AGENTS.md",
+            line_cap: Some(200),
+            byte_cap: Some(65536),
+            require_cas: true,
+        }),
+        _ => None,
+    }
+}
 
 // --- schemars structs (tool-specific fields only; scope fields are merged in) ---
 
 #[derive(JsonSchema, Deserialize)]
 #[allow(dead_code)]
 struct ListFields {
-    /// Optional virtual-path prefix to filter by: relative to the agents folder
-    /// (`topics/rust`) or to the vault root (`Agents/topics/rust`).
+    /// Optional path prefix (e.g. `topics/rust` or `Agents/topics/rust`).
     #[serde(default)]
     path_prefix: Option<String>,
-    /// Optional glob pattern matched against each entry's clean, vault-root-relative
-    /// virtual path (e.g. `Agents/diary/2026-*`, `**/release.md`). Supports `*`, `**`,
-    /// `?`, and character classes. Composes with `path_prefix` via AND (both must
-    /// match). Filters paths only; reads no note contents.
+    /// Optional glob matched against vault-root paths (e.g. `Agents/diary/2026-*`).
     #[serde(default)]
     glob: Option<String>,
-    /// Optional ordering of results by clean virtual path: `name_asc` (the
-    /// default) returns ascending path order; `name_desc` returns descending.
-    /// Ordering is applied before pagination, so `limit`/`cursor` page over the
-    /// ordered set.
+    /// Sort order: `name_asc` (default) or `name_desc`.
     #[serde(default)]
     order: Option<String>,
-    /// Maximum number of entries to return (default 200, maximum 1000).
+    /// Page size (default 200, max 1000).
     #[serde(default)]
     limit: Option<u64>,
-    /// Opaque pagination cursor returned by a previous call.
+    /// Opaque pagination cursor from a previous call.
     #[serde(default)]
     cursor: Option<String>,
-    /// Optional selector for what the items represent: `files` (the default)
-    /// returns individual note virtual paths; `dirs` returns the distinct
-    /// directory virtual paths derived from the visible set — every ancestor
-    /// directory of a visible note, deduplicated and deterministically ordered.
-    /// The `dirs` view honors `path_prefix`/`glob` and pagination and reads no
-    /// note contents.
+    /// Return `files` (default) or distinct ancestor `dirs`.
     #[serde(default)]
     view: Option<String>,
 }
@@ -116,28 +156,24 @@ enum ListView {
 #[derive(JsonSchema)]
 #[allow(dead_code)]
 struct PathFields {
-    /// The virtual path of the note, relative to the vault root.
+    /// Vault-root-relative virtual path.
     path: String,
 }
 
-/// One `read_memory_notes` entry: a bare virtual path (the whole note) or an
-/// object requesting a line range of that note.
 #[derive(JsonSchema)]
 #[serde(untagged)]
 #[allow(dead_code)]
 enum BatchReadEntry {
-    /// A virtual path, relative to the vault root; the whole note is returned.
+    /// Vault-root-relative virtual path (whole note).
     Path(String),
-    /// A path with an optional line range, with the same `offset`/`limit`
-    /// semantics as `read_memory_note`; the entry's result additionally carries
-    /// `total_lines`.
+    /// Path with an optional 1-based line range.
     Ranged {
-        /// The virtual path of the note, relative to the vault root.
+        /// Vault-root-relative virtual path.
         path: String,
-        /// 1-based line number of the first returned line.
+        /// 1-based start line.
         #[schemars(range(min = 1))]
         offset: Option<u64>,
-        /// Maximum number of lines to return (default: all remaining lines).
+        /// Maximum lines to return.
         #[schemars(range(min = 1))]
         limit: Option<u64>,
     },
@@ -146,205 +182,113 @@ enum BatchReadEntry {
 #[derive(JsonSchema)]
 #[allow(dead_code)]
 struct BatchReadFields {
-    /// 1 to 20 entries, each either a vault-root-relative virtual path string
-    /// (the whole note) or an object `{ path, offset?, limit? }` requesting a
-    /// line range of that note. The result carries one `notes` entry per
-    /// requested path, in request order: `{ path, content }` on success or
-    /// `{ path, error: { code, message } }` on failure, plus `total_lines` when
-    /// a range was requested. Per-path failures (e.g. `not_found`,
-    /// `path_not_permitted`) do not fail the call.
+    /// 1 to 20 paths or `{ path, offset?, limit? }` objects.
     paths: Vec<BatchReadEntry>,
 }
 
 #[derive(JsonSchema)]
 #[allow(dead_code)]
 struct ReadFields {
-    /// The virtual path of the note, relative to the vault root.
+    /// Vault-root-relative virtual path.
     path: String,
-    /// Optional 1-based line number of the first returned line (default 1).
-    /// When `offset` or `limit` is supplied, the structured result additionally
-    /// carries `total_lines` — the line count of the full note — and an offset
-    /// past the last line returns empty content rather than an error.
+    /// Optional 1-based start line (adds `total_lines` to the result).
     #[schemars(range(min = 1))]
     offset: Option<u64>,
-    /// Optional maximum number of lines to return, counted from `offset`
-    /// (default: all remaining lines).
+    /// Optional maximum lines to return.
     #[schemars(range(min = 1))]
     limit: Option<u64>,
-    /// When `true`, the structured result additionally carries a `backlinks`
-    /// array: the clean virtual path of every visible note containing at least
-    /// one link that resolves to this note, deduplicated and sorted ascending.
-    /// Absent or `false` leaves the response unchanged.
+    /// When `true`, also return sorted `backlinks` to this note.
     backlinks: Option<bool>,
-    /// Include an opaque version of the complete stored bytes in the structured
-    /// result, before link stripping or line slicing. Absent or false preserves
-    /// the default response. Pass the version to update_agents_file.
+    /// When `true`, include an opaque `version` token for CAS writes/edits.
     include_version: Option<bool>,
 }
 
 #[derive(JsonSchema)]
 #[allow(dead_code)]
-struct BriefFields {
-    /// Complete replacement collaboration brief: at most 200 lines and 65536
-    /// UTF-8 bytes, including after wikilink expansion. Tasks belong in HEARTBEAT.
+struct WriteFields {
+    /// Vault-root-relative virtual path.
+    path: String,
+    /// Full note content, or verbatim bytes to append when `append: true`.
     content: String,
-    /// Version returned by a read with include_version=true, or null for initial
-    /// creation. Exactly one of a nonempty version or expected_absent=true is required.
+    /// Append verbatim to the existing note instead of replacing it.
+    append: Option<bool>,
+    /// Expected `version` from a read with `include_version: true` (CAS write; required for `AGENTS.md`).
     expected_version: Option<String>,
-    /// True only when creating a brief previously observed to be absent. An
-    /// existing brief causes conflict; never falls back to unconditional overwrite.
+    /// Set `true` only when creating a note expected to be absent (CAS create; mutually exclusive with `expected_version`).
     expected_absent: Option<bool>,
 }
 
 #[derive(JsonSchema)]
 #[allow(dead_code)]
-struct WriteFields {
-    /// The virtual path of the note, relative to the vault root.
-    path: String,
-    /// The full new contents of the note; with `append: true`, the bytes to
-    /// append instead.
-    content: String,
-    /// When `true`, `content` is appended to the existing note verbatim —
-    /// exact bytes, no implicit separator — and a missing note is created with
-    /// `content` as its full body. Absent or `false` replaces the whole note.
-    append: Option<bool>,
-}
-
-/// One `write_memory_notes` entry: a note to write, with the same per-entry
-/// semantics as `write_memory_note`.
-#[derive(JsonSchema)]
-#[allow(dead_code)]
 struct BatchWriteEntry {
-    /// The virtual path of the note, relative to the vault root.
+    /// Vault-root-relative virtual path.
     path: String,
-    /// The full new contents of the note; with `append: true`, the bytes to
-    /// append instead.
+    /// Full note content, or verbatim bytes to append when `append: true`.
     content: String,
-    /// When `true`, `content` is appended to the existing note verbatim —
-    /// exact bytes, no implicit separator — and a missing note is created with
-    /// `content` as its full body. Absent or `false` replaces the whole note.
+    /// Append verbatim instead of replacing.
     append: Option<bool>,
 }
 
 #[derive(JsonSchema)]
 #[allow(dead_code)]
 struct BatchWriteFields {
-    /// 1 to 20 entries, each `{ path, content, append? }` with the same
-    /// per-entry semantics as `write_memory_note`. Every entry is fully
-    /// validated (path, policy, visibility, link expansion) before any file is
-    /// touched: any failure rejects the whole call with no writes, as do an
-    /// empty or oversized array, a malformed entry, and two entries resolving
-    /// to the same virtual path. A `[[wikilink]]` may target a note created by
-    /// another entry of the same call — resolution is order-independent. The
-    /// result carries one `{ path, bytes_written }` entry per note, in request
-    /// order. Each applied entry is atomic and indexed for recall
-    /// synchronously, but the batch is not transactional across entries: a
-    /// crash mid-apply may leave a prefix of the batch applied.
+    /// 1 to 20 `{ path, content, append? }` entries.
     notes: Vec<BatchWriteEntry>,
 }
 
 #[derive(JsonSchema)]
 #[allow(dead_code)]
 struct EditFields {
-    /// The virtual path of the note, relative to the vault root.
+    /// Vault-root-relative virtual path.
     path: String,
-    /// The exact string to replace. It must occur exactly once in the file.
+    /// Exact text to replace (must occur once).
     search_string: String,
-    /// The replacement string.
+    /// Replacement text.
     replace_string: String,
+    /// Optional `version` from a read with `include_version: true` (required for `AGENTS.md`).
+    expected_version: Option<String>,
 }
 
 #[derive(JsonSchema)]
 #[allow(dead_code)]
 struct RenameFields {
-    /// The current virtual path of the note, relative to the vault root.
+    /// Current vault-root-relative virtual path.
     path: String,
-    /// The destination virtual path, relative to the vault root. Must not
-    /// already name an existing note.
+    /// Destination vault-root-relative virtual path (must not exist).
     new_path: String,
 }
 
 #[derive(JsonSchema)]
 #[allow(dead_code)]
 struct PropertiesReadFields {
-    /// The virtual path of the note, relative to the vault root.
+    /// Vault-root-relative virtual path.
     path: String,
 }
 
 #[derive(JsonSchema)]
 #[allow(dead_code)]
 struct PropertiesUpdateFields {
-    /// The virtual path of the note, relative to the vault root. The note must
-    /// already exist.
+    /// Vault-root-relative virtual path (must already exist).
     path: String,
-    /// The properties to merge into the note's frontmatter, JSON-encoded as a
-    /// string (e.g. `"{\"status\":\"done\",\"priority\":null}"`) — the caller's
-    /// key set is arbitrary, which a closed JSON Schema object cannot describe,
-    /// so it is carried as an opaque string instead of a nested object. Each
-    /// decoded key is upserted with its JSON value (strings, numbers, booleans,
-    /// arrays, and nested objects round-trip); a key supplied with an explicit
-    /// `null` is deleted. The string must decode to a JSON object; malformed
-    /// JSON or a non-object top-level value is rejected with `invalid_argument`.
+    /// JSON-encoded object of frontmatter keys to upsert (`null` deletes a key), e.g. `{"status":"done","old":null}`.
     properties_json: String,
+    /// Optional `version` from a read with `include_version: true` (required for `AGENTS.md`).
+    expected_version: Option<String>,
 }
 
 #[derive(JsonSchema)]
 #[allow(dead_code)]
-struct EmptyFields {}
-
-/// Which foundational session file `evolve_core_persona` targets.
-#[derive(JsonSchema, Deserialize, Clone, Copy)]
-#[serde(rename_all = "lowercase")]
-#[allow(dead_code)]
-enum Which {
-    Persona,
-    Prompt,
-    Rules,
-    User,
-    Memory,
-}
-
-/// One `evolve_core_persona` `updates` entry: a foundational file and its full
-/// new contents.
-#[derive(JsonSchema)]
-#[allow(dead_code)]
-struct EvolveUpdateEntry {
-    /// Which foundational file to replace: one of persona, prompt, rules, user, memory.
-    which: Which,
-    /// The full new contents of the selected file. `rules` content must be ≤ 40
-    /// lines, `user` content ≤ 100 lines, and `memory` content ≤ 200 lines.
-    content: String,
-}
-
-#[derive(JsonSchema)]
-#[allow(dead_code)]
-struct EvolveFields {
-    /// 1 to 5 `{ which, content }` entries; a single-file update is a
-    /// one-element array. Duplicate `which` values are rejected. Every entry
-    /// is validated — `which` domain, line caps, link expansion — before any
-    /// file is written: any failure rejects the whole call leaving every
-    /// foundational file unchanged. Entries are applied in request order; the
-    /// result carries one `{ which, bytes_written }` entry per update, in
-    /// request order, even when there is only one. Each applied entry is
-    /// atomic, but the call is not transactional across files: a crash
-    /// mid-apply may leave a prefix of the entries applied.
-    updates: Vec<EvolveUpdateEntry>,
-}
-
-#[derive(JsonSchema)]
-#[allow(dead_code)]
-struct ContentOnlyFields {
-    /// The content to write.
-    content: String,
+struct LoadSessionContextFields {
+    /// When `true`, also append the vault layout and conventions document.
+    include_layout: Option<bool>,
 }
 
 #[derive(JsonSchema)]
 #[allow(dead_code)]
 struct DiaryFields {
-    /// The diary entry body.
+    /// Diary entry body.
     content: String,
-    /// Optional short title for the entry; when present the heading reads
-    /// `## <HH:MM:SS> — <title>`, otherwise `## <HH:MM:SS>`.
+    /// Optional heading title (`## <HH:MM:SS> — <title>`).
     title: Option<String>,
 }
 
@@ -366,44 +310,32 @@ enum FilterOpField {
 #[derive(JsonSchema)]
 #[allow(dead_code)]
 struct PropertyFilterField {
-    /// The frontmatter property key.
+    /// Frontmatter property key.
     key: String,
-    /// The comparison: exists, eq, contains, gt, lt, ge, le.
+    /// Comparison: `exists`, `eq`, `contains`, `gt`, `lt`, `ge`, `le`.
     op: FilterOpField,
-    /// The value to compare against (omitted for `exists`).
+    /// Comparison value (omit for `exists`).
     value: Option<String>,
 }
 
 #[derive(JsonSchema)]
 #[allow(dead_code)]
 struct RecallFields {
-    /// Full-text query. On the simple backend this is a case-insensitive
-    /// substring match; on the tantivy backend it is BM25-ranked.
+    /// Full-text query (substring on `simple`, BM25 on `tantivy`).
     query: Option<String>,
-    /// Regular-expression query matched over note content.
+    /// Regular-expression query over note content.
     regex: Option<String>,
-    /// Frontmatter property filters. Requires the tantivy backend; rejected with
-    /// `unsupported` on the simple backend. An empty array means "no property
-    /// filters" — the same as omitting this argument.
+    /// Frontmatter property filters (tantivy only); pass `[]` for none.
     filters: Vec<PropertyFilterField>,
-    /// Include only notes modified at or after this time. Accepts an RFC 3339
-    /// timestamp, or a bare `YYYY-MM-DD` date interpreted as start of day in the
-    /// configured `MUNINN_TIMEZONE`. Bounds are half-open
-    /// (`modified_after ≤ mtime < modified_before`) and compare the filesystem
-    /// mtime, which restores and sync tools may have back-dated. Counts as a
-    /// sufficient predicate on its own: with no `query`/`regex`/`filters`, hits
-    /// are ordered by `modified_at` descending with `score: 1.0` and empty
-    /// `snippets`.
+    /// Include notes modified at or after this RFC 3339 timestamp or `YYYY-MM-DD` date.
     modified_after: Option<String>,
-    /// Include only notes modified strictly before this time. Same accepted
-    /// formats, half-open semantics, and mtime caveat as `modified_after`.
+    /// Include notes modified before this RFC 3339 timestamp or `YYYY-MM-DD` date.
     modified_before: Option<String>,
-    /// Optional virtual-path prefix to filter by: relative to the agents folder
-    /// (`topics/rust`) or to the vault root (`Agents/topics/rust`).
+    /// Optional path prefix (`topics/rust` or `Agents/topics/rust`).
     path_prefix: Option<String>,
-    /// Maximum number of hits to return (default 200, maximum 1000).
+    /// Page size (default 200, max 1000).
     limit: Option<u64>,
-    /// Opaque pagination cursor returned by a previous call.
+    /// Opaque pagination cursor from a previous call.
     cursor: Option<String>,
 }
 
@@ -504,9 +436,6 @@ impl Toolbox {
             "read_note_properties" => Toolbox::read_note_properties,
             "update_note_properties" => Toolbox::update_note_properties,
             "load_session_context" => Toolbox::load_session_context,
-            "evolve_core_persona" => Toolbox::evolve_core_persona,
-            "update_task_heartbeat" => Toolbox::update_task_heartbeat,
-            "update_agents_file" => Toolbox::update_agents_file,
             "append_diary_entry" => Toolbox::append_diary_entry,
             "recall_memory_notes" if self.recall.is_some() => Toolbox::recall_memory_notes,
             _ => return None,
@@ -760,52 +689,80 @@ impl Toolbox {
         VirtualPath::new(&full)
     }
 
-    /// Reject a generic write/edit/delete that targets an agents-folder
-    /// root-level core file. Such files are reserved for the dedicated wrappers
-    /// (`evolve_core_persona`, `update_task_heartbeat`, `update_agents_file`); the returned error
-    /// carries `path_not_permitted` and names the wrapper to use. A no-op for
-    /// subfolder paths and for paths outside the agents folder.
-    fn reject_if_root_reserved(&self, scope: &str, vpath: &VirtualPath) -> Result<(), MuninnError> {
-        if !self.storage.resolver().is_agents_root_level(vpath) {
-            // A directory symlink inside the vault must not let a generic path
-            // reach the same brief entry under a different lexical parent.
-            let resolver = self.storage.resolver();
+    /// Classify a write/edit/delete/rename target against the agents-folder root
+    /// whitelist. Returns `Ok(Some(spec))` for one of the seven whitelisted core
+    /// files, `Err(RootPathNotAllowed)` for any other root-level file (including
+    /// via symlink aliasing into the agents root directory), and `Ok(None)` for
+    /// subfolder paths and paths outside the agents folder.
+    fn classify_root_target(
+        &self,
+        scope: &str,
+        vpath: &VirtualPath,
+    ) -> Result<Option<CoreRootSpec>, MuninnError> {
+        let resolver = self.storage.resolver();
+        let is_root = if resolver.is_agents_root_level(vpath) {
+            true
+        } else {
+            // A directory symlink inside the vault must not let a subfolder path
+            // reach the agents root directory under a different lexical parent.
             let physical = resolver.resolve(scope, vpath)?;
-            let brief = resolver.resolve(scope, &self.agents_vpath("AGENTS.md")?)?;
-            let aliases_brief = physical.as_path().file_name() == brief.as_path().file_name()
-                && physical
-                    .as_path()
-                    .parent()
-                    .and_then(|p| p.canonicalize().ok())
-                    .zip(brief.as_path().parent().and_then(|p| p.canonicalize().ok()))
-                    .is_some_and(|(parent, brief_parent)| parent == brief_parent);
-            if aliases_brief {
-                return Err(MuninnError::RootPathReserved {
-                    virtual_path: vpath.as_str().to_string(),
-                    wrapper: "update_agents_file",
+            let probe = resolver.resolve(scope, &self.agents_vpath("AGENTS.md")?)?;
+            physical
+                .as_path()
+                .parent()
+                .and_then(|p| p.canonicalize().ok())
+                .zip(probe.as_path().parent().and_then(|p| p.canonicalize().ok()))
+                .is_some_and(|(parent, root_dir)| parent == root_dir)
+        };
+        if !is_root {
+            return Ok(None);
+        }
+        let filename = vpath.as_path().file_name().unwrap_or("");
+        match core_root_spec(filename) {
+            Some(spec) => Ok(Some(spec)),
+            None => Err(MuninnError::RootPathNotAllowed {
+                virtual_path: vpath.as_str().to_string(),
+                agents_dir: resolver.agents_dir().as_str().to_string(),
+            }),
+        }
+    }
+
+    /// Validate line and byte caps for a whitelisted core root file.
+    fn check_core_bounds(
+        spec: CoreRootSpec,
+        clean_content: &str,
+        expanded_content: &str,
+    ) -> Result<(), MuninnError> {
+        if let Some(cap) = spec.line_cap {
+            let lines = clean_content.lines().count();
+            if lines > cap {
+                return Err(MuninnError::InvalidArgument {
+                    message: format!(
+                        "{} must not exceed {cap} lines (got {lines}); file left unchanged",
+                        spec.filename
+                    ),
                 });
             }
-            return Ok(());
         }
-        let is_heartbeat = vpath
-            .as_path()
-            .file_name()
-            .is_some_and(|name| name == "HEARTBEAT.md");
-        let is_brief = vpath
-            .as_path()
-            .file_name()
-            .is_some_and(|name| name == "AGENTS.md");
-        let wrapper = if is_brief {
-            "update_agents_file"
-        } else if is_heartbeat {
-            "update_task_heartbeat"
-        } else {
-            "evolve_core_persona"
-        };
-        Err(MuninnError::RootPathReserved {
-            virtual_path: vpath.as_str().to_string(),
-            wrapper,
-        })
+        if let Some(cap) = spec.byte_cap {
+            if clean_content.len() > cap {
+                return Err(MuninnError::InvalidArgument {
+                    message: format!(
+                        "{} must not exceed {cap} UTF-8 bytes; file left unchanged",
+                        spec.filename
+                    ),
+                });
+            }
+            if expanded_content.len() > cap {
+                return Err(MuninnError::InvalidArgument {
+                    message: format!(
+                        "expanded {} must not exceed {cap} UTF-8 bytes; file left unchanged",
+                        spec.filename
+                    ),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Apply the write-side link transform to `content` for a note at `vpath`.
@@ -866,14 +823,28 @@ impl Toolbox {
     }
 
     /// Map a [`PolicyError`] to the appropriate boundary error for `vpath`.
-    fn policy_err(err: PolicyError, vpath: &VirtualPath) -> MuninnError {
+    fn policy_err(&self, err: PolicyError, vpath: &VirtualPath) -> MuninnError {
         match err {
             PolicyError::NotPermitted => MuninnError::PathNotPermitted {
                 virtual_path: vpath.as_str().to_string(),
             },
-            PolicyError::WriteDenied => MuninnError::WriteDenied {
-                virtual_path: vpath.as_str().to_string(),
-            },
+            PolicyError::WriteDenied => {
+                let resolver = self.storage.resolver();
+                let agents_dir = resolver.agents_dir().as_str();
+                if resolver.detect_region(vpath) == Region::OutsideAgentsFolder
+                    && self.policy.gate_write(Region::InsideAgentsFolder).is_ok()
+                    && !agents_dir.is_empty()
+                {
+                    MuninnError::WriteDeniedOutsideAgents {
+                        virtual_path: vpath.as_str().to_string(),
+                        suggested_path: format!("{agents_dir}/{}", vpath.as_str()),
+                    }
+                } else {
+                    MuninnError::WriteDenied {
+                        virtual_path: vpath.as_str().to_string(),
+                    }
+                }
+            }
         }
     }
 
@@ -995,7 +966,7 @@ impl Toolbox {
         let region = resolver.detect_region(vpath);
         self.policy
             .gate_read(region)
-            .map_err(|e| Self::policy_err(e, vpath))?;
+            .map_err(|e| self.policy_err(e, vpath))?;
         let physical = resolver.resolve(scope, vpath)?;
         if !self.storage.is_visible(&physical) {
             return Err(MuninnError::PathNotPermitted {
@@ -1131,28 +1102,110 @@ impl Toolbox {
     }
 
     fn write_memory_note(&self, args: &JsonObject) -> Result<CallToolResult, MuninnError> {
-        let scope = self.resolve_scope(args, &["path", "content", "append"])?;
+        let scope = self.resolve_scope(
+            args,
+            &[
+                "path",
+                "content",
+                "append",
+                "expected_version",
+                "expected_absent",
+            ],
+        )?;
         let vpath = VirtualPath::new(&require_str(args, "path")?)?;
-        let content = require_str(args, "content")?;
+        let raw_content = require_str(args, "content")?;
         let append = opt_bool(args, "append")?.unwrap_or(false);
-        self.reject_if_root_reserved(&scope, &vpath)?;
+        let expected_version = opt_str(args, "expected_version")?;
+        let expected_absent = opt_bool(args, "expected_absent")?.unwrap_or(false);
+        let core_spec = self.classify_root_target(&scope, &vpath)?;
+
+        let cas = match (expected_version.as_deref(), expected_absent) {
+            (None, false) => None,
+            (None, true) => Some(ExpectedState::Absent),
+            (Some(v), false) if !v.trim().is_empty() => Some(ExpectedState::Version(v)),
+            (Some(_), true) => {
+                return Err(MuninnError::InvalidArgument {
+                    message: "provide at most one of expected_version or expected_absent=true"
+                        .to_string(),
+                });
+            }
+            (Some(_), false) => {
+                return Err(MuninnError::InvalidArgument {
+                    message: "expected_version must not be empty".to_string(),
+                });
+            }
+        };
+        if cas.is_some() && append {
+            return Err(MuninnError::InvalidArgument {
+                message: "append cannot be combined with expected_version or expected_absent"
+                    .to_string(),
+            });
+        }
+        if let Some(spec) = core_spec
+            && spec.require_cas
+        {
+            if append {
+                return Err(MuninnError::InvalidArgument {
+                    message: format!(
+                        "{} does not support append; provide full content with expected_version or expected_absent=true",
+                        spec.filename
+                    ),
+                });
+            }
+            if cas.is_none() {
+                return Err(MuninnError::InvalidArgument {
+                    message: format!(
+                        "{} requires expected_version (from include_version=true) or expected_absent=true",
+                        spec.filename
+                    ),
+                });
+            }
+        }
+
         // Gate by policy before the link transform so a read-only/denied region
         // reports its policy error rather than a leak-guard `write_denied`.
         let region = self.storage.resolver().detect_region(&vpath);
         self.policy
             .gate_write(region)
-            .map_err(|e| Self::policy_err(e, &vpath))?;
-        let content = self.expand_links_for(&scope, &vpath, &content)?;
+            .map_err(|e| self.policy_err(e, &vpath))?;
+        let expanded = self.expand_links_for(&scope, &vpath, &raw_content)?;
+        if let Some(spec) = core_spec
+            && !append
+        {
+            Self::check_core_bounds(spec, &raw_content, &expanded)?;
+        }
+
+        if let Some(expected) = cas {
+            let mut version_out = String::new();
+            let mut result = self.gated_write(&scope, &vpath, |physical, storage| {
+                let (written, version) =
+                    storage.modify_conditional(physical, expected, |_| Ok(expanded.clone()))?;
+                version_out = version;
+                Ok(written)
+            })?;
+            let mut value = result
+                .structured_content
+                .take()
+                .expect("gated write returns structured content");
+            value["version"] = json!(version_out);
+            return Ok(ok_json(value));
+        }
+
         self.gated_write(&scope, &vpath, |physical, storage| {
             if append {
                 storage.read_modify_write(physical, |current| {
-                    Ok(match current {
-                        Some(existing) => format!("{existing}{content}"),
-                        None => content.clone(),
-                    })
+                    let combined = match current {
+                        Some(existing) => format!("{existing}{expanded}"),
+                        None => expanded.clone(),
+                    };
+                    if let Some(spec) = core_spec {
+                        let clean_combined = self.strip_links_for(&scope, &combined);
+                        Self::check_core_bounds(spec, &clean_combined, &combined)?;
+                    }
+                    Ok(combined)
                 })
             } else {
-                storage.write_atomic(physical, &content)
+                storage.write_atomic(physical, &expanded)
             }
         })
     }
@@ -1232,16 +1285,26 @@ impl Toolbox {
         };
 
         let mut prepared = Vec::with_capacity(entries.len());
-        for (path, vpath, region, content, append) in entries {
-            self.reject_if_root_reserved(&scope, &vpath)?;
+        for (path, vpath, region, raw_content, append) in entries {
+            let core_spec = self.classify_root_target(&scope, &vpath)?;
+            if let Some(spec) = core_spec
+                && spec.require_cas
+            {
+                return Err(MuninnError::InvalidArgument {
+                    message: format!(
+                        "{} requires versioned updates; use write_memory_note or edit_memory_note with expected_version or expected_absent=true",
+                        spec.filename
+                    ),
+                });
+            }
             self.policy
                 .gate_write(region)
-                .map_err(|e| Self::policy_err(e, &vpath))?;
+                .map_err(|e| self.policy_err(e, &vpath))?;
             let content = match &index {
                 Some(index) => {
-                    crate::wikilink::expand_links(&content, &scope, region, resolver, index)?
+                    crate::wikilink::expand_links(&raw_content, &scope, region, resolver, index)?
                 }
-                None => content,
+                None => raw_content.clone(),
             };
             let physical = resolver.resolve(&scope, &vpath)?;
             if !self.storage.is_visible(&physical) {
@@ -1249,20 +1312,39 @@ impl Toolbox {
                     virtual_path: vpath.as_str().to_string(),
                 });
             }
-            prepared.push((path, region, physical, content, append));
+            if let Some(spec) = core_spec {
+                if append {
+                    let combined_clean = match self.storage.read(&physical) {
+                        Ok(existing) => {
+                            format!("{}{raw_content}", self.strip_links_for(&scope, &existing))
+                        }
+                        Err(MuninnError::NotFound { .. }) => raw_content.clone(),
+                        Err(e) => return Err(e),
+                    };
+                    Self::check_core_bounds(spec, &combined_clean, &content)?;
+                } else {
+                    Self::check_core_bounds(spec, &raw_content, &content)?;
+                }
+            }
+            prepared.push((path, region, physical, content, append, core_spec));
         }
 
         // --- Phase 2: apply in request order. ---
         let mut results = Vec::with_capacity(prepared.len());
-        for (path, region, physical, content, append) in prepared {
+        for (path, region, physical, content, append, core_spec) in prepared {
             let written = if append {
                 // The locked read-modify-write, not precomputed bytes: an
                 // external edit between the phases must not be lost.
                 self.storage.read_modify_write(&physical, |current| {
-                    Ok(match current {
+                    let combined = match current {
                         Some(existing) => format!("{existing}{content}"),
                         None => content.clone(),
-                    })
+                    };
+                    if let Some(spec) = core_spec {
+                        let clean_combined = self.strip_links_for(&scope, &combined);
+                        Self::check_core_bounds(spec, &clean_combined, &combined)?;
+                    }
+                    Ok(combined)
                 })?
             } else {
                 self.storage.write_atomic(&physical, &content)?
@@ -1275,15 +1357,44 @@ impl Toolbox {
     }
 
     fn edit_memory_note(&self, args: &JsonObject) -> Result<CallToolResult, MuninnError> {
-        let scope = self.resolve_scope(args, &["path", "search_string", "replace_string"])?;
+        let scope = self.resolve_scope(
+            args,
+            &[
+                "path",
+                "search_string",
+                "replace_string",
+                "expected_version",
+            ],
+        )?;
         let vpath = VirtualPath::new(&require_str(args, "path")?)?;
         let search = require_str(args, "search_string")?;
         let replace = require_str(args, "replace_string")?;
-        self.reject_if_root_reserved(&scope, &vpath)?;
+        let expected_version = opt_str(args, "expected_version")?;
+        let core_spec = self.classify_root_target(&scope, &vpath)?;
+
+        if let Some(v) = expected_version.as_deref()
+            && v.trim().is_empty()
+        {
+            return Err(MuninnError::InvalidArgument {
+                message: "expected_version must not be empty".to_string(),
+            });
+        }
+        if let Some(spec) = core_spec
+            && spec.require_cas
+            && expected_version.is_none()
+        {
+            return Err(MuninnError::InvalidArgument {
+                message: format!(
+                    "{} requires expected_version (from include_version=true)",
+                    spec.filename
+                ),
+            });
+        }
+
         let region = self.storage.resolver().detect_region(&vpath);
         self.policy
             .gate_write(region)
-            .map_err(|e| Self::policy_err(e, &vpath))?;
+            .map_err(|e| self.policy_err(e, &vpath))?;
         let resolver = self.storage.resolver();
         let physical = resolver.resolve(&scope, &vpath)?;
         if !self.storage.is_visible(&physical) {
@@ -1291,32 +1402,67 @@ impl Toolbox {
                 virtual_path: vpath.as_str().to_string(),
             });
         }
-        // Match against the clean view a reader sees, so a search string may cut through a link.
-        if self.scheme().is_empty() {
-            self.storage
-                .edit_search_replace(&physical, &search, &replace)?;
-        } else {
-            self.storage.edit_with(&physical, |raw| {
+
+        let compute_next = |raw: &str| -> Result<String, MuninnError> {
+            let next = if self.scheme().is_empty() {
+                let count = raw.matches(&search).count();
+                match count {
+                    0 => return Err(MuninnError::EditSearchNotFound),
+                    1 => raw.replacen(&search, &replace, 1),
+                    n => return Err(MuninnError::EditSearchAmbiguous { count: n }),
+                }
+            } else {
                 crate::wikilink::edit_clean_view(raw, &scope, resolver, &search, &replace, |s| {
                     self.expand_links_for(&scope, &vpath, s)
-                })
-            })?;
-        }
+                })?
+            };
+            if let Some(spec) = core_spec {
+                let clean_next = self.strip_links_for(&scope, &next);
+                Self::check_core_bounds(spec, &clean_next, &next)?;
+            }
+            Ok(next)
+        };
+
+        let version_out = if let Some(version) = expected_version.as_deref() {
+            let (_, new_ver) = self.storage.modify_conditional(
+                &physical,
+                ExpectedState::Version(version),
+                |current| {
+                    let existing = current.ok_or_else(|| MuninnError::NotFound {
+                        virtual_path: vpath.as_str().to_string(),
+                    })?;
+                    compute_next(&existing)
+                },
+            )?;
+            Some(new_ver)
+        } else {
+            self.storage.edit_with(&physical, compute_next)?;
+            None
+        };
+
         let replaced = search.len();
         self.recall_on_write(&scope, region, &physical);
         self.backlinks_on_write(&scope, region, &physical);
-        Ok(ok_json(json!({ "chars_replaced": replaced })))
+        let mut result = json!({ "chars_replaced": replaced });
+        if let Some(ver) = version_out {
+            result["version"] = json!(ver);
+        }
+        Ok(ok_json(result))
     }
 
     fn delete_memory_note(&self, args: &JsonObject) -> Result<CallToolResult, MuninnError> {
         let scope = self.resolve_scope(args, &["path"])?;
         let vpath = VirtualPath::new(&require_str(args, "path")?)?;
-        self.reject_if_root_reserved(&scope, &vpath)?;
+        if self.classify_root_target(&scope, &vpath)?.is_some() {
+            return Err(MuninnError::CoreFileProtected {
+                virtual_path: vpath.as_str().to_string(),
+            });
+        }
         let resolver = self.storage.resolver();
         let region = resolver.detect_region(&vpath);
         self.policy
             .gate_write(region)
-            .map_err(|e| Self::policy_err(e, &vpath))?;
+            .map_err(|e| self.policy_err(e, &vpath))?;
         let physical = resolver.resolve(&scope, &vpath)?;
         if !self.storage.is_visible(&physical) {
             return Err(MuninnError::PathNotPermitted {
@@ -1354,19 +1500,28 @@ impl Toolbox {
         let resolver = self.storage.resolver();
 
         // --- Phase 1: validate and compute; no writes. ---
-        // Core files are wrapper-managed on both ends.
-        self.reject_if_root_reserved(&scope, &vpath)?;
-        self.reject_if_root_reserved(&scope, &new_vpath)?;
+        // Core root files cannot be moved or overwritten via rename; non-whitelisted
+        // root paths are rejected by the root whitelist.
+        if self.classify_root_target(&scope, &vpath)?.is_some() {
+            return Err(MuninnError::CoreFileProtected {
+                virtual_path: vpath.as_str().to_string(),
+            });
+        }
+        if self.classify_root_target(&scope, &new_vpath)?.is_some() {
+            return Err(MuninnError::CoreFileProtected {
+                virtual_path: new_vpath.as_str().to_string(),
+            });
+        }
 
         // Both the source's and the destination's region must be policy-writable.
         let src_region = resolver.detect_region(&vpath);
         self.policy
             .gate_write(src_region)
-            .map_err(|e| Self::policy_err(e, &vpath))?;
+            .map_err(|e| self.policy_err(e, &vpath))?;
         let dest_region = resolver.detect_region(&new_vpath);
         self.policy
             .gate_write(dest_region)
-            .map_err(|e| Self::policy_err(e, &new_vpath))?;
+            .map_err(|e| self.policy_err(e, &new_vpath))?;
 
         let src_physical = resolver.resolve(&scope, &vpath)?;
         if !self.storage.is_visible(&src_physical) {
@@ -1432,12 +1587,14 @@ impl Toolbox {
             if referrer == vpath {
                 continue; // the moved note's own content is handled above
             }
-            // Incoming-link rewrites must not bypass the brief's CAS wrapper.
+            // Incoming-link rewrites must not bypass CAS on `AGENTS.md`.
             // Refuse before phase 2 so neither source nor destination changes.
-            if referrer == self.agents_vpath("AGENTS.md")?
-                || !resolver.is_agents_root_level(&referrer)
+            if let Some(spec) = self.classify_root_target(&scope, &referrer)?
+                && spec.require_cas
             {
-                self.reject_if_root_reserved(&scope, &referrer)?;
+                return Err(MuninnError::CoreFileProtected {
+                    virtual_path: referrer.as_str().to_string(),
+                });
             }
             let r_physical = resolver.resolve(&scope, &referrer)?;
             let Ok(r_content) = self.storage.read(&r_physical) else {
@@ -1446,7 +1603,7 @@ impl Toolbox {
             let r_region = resolver.detect_region(&referrer);
             self.policy
                 .gate_write(r_region)
-                .map_err(|e| Self::policy_err(e, &referrer))?;
+                .map_err(|e| self.policy_err(e, &referrer))?;
             let (rewritten, _) = crate::wikilink::retarget_links(
                 &r_content,
                 source_clean,
@@ -1504,14 +1661,35 @@ impl Toolbox {
     }
 
     fn update_note_properties(&self, args: &JsonObject) -> Result<CallToolResult, MuninnError> {
-        let scope = self.resolve_scope(args, &["path", "properties_json"])?;
+        let scope = self.resolve_scope(args, &["path", "properties_json", "expected_version"])?;
         let vpath = VirtualPath::new(&require_str(args, "path")?)?;
         let updates = require_json_object(args, "properties_json")?;
-        self.reject_if_root_reserved(&scope, &vpath)?;
+        let expected_version = opt_str(args, "expected_version")?;
+        let core_spec = self.classify_root_target(&scope, &vpath)?;
+
+        if let Some(v) = expected_version.as_deref()
+            && v.trim().is_empty()
+        {
+            return Err(MuninnError::InvalidArgument {
+                message: "expected_version must not be empty".to_string(),
+            });
+        }
+        if let Some(spec) = core_spec
+            && spec.require_cas
+            && expected_version.is_none()
+        {
+            return Err(MuninnError::InvalidArgument {
+                message: format!(
+                    "{} requires expected_version (from include_version=true)",
+                    spec.filename
+                ),
+            });
+        }
+
         let region = self.storage.resolver().detect_region(&vpath);
         self.policy
             .gate_write(region)
-            .map_err(|e| Self::policy_err(e, &vpath))?;
+            .map_err(|e| self.policy_err(e, &vpath))?;
         let physical = self.storage.resolver().resolve(&scope, &vpath)?;
         if !self.storage.is_visible(&physical) {
             return Err(MuninnError::PathNotPermitted {
@@ -1525,7 +1703,7 @@ impl Toolbox {
         // body is untouched.
         let updates = Value::Object(updates);
         let mut merged = Value::Object(Map::new());
-        self.storage.read_modify_write(&physical, |current| {
+        let apply_merge = |current: Option<String>| -> Result<String, MuninnError> {
             let existing = current.ok_or_else(|| MuninnError::NotFound {
                 virtual_path: vpath.as_str().to_string(),
             })?;
@@ -1538,184 +1716,59 @@ impl Toolbox {
                     message: e.to_string(),
                 }
             })?;
+            if let Some(spec) = core_spec {
+                let clean_next = self.strip_links_for(&scope, &next);
+                Self::check_core_bounds(spec, &clean_next, &next)?;
+            }
             merged = crate::frontmatter::parse(&next).props;
             Ok(next)
-        })?;
+        };
+
+        let version_out = if let Some(version) = expected_version.as_deref() {
+            let (_, new_ver) = self.storage.modify_conditional(
+                &physical,
+                ExpectedState::Version(version),
+                apply_merge,
+            )?;
+            Some(new_ver)
+        } else {
+            self.storage.read_modify_write(&physical, apply_merge)?;
+            None
+        };
         self.recall_on_write(&scope, region, &physical);
         self.backlinks_on_write(&scope, region, &physical);
         // The response is the merged set in the agent-facing clean form, even
         // when untouched existing keys carry suffixed values.
-        Ok(ok_json(
-            json!({ "properties": self.strip_value_links_for(&scope, &merged) }),
-        ))
+        let mut out = json!({ "properties": self.strip_value_links_for(&scope, &merged) });
+        if let Some(ver) = version_out {
+            out["version"] = json!(ver);
+        }
+        Ok(ok_json(out))
     }
 
     fn load_session_context(&self, args: &JsonObject) -> Result<CallToolResult, MuninnError> {
-        // Accept only scope parameters (no `path`/`which`). Always the full
-        // context render; the scope grant is enforced at the call dispatch.
-        let scope = self.scope_map(args, &[])?;
-        let sc = crate::session_context::render_session_context(
+        let scope = self.scope_map(args, &["include_layout"])?;
+        let include_layout = opt_bool(args, "include_layout")?.unwrap_or(false);
+        let mut sc = crate::session_context::render_session_context(
             &self.storage,
             &self.templates.session_context,
             &scope,
             crate::session_context::RenderKind::Context,
         )?;
+        if include_layout {
+            let layout = crate::session_context::render_layout(
+                &self.storage,
+                &self.templates.memory_layout,
+                &self.templates.memory_conventions,
+                &scope,
+            )?;
+            if !layout.trim().is_empty() {
+                sc.rendered = format!("{}\n\n{}", sc.rendered.trim_end(), layout.trim_start());
+            }
+        }
         Ok(ok_json(
             json!({ "rendered": sc.rendered, "missing": sc.missing }),
         ))
-    }
-
-    /// Replace foundational session files via a single required `updates`
-    /// array of 1 to 5 `{ which, content }` entries (a single-file update is
-    /// a one-element array). Every entry is validated — which domain,
-    /// duplicates, line caps, link expansion, policy, visibility — before any
-    /// file is written, then applies in request order.
-    fn evolve_core_persona(&self, args: &JsonObject) -> Result<CallToolResult, MuninnError> {
-        let scope = self.resolve_scope(args, &["updates"])?;
-
-        let raw_updates = match args.get("updates") {
-            Some(Value::Array(items)) => items,
-            Some(_) => {
-                return Err(MuninnError::InvalidArgument {
-                    message: "argument 'updates' must be an array".to_string(),
-                });
-            }
-            None => {
-                return Err(MuninnError::InvalidArgument {
-                    message: "missing required argument 'updates'".to_string(),
-                });
-            }
-        };
-        if raw_updates.is_empty() {
-            return Err(MuninnError::InvalidArgument {
-                message: "argument 'updates' must contain at least one entry".to_string(),
-            });
-        }
-        if raw_updates.len() > MAX_BATCH_EVOLVE {
-            return Err(MuninnError::InvalidArgument {
-                message: format!("argument 'updates' must not exceed {MAX_BATCH_EVOLVE} entries"),
-            });
-        }
-
-        let resolver = self.storage.resolver();
-
-        // --- Phase 1: validate every entry and compute final contents; no writes. ---
-        let mut seen: BTreeSet<&'static str> = BTreeSet::new();
-        let mut prepared = Vec::with_capacity(raw_updates.len());
-        for raw in raw_updates {
-            let (which, content) = parse_evolve_update_entry(raw)?;
-            let (filename, line_cap) = evolve_target(&which)?;
-            if !seen.insert(filename) {
-                return Err(MuninnError::InvalidArgument {
-                    message: format!("duplicate which '{which}' in 'updates'"),
-                });
-            }
-            let (vpath, content) =
-                self.prepare_evolve_content(&scope, filename, line_cap, &content)?;
-            let region = resolver.detect_region(&vpath);
-            self.policy
-                .gate_write(region)
-                .map_err(|e| Self::policy_err(e, &vpath))?;
-            let physical = resolver.resolve(&scope, &vpath)?;
-            if !self.storage.is_visible(&physical) {
-                return Err(MuninnError::PathNotPermitted {
-                    virtual_path: vpath.as_str().to_string(),
-                });
-            }
-            prepared.push((which, region, physical, content));
-        }
-
-        // --- Phase 2: apply in request order. ---
-        let mut results = Vec::with_capacity(prepared.len());
-        for (which, region, physical, content) in prepared {
-            let written = self.storage.write_atomic(&physical, &content)?;
-            self.recall_on_write(&scope, region, &physical);
-            self.backlinks_on_write(&scope, region, &physical);
-            results.push(json!({ "which": which, "bytes_written": written }));
-        }
-        Ok(ok_json(json!({ "results": results })))
-    }
-
-    /// Validate one `evolve_core_persona` target: cap-check the agent-facing
-    /// content, resolve the conventional vpath, and expand links. Returns the
-    /// vpath and the final on-disk content; writes nothing.
-    fn prepare_evolve_content(
-        &self,
-        scope: &str,
-        filename: &'static str,
-        line_cap: Option<usize>,
-        content: &str,
-    ) -> Result<(VirtualPath, String), MuninnError> {
-        if let Some(cap) = line_cap {
-            let lines = content.lines().count();
-            if lines > cap {
-                return Err(MuninnError::InvalidArgument {
-                    message: format!(
-                        "{filename} must not exceed {cap} lines (got {lines}); file left unchanged"
-                    ),
-                });
-            }
-        }
-        let vpath = self.agents_vpath(filename)?;
-        // Expand link targets so core files (e.g. a MEMORY.md index of `[[notes]]`)
-        // resolve in Obsidian; the line caps above count the agent-facing content,
-        // and expansion never changes the line count.
-        let content = self.expand_links_for(scope, &vpath, content)?;
-        Ok((vpath, content))
-    }
-
-    fn update_agents_file(&self, args: &JsonObject) -> Result<CallToolResult, MuninnError> {
-        let scope =
-            self.resolve_scope(args, &["content", "expected_version", "expected_absent"])?;
-        let content = require_str(args, "content")?;
-        let version = opt_str(args, "expected_version")?;
-        let absent = opt_bool(args, "expected_absent")?.unwrap_or(false);
-        let expected = match (version.as_deref(), absent) {
-            (None, true) => ExpectedState::Absent,
-            (Some(version), false) if !version.trim().is_empty() => ExpectedState::Version(version),
-            _ => {
-                return Err(MuninnError::InvalidArgument {
-                    message:
-                        "provide exactly one of nonempty expected_version or expected_absent=true"
-                            .to_string(),
-                });
-            }
-        };
-        const BYTE_CAP: usize = 65536;
-        if content.len() > BYTE_CAP {
-            return Err(MuninnError::InvalidArgument {
-                message: "AGENTS.md must not exceed 65536 UTF-8 bytes; file left unchanged"
-                    .to_string(),
-            });
-        }
-        let (vpath, content) =
-            self.prepare_evolve_content(&scope, "AGENTS.md", Some(200), &content)?;
-        if content.len() > BYTE_CAP {
-            return Err(MuninnError::InvalidArgument {
-                message:
-                    "expanded AGENTS.md must not exceed 65536 UTF-8 bytes; file left unchanged"
-                        .to_string(),
-            });
-        }
-        let mut result = self.gated_write(&scope, &vpath, |physical, storage| {
-            storage.write_conditional(physical, &content, expected)
-        })?;
-        let mut value = result
-            .structured_content
-            .take()
-            .expect("gated write returns structured content");
-        value["version"] = json!(content_version(content.as_bytes()));
-        Ok(ok_json(value))
-    }
-
-    fn update_task_heartbeat(&self, args: &JsonObject) -> Result<CallToolResult, MuninnError> {
-        let scope = self.resolve_scope(args, &["content"])?;
-        let content = require_str(args, "content")?;
-        let vpath = self.agents_vpath("HEARTBEAT.md")?;
-        let content = self.expand_links_for(&scope, &vpath, &content)?;
-        self.gated_write(&scope, &vpath, |physical, storage| {
-            storage.write_atomic(physical, &content)
-        })
     }
 
     fn append_diary_entry(&self, args: &JsonObject) -> Result<CallToolResult, MuninnError> {
@@ -1739,7 +1792,7 @@ impl Toolbox {
         let region = self.storage.resolver().detect_region(&vpath);
         self.policy
             .gate_write(region)
-            .map_err(|e| Self::policy_err(e, &vpath))?;
+            .map_err(|e| self.policy_err(e, &vpath))?;
         let content = self.expand_links_for(&scope, &vpath, &content)?;
         let resolver = self.storage.resolver();
         let physical = resolver.resolve(&scope, &vpath)?;
@@ -1770,7 +1823,7 @@ impl Toolbox {
         let region = resolver.detect_region(vpath);
         self.policy
             .gate_write(region)
-            .map_err(|e| Self::policy_err(e, vpath))?;
+            .map_err(|e| self.policy_err(e, vpath))?;
         let physical = resolver.resolve(scope, vpath)?;
         if !self.storage.is_visible(&physical) {
             return Err(MuninnError::PathNotPermitted {
@@ -2149,52 +2202,6 @@ fn parse_batch_write_entry(entry: &Value) -> Result<(String, String, bool), Muni
     Ok((path.clone(), content.clone(), append))
 }
 
-/// Map an `evolve_core_persona` `which` value to its conventional filename and
-/// optional line cap.
-fn evolve_target(which: &str) -> Result<(&'static str, Option<usize>), MuninnError> {
-    match which {
-        "persona" => Ok(("PERSONA.md", None)),
-        "prompt" => Ok(("PROMPT.md", None)),
-        "rules" => Ok(("RULES.md", Some(40))),
-        "user" => Ok(("USER.md", Some(100))),
-        "memory" => Ok(("MEMORY.md", Some(200))),
-        other => Err(MuninnError::InvalidArgument {
-            message: format!(
-                "which must be one of persona|prompt|rules|user|memory, got '{other}'"
-            ),
-        }),
-    }
-}
-
-/// Parse one `evolve_core_persona` batch entry: a `{ which, content }` object.
-/// A malformed entry is a call-level `invalid_argument` — the batch is
-/// all-or-nothing, so nothing is validated further once any entry is malformed.
-fn parse_evolve_update_entry(entry: &Value) -> Result<(String, String), MuninnError> {
-    let Value::Object(fields) = entry else {
-        return Err(MuninnError::InvalidArgument {
-            message: "argument 'updates' entries must be { which, content } objects".to_string(),
-        });
-    };
-    for key in fields.keys() {
-        if !matches!(key.as_str(), "which" | "content") {
-            return Err(MuninnError::InvalidArgument {
-                message: format!("unexpected key '{key}' in 'updates' entry"),
-            });
-        }
-    }
-    let Some(Value::String(which)) = fields.get("which") else {
-        return Err(MuninnError::InvalidArgument {
-            message: "entries in 'updates' must carry a string 'which'".to_string(),
-        });
-    };
-    let Some(Value::String(content)) = fields.get("content") else {
-        return Err(MuninnError::InvalidArgument {
-            message: "entries in 'updates' must carry a string 'content'".to_string(),
-        });
-    };
-    Ok((which.clone(), content.clone()))
-}
-
 /// Slice `content` to a 1-based line range. Lines are delimited by `\n` with
 /// delimiters preserved — `\r\n` content keeps the `\r` inside its line, and a
 /// missing final newline still counts as a final line — so concatenating
@@ -2326,84 +2333,69 @@ fn build_tools(scheme: &Scheme, recall_enabled: bool) -> Vec<Tool> {
     let mut tools = vec![
         tool(
             "list_memory_notes",
-            "List the virtual paths of memory notes visible to the given scope, with pagination.",
+            "List visible note paths (`view`: `files` or `dirs`), with `path_prefix`, `glob`, `order`, and pagination.",
             merge_schema(scheme, fields_schema::<ListFields>()),
         ),
         tool(
             "read_memory_note",
-            "Read the UTF-8 contents of a single memory note by its virtual path. Optional `offset`/`limit` select a 1-based line range and add `total_lines` (the full note's line count) to the result. Set `backlinks` to also return the visible notes whose links resolve to it. Set `include_version` for an opaque version of the complete stored snapshot, usable with update_agents_file.",
+            "Read a note by vault-root path. Supports `offset`/`limit` line slicing, `backlinks`, and `include_version` for CAS writes.",
             merge_schema(scheme, fields_schema::<ReadFields>()),
         ),
         tool(
             "read_memory_notes",
-            "Read up to 20 memory notes in one call. Each `paths` entry is a virtual path string (whole note) or `{ path, offset?, limit? }` requesting a line range plus `total_lines`. Returns one `notes` entry per requested path, in request order: `{ path, content }` on success or `{ path, error: { code, message } }` on failure. Per-path failures do not fail the call.",
+            "Read 1 to 20 notes in one call (`paths`: path string or `{ path, offset?, limit? }`). Per-path errors do not fail the call.",
             merge_schema(scheme, fields_schema::<BatchReadFields>()),
         ),
         tool(
             "write_memory_note",
-            "Atomically write the full contents of a memory note at the given virtual path.",
+            "Atomically write or append (`append: true`) a note. Supports optional `expected_version` or `expected_absent: true` CAS (required for `AGENTS.md`).",
             merge_schema(scheme, fields_schema::<WriteFields>()),
         ),
         tool(
             "write_memory_notes",
-            "Write up to 20 memory notes in one call. Each `notes` entry is `{ path, content, append? }` with the same semantics as `write_memory_note`. Every entry is validated before any file is touched — any failure rejects the whole call with no writes — and a `[[wikilink]]` may target a note created by another entry of the same call. Entries are applied in request order; returns one `{ path, bytes_written }` result per entry, in request order.",
+            "Write 1 to 20 notes in one call, validated all-or-nothing before writes; supports cross-links within the batch. Cannot target `AGENTS.md`.",
             merge_schema(scheme, fields_schema::<BatchWriteFields>()),
         ),
         tool(
             "edit_memory_note",
-            "Replace the unique occurrence of a search string in a note and persist atomically.",
+            "Atomically replace the unique occurrence of `search_string` in a note. Supports optional `expected_version` CAS (required for `AGENTS.md`).",
             merge_schema(scheme, fields_schema::<EditFields>()),
         ),
         tool(
             "delete_memory_note",
-            "Delete a single memory note by its virtual path. Folders left empty by the delete are removed (unless the server disables it) and listed in `removed_dirs`.",
+            "Delete one note and prune empty parent directories. Core root files cannot be deleted.",
             merge_schema(scheme, fields_schema::<PathFields>()),
         ),
         tool(
             "rename_memory_note",
-            "Move a single note from `path` to `new_path`, rewriting every visible incoming link (decorations preserved) to resolve to the new location. The destination must not already exist. Folders the move leaves empty at the source are removed (unless the server disables it) and listed in `removed_dirs`.",
+            "Move one note to `new_path` and rewrite all visible incoming links. Core root files cannot be moved.",
             merge_schema(scheme, fields_schema::<RenameFields>()),
         ),
         tool(
             "read_note_properties",
-            "Read a note's frontmatter properties as a JSON object in `{ properties }`. Absent or malformed frontmatter yields an empty object. `[[wikilink]]` targets in string values (including inside arrays and nested objects) are returned in their clean agent-facing form, matching the body view of `read_memory_note`.",
+            "Read a note's YAML frontmatter as `{ properties }` (empty object if absent).",
             merge_schema(scheme, fields_schema::<PropertiesReadFields>()),
         ),
         tool(
             "update_note_properties",
-            "Merge a JSON object into a note's frontmatter atomically. The object is supplied as `properties_json`, a JSON-encoded string (e.g. `\"{\\\"status\\\":\\\"done\\\",\\\"priority\\\":null}\"`), since the caller's key set is arbitrary and cannot be described as a fixed schema; each decoded key is upserted, an explicit `null` deletes a key, and the note body is untouched. `properties_json` must decode to a JSON object — malformed JSON or a non-object value is rejected with `invalid_argument`. The block is created when absent, removed when the merge empties it, and re-serialized in normalized form (stable key order; comments and formatting are not preserved). `[[wikilink]]` targets in string values (including inside arrays and nested objects) are persisted in their resolvable on-disk form, exactly as a whole-file write would store them. Returns the full post-update `{ properties }` (a JSON object, not JSON-encoded) in the clean agent-facing form — what you write is what you read back.",
+            "Merge a JSON object string (`properties_json`) into frontmatter; `null` deletes a key and the body stays untouched. Supports optional `expected_version` (required for `AGENTS.md`).",
             merge_schema(scheme, fields_schema::<PropertiesUpdateFields>()),
         ),
         tool(
             "load_session_context",
-            "Render the full session-context for the active scope: the five foundational files (persona, prompt, rules, user, memory) woven into the configured template, plus a pointer to the layout surface. Returns { rendered, missing }.",
-            merge_schema(scheme, fields_schema::<EmptyFields>()),
-        ),
-        tool(
-            "evolve_core_persona",
-            "Atomically replace foundational session files (persona|prompt|rules|user|memory) via the single required argument `updates`: an array of 1–5 { which, content } entries (no duplicate `which`) — a single-file update is a one-element array. Every entry is validated as a unit before any write; the response always carries `results`, one { which, bytes_written } entry per update, in request order, even for a single entry. When bootstrapping missing foundational files, interview the user first (identity, role, working style, boundaries), distill the answers into your own concise wording, then commit all affected files in one batch call. Enforces caps: RULES.md ≤ 40 lines, USER.md ≤ 100 lines, MEMORY.md ≤ 200 lines.",
-            merge_schema(scheme, fields_schema::<EvolveFields>()),
-        ),
-        tool(
-            "update_agents_file",
-            "Atomically replace the scope's AGENTS.md collaboration brief (200 lines, 65536 UTF-8 bytes). Supply exactly one of expected_version from a versioned read or expected_absent=true for creation. A stale state returns structured conflict without overwriting. Task progress belongs in HEARTBEAT.md.",
-            merge_schema(scheme, fields_schema::<BriefFields>()),
-        ),
-        tool(
-            "update_task_heartbeat",
-            "Atomically replace the scope's HEARTBEAT.md.",
-            merge_schema(scheme, fields_schema::<ContentOnlyFields>()),
+            "Render the full session context (`{ rendered, missing }`). Set `include_layout: true` to append vault layout rules.",
+            merge_schema(scheme, fields_schema::<LoadSessionContextFields>()),
         ),
         tool(
             "append_diary_entry",
-            "Append a timestamped section to today's diary file for the active scope. Accepts an optional `title` for the entry heading.",
+            "Append a timestamped entry to today's `diary/<YYYY-MM-DD>.md` using the server timezone.",
             merge_schema(scheme, fields_schema::<DiaryFields>()),
         ),
     ];
     if recall_enabled {
         tools.push(tool(
             "recall_memory_notes",
-            "Search memory notes by content within the caller's visible set. Returns ranked hits as { path, score (0-1), snippets, modified_at }. `filters` (frontmatter properties; tantivy backend only) is a required argument — pass `[]` when you have no property filters. Supply at least one of `query` (full-text), `regex`, a non-empty `filters`, or the `modified_after`/`modified_before` time bounds. With time bounds alone, hits are ordered by recency. Paginated like list_memory_notes.",
+            "Search notes by `query`, `regex`, `filters` (required; pass `[]` for none), or `modified_after`/`modified_before`. Returns ranked `{ path, score, snippets, modified_at }`.",
             merge_schema(scheme, fields_schema::<RecallFields>()),
         ));
     }
