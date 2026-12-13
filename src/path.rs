@@ -171,7 +171,10 @@ impl PathResolver {
     pub fn prefix_filter(&self, prefix: &str) -> String {
         let prefix = prefix.trim_end_matches('/');
         let agents = self.agents_dir.as_str();
-        let in_channels = self.channels.region_of(Utf8Path::new(prefix)).is_some();
+        // Exact spelling only: a case variant is the caller's own folder.
+        let channels_dir = self.channels.dir();
+        let in_channels = !self.channels.is_disabled()
+            && Utf8Path::new(prefix).starts_with(channels_dir);
         if agents.is_empty()
             || in_channels
             || prefix == agents
@@ -886,6 +889,10 @@ mod tests {
         assert_eq!(r.prefix_filter("Channels/a"), "Channels/a");
         assert_eq!(r.prefix_filter("Channels/"), "Channels");
         assert_eq!(r.prefix_filter("topics"), "Agents/topics");
+        // Only the exact spelling names the channels folder; any other case is an
+        // ordinary folder of the caller's own.
+        assert_eq!(r.prefix_filter("channels"), "Agents/channels");
+        assert_eq!(r.prefix_filter("channels/slack"), "Agents/channels/slack");
     }
 
     #[test]
