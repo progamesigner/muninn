@@ -9,6 +9,13 @@
 - Hidden segments: `src/channels.rs` `config_validation_rejects_bad_layouts`.
 - Rename rule: `tests/channels.rs` `rename_needs_write_access_to_every_channel_referrer`.
 
+## Second review
+
+A second `/code-review high` over the fix commits found two regressions, both fixed:
+
+- Persisted backlink snapshots held edges resolved by the old rule; `SNAPSHOT_VERSION` is now 3, so they rebuild once.
+- A note moved out of its scope resolved its own self-links from the destination region; rename now resolves them where they were authored and checks the leak guard at the destination. `tests/channels.rs` `a_moved_note_keeps_its_link_to_itself`.
+
 ## Checks
 
 `cargo fmt --check`; `cargo clippy --all-targets -D warnings` with all, default and no default features; `cargo test` with all and default features.

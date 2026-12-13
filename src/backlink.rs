@@ -793,9 +793,10 @@ impl BacklinkEngine {
 // --- persistence (MUNINN_RECALL_INDEX_DIR, recall-tantivy builds) ---
 
 /// The backlink snapshot format version. Bump on any change to the serialized
-/// layout; snapshots carrying another version are discarded and rebuilt.
+/// layout or to how stored edges are resolved; snapshots carrying another version
+/// are discarded and rebuilt.
 #[cfg(feature = "recall-tantivy")]
-const SNAPSHOT_VERSION: u32 = 2;
+const SNAPSHOT_VERSION: u32 = 3;
 
 /// The snapshot file inside a scope's persisted directory.
 #[cfg(feature = "recall-tantivy")]
