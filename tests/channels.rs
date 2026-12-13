@@ -439,3 +439,21 @@ fn a_link_resolves_to_a_target_its_note_may_link_to() {
         "write_denied"
     );
 }
+
+#[test]
+fn removing_the_last_note_keeps_the_channel_folder() {
+    let tmp = TempDir::new().unwrap();
+    let tb = toolbox(&tmp, Policy::Namespaced);
+    write(&tb, TONY, "Channels/team/sub/plan.md", "plan").unwrap();
+
+    call(
+        &tb,
+        TONY,
+        "delete_memory_note",
+        json!({"path": "Channels/team/sub/plan.md"}),
+    )
+    .unwrap();
+    // Empty folders inside the channel go; the channel and its parent stay.
+    assert!(!tmp.path().join("Channels/team/sub").exists());
+    assert!(tmp.path().join("Channels/team").is_dir());
+}

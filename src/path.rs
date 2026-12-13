@@ -346,7 +346,8 @@ impl PathResolver {
     }
 
     /// Whether `dir` must survive empty-folder cleanup: the vault root, the agents
-    /// folder, the caller's per-scope root, or anything not strictly inside the vault.
+    /// folder, the caller's per-scope root, the channels folder, a configured
+    /// channel, or anything not strictly inside the vault.
     pub fn is_prune_boundary(&self, dir: &std::path::Path, rendered_scope: &str) -> bool {
         let Ok(rel_std) = dir.strip_prefix(&self.vault_root) else {
             return true;
@@ -355,6 +356,11 @@ impl PathResolver {
             return true;
         };
         if rel.as_str().is_empty() || rel == self.agents_dir {
+            return true;
+        }
+        if !self.channels.is_disabled()
+            && (rel == self.channels.dir() || self.channels.id_for_path(rel.as_str()).is_some())
+        {
             return true;
         }
         if self.scheme.is_empty() {
