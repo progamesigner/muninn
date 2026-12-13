@@ -12,8 +12,12 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(feature = "recall-tantivy")]
+use muninn::backlink::BacklinkEngine;
 use muninn::config::{RecallBackendKind, RecallConfig};
 use muninn::path::PathResolver;
+#[cfg(feature = "recall-tantivy")]
+use muninn::policy::Policy;
 use muninn::recall::RecallEngine;
 use muninn::scheme::Scheme;
 use muninn::storage::Storage;
@@ -172,6 +176,45 @@ fn an_unusable_index_directory_warns_and_the_server_carries_on() {
                 .iter()
                 .any(|m| m.contains("persisted recall index could not be opened")),
             "expected a corruption warning: {messages:?}"
+        );
+    }
+
+    // 3. A backlink snapshot taken under another policy is outdated, not corrupt:
+    //    it is rebuilt without a corruption warning.
+    #[cfg(feature = "recall-tantivy")]
+    {
+        let vault = vault_fixture();
+        let index = TempDir::new().unwrap();
+        let backlinks = |policy: Policy| {
+            let resolver = PathResolver::new(
+                vault.path().canonicalize().unwrap(),
+                camino::Utf8PathBuf::from("Agents"),
+                Scheme::parse("<agent>.<user>").unwrap(),
+            );
+            let storage = Arc::new(Storage::new(resolver, true, false, &[]));
+            let config = RecallConfig {
+                backend: RecallBackendKind::Tantivy,
+                watch_debounce: Duration::from_secs(3600),
+                regex_scan_byte_cap: usize::MAX,
+                max_resident_scopes: 256,
+                freshness: Duration::from_secs(3600),
+                index_dir: Some(index.path().to_path_buf()),
+            };
+            let engine = BacklinkEngine::new(storage, policy.list_visible_regions(false), &config);
+            engine.warm();
+            engine
+        };
+        drop(backlinks(Policy::Namespaced));
+        let before = captured.0.lock().unwrap().len();
+        let reopened = backlinks(Policy::Scoped);
+        assert!(
+            reopened.ingested_count() > 0,
+            "the outdated snapshot must be rebuilt"
+        );
+        let messages: Vec<String> = captured.0.lock().unwrap()[before..].to_vec();
+        assert!(
+            !messages.iter().any(|m| m.contains("corrupt")),
+            "an outdated snapshot is not corrupt: {messages:?}"
         );
     }
 }

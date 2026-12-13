@@ -885,7 +885,7 @@ impl BacklinkEngine {
     }
 
     /// Seed a scope's index from its persisted snapshot. A missing snapshot
-    /// leaves the scope cold; a corrupt or foreign one is discarded and rebuilt
+    /// leaves the scope cold; an outdated (INFO) or corrupt (WARN) one is discarded and rebuilt
     /// from the vault (the reconcile that follows re-reads everything).
     fn load_persisted(&self, sb: &mut ScopeBacklinks) {
         let Some(persist) = &self.persist else {
@@ -897,12 +897,29 @@ impl BacklinkEngine {
         let Ok(bytes) = std::fs::read(dir.join(SNAPSHOT_FILE)) else {
             return; // no snapshot yet: cold build
         };
+        #[derive(serde::Deserialize)]
+        struct Header {
+            version: u32,
+        }
+        // An older format or another region set (policy, ACL) is outdated, not corrupt.
+        if let Ok(header) = serde_json::from_slice::<Header>(&bytes)
+            && header.version != SNAPSHOT_VERSION
+        {
+            tracing::info!(dir = %dir.display(), "rebuilding a backlink index saved by an older format");
+            let _ = crate::recall::persist::wipe_region_index(&dir);
+            return;
+        }
         match serde_json::from_slice::<ScopeSnapshot>(&bytes) {
             Ok(snap)
-                if snap.version == SNAPSHOT_VERSION
-                    && snap.scope == sb.scope
-                    && snap.regions == self.region_names(&sb.regions) =>
+                if snap.scope == sb.scope && snap.regions != self.region_names(&sb.regions) =>
             {
+                tracing::info!(
+                    dir = %dir.display(),
+                    "rebuilding a backlink index saved over another set of readable regions"
+                );
+                let _ = crate::recall::persist::wipe_region_index(&dir);
+            }
+            Ok(snap) if snap.version == SNAPSHOT_VERSION && snap.scope == sb.scope => {
                 let resolver = self.storage.resolver();
                 for rec in snap.notes {
                     let Ok(vpath) = VirtualPath::new(&rec.vpath) else {
