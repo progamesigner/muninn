@@ -4,6 +4,7 @@
 Content-ranked recall over a caller's visible memory notes, backed by per-scope indexes — in memory by default, optionally disk-backed — with structural scope isolation.
 
 ## Requirements
+
 ### Requirement: `recall_memory_notes` tool
 The system SHALL expose a `recall_memory_notes` tool that returns content-ranked
 hits for a query over the caller's visible set. Each hit SHALL be an object
@@ -106,12 +107,7 @@ then path ascending.
   read-path transform, and never exposes another scope's suffix
 
 ### Requirement: Structural per-scope index isolation
-Recall SHALL be backed by per-scope indexes plus a single shared-region index. A
-recall query SHALL open only the caller's own-scope index and,
-when the active policy permits reading the shared region, the shared index. A
-scope's content SHALL reside only in that scope's index, so a recall can never
-return a hit, path, or snippet belonging to another scope — isolation is structural,
-not a query-time filter.
+Recall SHALL be backed by per-scope indexes, one index per configured channel, plus a single shared-region index that excludes the channels folder. A recall query SHALL open only the caller's own-scope index, the index of each channel the caller can read, and, when the active policy permits reading the shared region, the shared index. A scope's content SHALL reside only in that scope's index and a channel's content only in that channel's index, so a recall can never return a hit, path, or snippet belonging to another scope or to a channel the caller cannot read — isolation is structural, not a query-time filter.
 
 #### Scenario: Other scopes' notes are unreachable
 - **WHEN** the tool is invoked for scope `{agent:"jarvis", user:"tony"}` and the vault
@@ -121,8 +117,11 @@ not a query-time filter.
 
 #### Scenario: scoped policy omits the shared index
 - **WHEN** the tool is invoked under policy `scoped`
-- **THEN** the query opens only the caller's own-scope index and returns no hits from
-  the shared region
+- **THEN** the query opens only the caller's own-scope index and its readable channels' indexes, and returns no hits from the shared region
+
+#### Scenario: Unreadable channels are never opened
+- **WHEN** the vault holds matching notes in `Channels/ops` and the caller cannot read `Channels/ops`
+- **THEN** no `Channels/ops` hit, path, or snippet appears, because the query never opens that channel's index
 
 #### Scenario: Ignored and hidden notes never match
 - **WHEN** a note is excluded by hidden filtering or by an active
@@ -179,6 +178,7 @@ substring) and `regex`, and SHALL NOT support frontmatter property `filters`.
 #### Scenario: Recall disabled
 - **WHEN** `MUNINN_RECALL_BACKEND=off`
 - **THEN** the `recall_memory_notes` tool is not present in the tool listing
+
 ### Requirement: In-memory index lifecycle
 Recall indexes SHALL be held entirely in memory by default; the system SHALL NOT
 write any index data to disk unless an index directory is explicitly configured.

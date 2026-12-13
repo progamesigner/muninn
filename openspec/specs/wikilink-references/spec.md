@@ -12,7 +12,9 @@ Resolution is performed against the caller's visible set, ambiguous basenames ar
 qualified with the shortest leading path segments needed to disambiguate, and a
 cross-scope leak guard refuses any write that would persist a scope-suffixed link
 into a shared file.
+
 ## Requirements
+
 ### Requirement: Visible-set link resolution
 
 The system SHALL resolve a `[[wikilink]]` target against the caller's visible set
@@ -87,11 +89,7 @@ shortest names. The agent SHALL never observe a scope suffix in returned content
 
 ### Requirement: Cross-scope link leak prevention
 
-The system SHALL reject a write whose content, in a file in the shared region,
-contains a `[[wikilink]]` that resolves into the caller's own scope, because the
-suffixed physical form would expose the caller's scope to other readers of the
-shared file. The error SHALL name the offending target and the file SHALL be left
-unchanged.
+The system SHALL reject a write whose content contains a link that resolves to a note some readers of the written file cannot read, because persisting it would reveal that note's existence. Reader sets are ordered: a note in the caller's own scope may link to its own scope, to channels the caller can read, and to the shared region; a channel note may link to the same channel and to the shared region; a shared note may link only to the shared region. The error SHALL be `write_denied`, SHALL name the offending target, and the file SHALL be left unchanged. A rename that would retarget an existing link against this order SHALL be refused the same way.
 
 #### Scenario: Shared file linking to a scoped note is rejected
 - **WHEN** policy permits writing the shared file `Actions/release.md`, and the
@@ -104,6 +102,22 @@ unchanged.
 - **WHEN** the caller writes `Actions/release.md` containing `[[changelog]]` where
   `changelog` resolves to the shared `Actions/changelog.md`
 - **THEN** the write succeeds and the persisted content contains `[[changelog]]`
+
+#### Scenario: Channel note linking to a private note is rejected
+- **WHEN** the caller writes `Channels/team/leak.md` containing `[[secret]]` where `secret` resolves into the caller's own scope
+- **THEN** the write is refused with `write_denied` naming `secret`
+
+#### Scenario: Channel note linking to another channel is rejected
+- **WHEN** a reader of both `Channels/ops` and `Channels/team` writes `Channels/ops/leak.md` containing `[[Channels/team/plan]]`
+- **THEN** the write is refused with `write_denied`
+
+#### Scenario: Private note linking to a channel is allowed
+- **WHEN** the caller writes a note in its own scope containing `[[Channels/team/plan]]` and can read `Channels/team`
+- **THEN** the write succeeds and the stored link carries no scope suffix
+
+#### Scenario: Rename into a private location under a channel referrer is rejected
+- **WHEN** `Channels/team/notes.md` links to `Channels/team/draft.md` and the caller renames `Channels/team/draft.md` into its own scope
+- **THEN** the rename is refused with `write_denied`
 
 ### Requirement: Supported link forms
 
@@ -232,4 +246,3 @@ The bidirectional link transform SHALL cover link occurrences inside frontmatter
 #### Scenario: Property links count toward backlinks
 - **WHEN** a visible note's frontmatter contains a property value whose link resolves to a target note
 - **THEN** the referring note appears in the target's backlinks, identical to a body link
-
