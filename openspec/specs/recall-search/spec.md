@@ -337,3 +337,10 @@ before merging and sorting, and the normalized value SHALL be returned as the hi
 - **WHEN** matching hits come from both the caller's scope index and the shared index
 - **THEN** every returned `score` is in 0–1 and the merged result is ordered by the
   normalized score regardless of the differing corpus statistics of the two indexes
+
+### Requirement: Watcher events reach every index
+Every recall index (per scope, per channel, and shared) SHALL reconcile on its next use after a filesystem watcher event, regardless of which caller's query runs first. A query SHALL NOT consume the signal for indexes it does not open.
+
+#### Scenario: Another caller queries first
+- **WHEN** a human edits a note of `Channels/ops`, the watcher fires, and a caller that cannot read `Channels/ops` runs recall first
+- **THEN** the next recall by a reader of `Channels/ops` reflects the edit, within the freshness window
