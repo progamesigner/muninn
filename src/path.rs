@@ -173,8 +173,8 @@ impl PathResolver {
         let agents = self.agents_dir.as_str();
         // Exact spelling only: a case variant is the caller's own folder.
         let channels_dir = self.channels.dir();
-        let in_channels = !self.channels.is_disabled()
-            && Utf8Path::new(prefix).starts_with(channels_dir);
+        let in_channels =
+            !self.channels.is_disabled() && Utf8Path::new(prefix).starts_with(channels_dir);
         if agents.is_empty()
             || in_channels
             || prefix == agents
