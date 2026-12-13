@@ -718,7 +718,15 @@ impl Toolbox {
             &self.templates.memory_layout,
             &self.templates.memory_conventions,
             scope,
+            self.channel_writes(),
         )
+    }
+
+    /// Whether the policy allows writing to any channel (only `readonly` forbids it).
+    fn channel_writes(&self) -> bool {
+        self.policy
+            .gate_write(Region::Channel(crate::channels::ChannelId(0)))
+            .is_ok()
     }
 
     /// Validate that `scope` carries exactly the scheme's placeholder keys
@@ -1836,6 +1844,7 @@ impl Toolbox {
                 &self.templates.memory_layout,
                 &self.templates.memory_conventions,
                 &scope,
+                self.channel_writes(),
             )?;
             if !layout.trim().is_empty() {
                 sc.rendered = format!("{}\n\n{}", sc.rendered.trim_end(), layout.trim_start());

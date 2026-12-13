@@ -123,8 +123,8 @@ Root core files support `read_memory_note`, `write_memory_note`, `edit_memory_no
 - Place all other notes in subfolders under `{{agents_dir}}`. Only `{{agents_prefix}}diary/<YYYY-MM-DD>.md` is server-managed: use `append_diary_entry` to add timestamped entries.
 - Link notes with the shortest unambiguous `[[name]]` (or `[[dir/name]]` on collision), matching names returned by reads.
 - Use `rename_memory_note` to move notes so incoming links are rewritten automatically.
-- Shared notes outside `{{agents_dir}}` cannot link to scoped notes inside `{{agents_dir}}`.
-";
+- A link may only point at a note that every reader of the linking note can read: shared notes outside `{{agents_dir}}` link only to shared notes, and channel notes link only within their channel or to shared notes.
+{{channels}}";
 
 /// The rendered session-context plus the foundational files that were absent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,12 +230,14 @@ pub fn render_session_context(
 /// `{{scope.<key>}}` placeholders an operator override may use; the compiled-in
 /// default contains none. A conventions file (per-scope → global) is appended
 /// after the layout when present, so a vault can add its own rules without
-/// copying the default. Never errors on absence.
+/// copying the default. `channel_writes` is whether the policy allows any channel
+/// write. Never errors on absence.
 pub fn render_layout(
     storage: &Storage,
     global_layout_file: &Path,
     global_conventions_file: &Path,
     scope: &BTreeMap<String, String>,
+    channel_writes: bool,
 ) -> Result<String, MuninnError> {
     let resolver = storage.resolver();
     let rendered_scope =
@@ -253,6 +255,10 @@ pub fn render_layout(
     let (agents_dir, agents_prefix) = agents_dir_vars(storage);
     context.insert("agents_dir".to_string(), agents_dir);
     context.insert("agents_prefix".to_string(), agents_prefix);
+    context.insert(
+        "channels".to_string(),
+        channels_section(storage, scope, channel_writes),
+    );
 
     let mut source = resolve_template_source(
         storage,
@@ -348,6 +354,39 @@ fn agents_dir_vars(storage: &Storage) -> (String, String) {
     } else {
         (raw.to_string(), format!("{raw}/"))
     }
+}
+
+/// The `{{channels}}` layout section: the channels the scope can read, each marked
+/// read/write or read-only. Empty when the scope can read none.
+fn channels_section(
+    storage: &Storage,
+    scope: &BTreeMap<String, String>,
+    channel_writes: bool,
+) -> String {
+    let channels = storage.resolver().channels();
+    let access = channels.access(scope);
+    let lines: Vec<String> = channels
+        .ids()
+        .filter(|id| access.can_read(*id))
+        .map(|id| {
+            let mode = if channel_writes && access.can_write(id) {
+                "read/write"
+            } else {
+                "read-only"
+            };
+            format!("- `{}/` ({mode})", channels.path(id))
+        })
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\n## Channels\n\n\
+         Folders you share with other agents. Every reader sees the same file at the \
+         same path, so pass `expected_version` when you edit a note others may also edit.\n\n\
+         {}\n",
+        lines.join("\n")
+    )
 }
 
 /// Build the prominent scope banner placed at the very top of the default
@@ -713,6 +752,7 @@ mod tests {
             &global,
             &no_conv(&tmp),
             &scope(&[("agent", "c"), ("user", "a")]),
+            true,
         )
         .unwrap();
         assert!(rendered.contains("# Memory Layout"));
@@ -733,6 +773,54 @@ mod tests {
         assert!(!rendered.contains("interview the user"));
     }
 
+    /// The default layout lists the channels the caller can read, marks each
+    /// read/write or read-only, and drops the section when there are none.
+    #[test]
+    fn layout_lists_the_callers_channels() {
+        let tmp = TempDir::new().unwrap();
+        let scheme = Scheme::parse("<agent>.<user>").unwrap();
+        let channels = crate::channels::ChannelSet::parse(
+            r#"{"channels":[{"path":"Channels/team",
+                "read":[{"agent":"c","user":"a"},{"agent":"d","user":"*"}],
+                "write":[{"agent":"c","user":"a"}]}]}"#,
+            "Channels",
+            &scheme,
+            camino::Utf8Path::new("Agents"),
+        )
+        .unwrap();
+        let resolver = PathResolver::new(
+            tmp.path().canonicalize().unwrap(),
+            Utf8PathBuf::from("Agents"),
+            scheme,
+        )
+        .with_channels(channels);
+        let storage = Storage::new(resolver, true, false, &[]);
+        let global = tmp.path().join("missing.md");
+        let layout = |agent: &str, user: &str, writes: bool| {
+            render_layout(
+                &storage,
+                &global,
+                &no_conv(&tmp),
+                &scope(&[("agent", agent), ("user", user)]),
+                writes,
+            )
+            .unwrap()
+        };
+
+        let owner = layout("c", "a", true);
+        assert!(owner.contains("## Channels"), "{owner}");
+        assert!(owner.contains("- `Channels/team/` (read/write)"), "{owner}");
+        let reader = layout("d", "x", true);
+        assert!(
+            reader.contains("- `Channels/team/` (read-only)"),
+            "{reader}"
+        );
+        assert!(layout("c", "a", false).contains("- `Channels/team/` (read-only)"));
+        let stranger = layout("e", "x", true);
+        assert!(!stranger.contains("Channels"), "{stranger}");
+        assert!(!stranger.contains("{{channels}}"));
+    }
+
     /// Custom `MUNINN_AGENTS_DIR` (including empty / vault root) substitutes into
     /// `{{agents_dir}}` and `{{agents_prefix}}` in both layout and onboarding.
     #[test]
@@ -747,7 +835,8 @@ mod tests {
             Scheme::parse("<agent>.<user>").unwrap(),
         );
         let custom_storage = Storage::new(custom_resolver, true, false, &[]);
-        let custom_layout = render_layout(&custom_storage, &global, &no_conv(&tmp), &s).unwrap();
+        let custom_layout =
+            render_layout(&custom_storage, &global, &no_conv(&tmp), &s, true).unwrap();
         assert!(custom_layout.contains("`Memory/PERSONA.md`"));
         assert!(custom_layout.contains("`Memory/topics/rust.md`"));
         let custom_ctx =
@@ -760,7 +849,7 @@ mod tests {
             Scheme::parse("<agent>.<user>").unwrap(),
         );
         let root_storage = Storage::new(root_resolver, true, false, &[]);
-        let root_layout = render_layout(&root_storage, &global, &no_conv(&tmp), &s).unwrap();
+        let root_layout = render_layout(&root_storage, &global, &no_conv(&tmp), &s, true).unwrap();
         assert!(root_layout.contains("`PERSONA.md`"));
         assert!(root_layout.contains("`topics/rust.md`"));
         assert!(root_layout.contains("under `.`"));
@@ -775,11 +864,11 @@ mod tests {
         let global = tmp.path().join("GLOBAL_LAYOUT.md");
         let s = scope(&[("agent", "c"), ("user", "a")]);
 
-        let rendered = render_layout(&storage, &global, &no_conv(&tmp), &s).unwrap();
+        let rendered = render_layout(&storage, &global, &no_conv(&tmp), &s, true).unwrap();
         assert!(rendered.contains("# Memory Layout"));
 
         std::fs::write(&global, "GLOBAL-LAYOUT").unwrap();
-        let rendered = render_layout(&storage, &global, &no_conv(&tmp), &s).unwrap();
+        let rendered = render_layout(&storage, &global, &no_conv(&tmp), &s, true).unwrap();
         assert_eq!(rendered, "GLOBAL-LAYOUT");
 
         write(
@@ -787,7 +876,7 @@ mod tests {
             "Agents/c.a/AGENT_MEMORY_LAYOUT.c.a.md",
             "layout for {{scope.agent}}",
         );
-        let rendered = render_layout(&storage, &global, &no_conv(&tmp), &s).unwrap();
+        let rendered = render_layout(&storage, &global, &no_conv(&tmp), &s, true).unwrap();
         assert_eq!(rendered, "layout for c");
     }
 
@@ -805,20 +894,20 @@ mod tests {
         let conventions = tmp.path().join("AGENT_MEMORY_CONVENTIONS.md");
         let s = scope(&[("agent", "c"), ("user", "a")]);
 
-        let baseline = render_layout(&storage, &layout, &conventions, &s).unwrap();
+        let baseline = render_layout(&storage, &layout, &conventions, &s, true).unwrap();
         assert!(baseline.contains("# Memory Layout"));
 
         std::fs::write(&conventions, "  \n").unwrap();
-        let rendered = render_layout(&storage, &layout, &conventions, &s).unwrap();
+        let rendered = render_layout(&storage, &layout, &conventions, &s, true).unwrap();
         assert_eq!(rendered, baseline, "blank conventions add nothing");
 
         std::fs::write(&conventions, "# Vault conventions\nfor {{scope.user}}\n").unwrap();
-        let rendered = render_layout(&storage, &layout, &conventions, &s).unwrap();
+        let rendered = render_layout(&storage, &layout, &conventions, &s, true).unwrap();
         assert!(rendered.starts_with("# Memory Layout"));
         assert!(rendered.ends_with("\n\n# Vault conventions\nfor a\n"));
 
         write(&tmp, "Agents/c.a/AGENT_MEMORY_CONVENTIONS.c.a.md", "SCOPED");
-        let rendered = render_layout(&storage, &layout, &conventions, &s).unwrap();
+        let rendered = render_layout(&storage, &layout, &conventions, &s, true).unwrap();
         assert!(rendered.ends_with("\n\nSCOPED"));
         assert!(!rendered.contains("Vault conventions"));
     }

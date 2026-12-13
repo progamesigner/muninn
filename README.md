@@ -262,6 +262,7 @@ A **session-context template** weaves the five foundational files (`PERSONA`/`PR
 - `{{files.persona}}`, `{{files.prompt}}`, `{{files.rules}}`, `{{files.user}}`, `{{files.memory}}` — the foundational file contents (a missing file renders a sentinel)
 - `{{scope.<key>}}` — a scope value (e.g. `{{scope.agent}}`); `<key>` is any scheme placeholder
 - `{{agents_dir}}` and `{{agents_prefix}}` — the configured agents folder name (`.` when the vault root is the agents folder) and its slash-terminated prefix (`Agents/` or empty)
+- `{{channels}}` (layout only) — a `## Channels` section listing the [channels](#channels) the scope can read, each marked read/write or read-only; empty when there are none
 - `{{scope_directive}}` — the server-generated banner naming the active scope keys
 - `{{onboarding_directive}}` — empty unless foundational files are missing, then a directive to interview the user and commit them via `write_memory_notes`
 
@@ -351,7 +352,7 @@ A channel is a folder that several scopes read and write together, for example a
 - **Errors do not reveal channels.** A scope that cannot read a channel gets `path_not_permitted` for any path in it, the same as for a missing path. A scope that can read but not write gets `write_denied`.
 - **Search is isolated.** Each channel has its own recall index, and a query opens only the channels the caller can read. `path_prefix` accepts a channel path such as `Channels/team`.
 - **Backlinks follow the reader.** A reader of a channel note sees backlinks from the same channel, from the shared region, and from its own scoped notes, never from another scope's notes.
-- **Session tools ignore channels.** Core files, the diary, the heartbeat and `load_session_context` stay inside the agents folder.
+- **Session files stay private.** Core files, the diary and the heartbeat stay inside the agents folder. The default layout lists the channels the scope can read, so an agent learns where it may share notes.
 
 Channel paths must sit inside the channels folder, must not nest or repeat (compared case-insensitively), and must not overlap the agents folder. `write_memory_note` and `edit_memory_note` take `expected_version`, so agents that write the same channel note can avoid overwriting each other.
 
