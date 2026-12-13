@@ -285,12 +285,38 @@ pub(crate) fn retarget_links(
     resolver: &PathResolver,
     index: &LinkIndex,
 ) -> Result<(String, usize), MuninnError> {
+    retarget_links_authored(
+        content,
+        source_clean_path,
+        destination,
+        rendered_scope,
+        file_region,
+        file_region,
+        resolver,
+        index,
+    )
+}
+
+/// [`retarget_links`] for content written in `authored_in` that will be stored in
+/// `file_region`: links resolve as they were authored, and the leak guard checks
+/// the new location. Differs from `file_region` only for the moved note itself.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn retarget_links_authored(
+    content: &str,
+    source_clean_path: &str,
+    destination: &LinkEntry,
+    rendered_scope: &str,
+    authored_in: Region,
+    file_region: Region,
+    resolver: &PathResolver,
+    index: &LinkIndex,
+) -> Result<(String, usize), MuninnError> {
     let post = post_rename_index(index, source_clean_path, destination);
     let mut count = 0usize;
     let rewritten = rewrite_links(content, |kind, target| {
         let stripped = strip_target(kind, target, rendered_scope, resolver);
         let clean = stripped.as_deref().unwrap_or(target);
-        let selects_source = resolve_target_from(index, kind, clean, file_region)
+        let selects_source = resolve_target_from(index, kind, clean, authored_in)
             .is_some_and(|entry| entry.clean_path == source_clean_path);
         if !selects_source {
             return Ok(None); // resolves elsewhere or dangles — leave verbatim

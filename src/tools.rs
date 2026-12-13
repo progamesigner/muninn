@@ -1643,11 +1643,12 @@ impl Toolbox {
         // destination's region against the post-rename visible set (the
         // cross-scope leak guard surfaces here, before any mutation).
         let clean_content = self.strip_links_for(&scope, &stored);
-        let (retargeted, _) = crate::wikilink::retarget_links(
+        let (retargeted, _) = crate::wikilink::retarget_links_authored(
             &clean_content,
             source_clean,
             &dest_entry,
             &scope,
+            src_region,
             dest_region,
             resolver,
             &index,

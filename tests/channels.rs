@@ -484,3 +484,21 @@ fn rename_needs_write_access_to_every_channel_referrer() {
     )
     .unwrap();
 }
+
+#[test]
+fn a_moved_note_keeps_its_link_to_itself() {
+    let tmp = TempDir::new().unwrap();
+    let tb = toolbox(&tmp, Policy::Readwrite);
+    write(&tb, TONY, "Agents/notes/plan.md", "see [[plan]]").unwrap();
+    write(&tb, TONY, "Notes/plan.md", "an unrelated plan").unwrap();
+
+    call(
+        &tb,
+        TONY,
+        "rename_memory_note",
+        json!({"path": "Agents/notes/plan.md", "new_path": "Projects/plan.md"}),
+    )
+    .unwrap();
+    let moved = read(&tb, TONY, "Projects/plan.md").unwrap();
+    assert_eq!(moved["content"], "see [[Projects/plan]]");
+}
