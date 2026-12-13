@@ -105,6 +105,12 @@ fn parse_folder(raw: &str, what: &str) -> Result<Utf8PathBuf, MuninnError> {
         use camino::Utf8Component::*;
         match component {
             CurDir => {}
+            // Hidden segments would be filtered out of every listing and read.
+            Normal(seg) if seg.starts_with('.') => {
+                return Err(config_err(format!(
+                    "{what} must not contain a hidden (dot-prefixed) segment: {raw:?}"
+                )));
+            }
             Normal(seg) => out.push(seg),
             ParentDir | RootDir | Prefix(_) => {
                 return Err(config_err(format!(
@@ -469,6 +475,15 @@ mod tests {
         );
         assert!(bad(r#"{"channels":[{"path":"Channels/x","extra":1}]}"#).contains("not valid"));
         assert!(bad("nope").contains("not valid"));
+        assert!(bad(r#"{"channels":[{"path":"Channels/.team"}]}"#).contains("hidden"));
+        let err = ChannelSet::parse(
+            r#"{"channels":[]}"#,
+            ".shared",
+            &scheme(),
+            Utf8Path::new("Agents"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("hidden"), "{err}");
     }
 
     #[test]
