@@ -51,7 +51,7 @@ pub fn expand_links(
     index: &LinkIndex,
 ) -> Result<String, MuninnError> {
     rewrite_links(content, |kind, target| {
-        let Some(entry) = resolve_target(index, kind, target) else {
+        let Some(entry) = resolve_target_from(index, kind, target, file_region) else {
             return Ok(None); // dangling — leave verbatim
         };
 
@@ -196,6 +196,7 @@ pub(crate) fn references_to(
     content: &str,
     target_clean_path: &str,
     rendered_scope: &str,
+    from: Region,
     resolver: &PathResolver,
     index: &LinkIndex,
 ) -> bool {
@@ -205,7 +206,7 @@ pub(crate) fn references_to(
         if !found {
             let stripped = strip_target(kind, target, rendered_scope, resolver);
             let clean = stripped.as_deref().unwrap_or(target);
-            found = resolve_target(index, kind, clean)
+            found = resolve_target_from(index, kind, clean, from)
                 .is_some_and(|entry| entry.clean_path == target_clean_path);
         }
         Ok::<_, MuninnError>(None)
@@ -289,7 +290,7 @@ pub(crate) fn retarget_links(
     let rewritten = rewrite_links(content, |kind, target| {
         let stripped = strip_target(kind, target, rendered_scope, resolver);
         let clean = stripped.as_deref().unwrap_or(target);
-        let selects_source = resolve_target(index, kind, clean)
+        let selects_source = resolve_target_from(index, kind, clean, file_region)
             .is_some_and(|entry| entry.clean_path == source_clean_path);
         if !selects_source {
             return Ok(None); // resolves elsewhere or dangles — leave verbatim
@@ -353,10 +354,24 @@ fn strip_markdown_physical(
 /// and their basenames agree. A unique match wins; ties prefer the caller's own
 /// scope, then the lexicographically smallest clean path. Returns `None` when no
 /// visible note matches (a dangling link).
+#[cfg(test)]
 pub(crate) fn resolve_target<'a>(
     index: &'a LinkIndex,
     kind: LinkKind,
     target: &str,
+) -> Option<&'a LinkEntry> {
+    resolve_target_from(index, kind, target, Region::InsideAgentsFolder)
+}
+
+/// [`resolve_target`] for a link written in a note in region `from`: candidates
+/// the note may link to (see [`may_link`]) rank before all others, so a shared or
+/// channel note resolves to a target its readers can see. When only forbidden
+/// candidates match, the best of them is returned so the leak guard can refuse it.
+pub(crate) fn resolve_target_from<'a>(
+    index: &'a LinkIndex,
+    kind: LinkKind,
+    target: &str,
+    from: Region,
 ) -> Option<&'a LinkEntry> {
     // A wikilink target may carry a literal `.md` (Obsidian treats `[[file]]`
     // and `[[file.md]]` as equivalent); strip it before matching, exactly like
@@ -383,8 +398,10 @@ pub(crate) fn resolve_target<'a>(
             Region::OutsideAgentsFolder => 2,
             Region::UnconfiguredChannel => 3,
         };
-        region_rank(a.region)
-            .cmp(&region_rank(b.region))
+        let forbidden = |r: Region| !may_link(from, r);
+        forbidden(a.region)
+            .cmp(&forbidden(b.region))
+            .then_with(|| region_rank(a.region).cmp(&region_rank(b.region)))
             .then_with(|| a.clean_path.cmp(&b.clean_path))
     });
     Some(matches[0])
@@ -934,6 +951,7 @@ mod tests {
             "see [[rust.jarvis.tony]]",
             "Agents/topics/rust",
             "jarvis.tony",
+            Region::InsideAgentsFolder,
             &r,
             &idx,
         ));
@@ -942,6 +960,7 @@ mod tests {
             "see [[rust]]",
             "Agents/topics/rust",
             "jarvis.tony",
+            Region::InsideAgentsFolder,
             &r,
             &idx,
         ));
@@ -967,7 +986,14 @@ mod tests {
         ];
         for content in stored_forms {
             assert!(
-                references_to(content, "Agents/topics/rust", "jarvis.tony", &r, &idx),
+                references_to(
+                    content,
+                    "Agents/topics/rust",
+                    "jarvis.tony",
+                    Region::InsideAgentsFolder,
+                    &r,
+                    &idx
+                ),
                 "{content} should count as a backlink"
             );
         }
@@ -975,6 +1001,7 @@ mod tests {
             "no links here",
             "Agents/topics/rust",
             "jarvis.tony",
+            Region::InsideAgentsFolder,
             &r,
             &idx,
         ));
@@ -996,6 +1023,7 @@ mod tests {
             "[[rust]]",
             "Agents/topics/rust",
             "jarvis.tony",
+            Region::InsideAgentsFolder,
             &r,
             &idx,
         ));
@@ -1003,6 +1031,7 @@ mod tests {
             "[[rust]]",
             "Lang/rust",
             "jarvis.tony",
+            Region::InsideAgentsFolder,
             &r,
             &idx,
         ));
@@ -1011,6 +1040,7 @@ mod tests {
             "[[Lang/rust]]",
             "Lang/rust",
             "jarvis.tony",
+            Region::InsideAgentsFolder,
             &r,
             &idx,
         ));
@@ -1018,6 +1048,7 @@ mod tests {
             "[[Lang/rust]]",
             "Agents/topics/rust",
             "jarvis.tony",
+            Region::InsideAgentsFolder,
             &r,
             &idx,
         ));
@@ -1032,6 +1063,7 @@ mod tests {
             "[[ghost]] and [g](ghost.md)",
             "Agents/topics/rust",
             "jarvis.tony",
+            Region::InsideAgentsFolder,
             &r,
             &idx,
         ));

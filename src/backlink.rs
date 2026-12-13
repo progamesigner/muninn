@@ -203,7 +203,14 @@ pub(crate) fn compute_out_edges(
     resolver: &PathResolver,
     index: &LinkIndex,
 ) -> BTreeSet<String> {
-    compute_link_edges(content, rendered_scope, resolver, index).targets
+    compute_link_edges(
+        content,
+        rendered_scope,
+        Region::InsideAgentsFolder,
+        resolver,
+        index,
+    )
+    .targets
 }
 
 /// [`compute_out_edges`] plus the raw target basenames the content links
@@ -211,6 +218,7 @@ pub(crate) fn compute_out_edges(
 fn compute_link_edges(
     content: &str,
     rendered_scope: &str,
+    from: Region,
     resolver: &PathResolver,
     index: &LinkIndex,
 ) -> ReferrerEdges {
@@ -220,12 +228,19 @@ fn compute_link_edges(
         let stripped = wikilink::strip_target(kind, target, rendered_scope, resolver);
         let clean = stripped.as_deref().unwrap_or(target);
         edges.basenames.insert(link_target_basename(clean));
-        if let Some(entry) = wikilink::resolve_target(index, kind, clean) {
+        if let Some(entry) = wikilink::resolve_target_from(index, kind, clean, from) {
             edges.targets.insert(entry.clean_path.clone());
         }
         Ok::<_, MuninnError>(None)
     });
     edges
+}
+
+/// The region of a referrer note, by its clean virtual path.
+fn referrer_region(resolver: &PathResolver, vpath: &str) -> Region {
+    VirtualPath::new(vpath)
+        .map(|v| resolver.detect_region(&v))
+        .unwrap_or(Region::InsideAgentsFolder)
 }
 
 /// The shift-detection key of a link target or note path: its last segment with
@@ -613,7 +628,8 @@ impl BacklinkEngine {
             }
             if let Ok(body) = self.storage.read(physical) {
                 self.ingested.fetch_add(1, Ordering::AcqRel);
-                let edges = compute_link_edges(&body, &sb.scope, resolver, &sb.forward);
+                let from = referrer_region(resolver, vpath);
+                let edges = compute_link_edges(&body, &sb.scope, from, resolver, &sb.forward);
                 sb.apply_referrer(vpath, Some(edges));
                 sb.manifest.insert(
                     key,
@@ -680,7 +696,8 @@ impl BacklinkEngine {
             };
             if let Ok(body) = self.storage.read(&physical) {
                 self.ingested.fetch_add(1, Ordering::AcqRel);
-                let edges = compute_link_edges(&body, &sb.scope, resolver, &sb.forward);
+                let from = resolver.detect_region(&vpath);
+                let edges = compute_link_edges(&body, &sb.scope, from, resolver, &sb.forward);
                 sb.apply_referrer(&referrer, Some(edges));
             }
         }
@@ -720,7 +737,7 @@ impl BacklinkEngine {
                 }
                 if let Ok(body) = self.storage.read(physical) {
                     self.ingested.fetch_add(1, Ordering::AcqRel);
-                    let edges = compute_link_edges(&body, &sb.scope, resolver, &sb.forward);
+                    let edges = compute_link_edges(&body, &sb.scope, region, resolver, &sb.forward);
                     sb.apply_referrer(&vpath, Some(edges));
                     sb.manifest.insert(
                         key,
@@ -1026,7 +1043,7 @@ mod tests {
             .write_str("The shared rust note.")
             .unwrap();
         tmp.child("Actions/release.md")
-            .write_str("tracks [[rust]]")
+            .write_str("tracks [[topics/rust]], see [[rust]]")
             .unwrap();
         tmp
     }
@@ -1140,7 +1157,14 @@ mod tests {
         for target in candidates {
             assert_eq!(
                 edges.contains(*target),
-                crate::wikilink::references_to(content, target, scope, resolver, idx),
+                crate::wikilink::references_to(
+                    content,
+                    target,
+                    scope,
+                    Region::InsideAgentsFolder,
+                    resolver,
+                    idx
+                ),
                 "target {target} in {content:?}"
             );
         }
@@ -1212,7 +1236,13 @@ mod tests {
         );
         // ...but the dangling basename is still a shift key, so a later
         // membership change recomputes this note.
-        let edges = compute_link_edges("[[ghost]]", "jarvis.tony", &r, &idx);
+        let edges = compute_link_edges(
+            "[[ghost]]",
+            "jarvis.tony",
+            Region::InsideAgentsFolder,
+            &r,
+            &idx,
+        );
         assert!(edges.basenames.contains("ghost"));
     }
 
@@ -1231,7 +1261,9 @@ mod tests {
             let Ok(content) = storage.read(&physical) else {
                 continue;
             };
-            if crate::wikilink::references_to(&content, target_clean, scope, resolver, &index) {
+            let from = resolver.detect_region(&referrer);
+            if crate::wikilink::references_to(&content, target_clean, scope, from, resolver, &index)
+            {
                 out.insert(referrer.as_str().to_string());
             }
         }
@@ -1394,8 +1426,8 @@ mod tests {
             vec!["Actions/release.md", "Agents/notes/memo.md"]
         );
 
-        // Creating the own-scope rust re-points both links (own-scope
-        // preferred).
+        // Creating the own-scope rust re-points the scoped memo (own-scope
+        // preferred); the shared referrer may not link into a scope, so it stays.
         tmp.child("Agents/jarvis.tony/topics/rust.jarvis.tony.md")
             .write_str("own rust")
             .unwrap();
@@ -1409,9 +1441,12 @@ mod tests {
         engine.on_write("jarvis.tony", Region::InsideAgentsFolder, &physical);
         assert_eq!(
             engine.backlinks("jarvis.tony", "Agents/topics/rust"),
-            vec!["Actions/release.md", "Agents/notes/memo.md"]
+            vec!["Agents/notes/memo.md"]
         );
-        assert!(engine.backlinks("jarvis.tony", "Lang/rust").is_empty());
+        assert_eq!(
+            engine.backlinks("jarvis.tony", "Lang/rust"),
+            vec!["Actions/release.md"]
+        );
 
         // Deleting it shifts resolution back to the shared note.
         std::fs::remove_file(physical.as_path()).unwrap();
@@ -1480,11 +1515,15 @@ mod tests {
         std::fs::write(&edited, "now links [[Lang/rust]]").unwrap();
         set_mtime(&edited, 9_000);
 
-        // Under tony, Lang/rust's referrers are the explicit [[Lang/rust]]
-        // links (the shared release note's [[rust]] resolves own-scope).
+        // A shared note may not link into a scope, so the release note's
+        // [[rust]] resolves to Lang/rust under tony as well.
         assert_eq!(
             engine.backlinks("jarvis.tony", "Lang/rust"),
-            vec!["Agents/notes/memo.md", "Agents/notes/plain.md"]
+            vec![
+                "Actions/release.md",
+                "Agents/notes/memo.md",
+                "Agents/notes/plain.md"
+            ]
         );
     }
 
@@ -1508,7 +1547,10 @@ mod tests {
             vec!["Actions/release.md", "Agents/notes/md.md"]
         );
         // And the memo's edge to Lang/rust is gone too.
-        assert!(engine.backlinks("jarvis.tony", "Lang/rust").is_empty());
+        assert_eq!(
+            engine.backlinks("jarvis.tony", "Lang/rust"),
+            vec!["Actions/release.md"]
+        );
     }
 
     /// An external membership change shifts resolution the same way a
@@ -1516,7 +1558,7 @@ mod tests {
     #[test]
     fn external_membership_change_shifts_resolution_on_reconcile() {
         let tmp = TempDir::new().unwrap();
-        tmp.child("Actions/release.md")
+        tmp.child("Agents/jarvis.tony/notes/memo.jarvis.tony.md")
             .write_str("tracks [[rust]]")
             .unwrap();
         tmp.child("Lang/rust.md").write_str("shared rust").unwrap();
@@ -1524,17 +1566,17 @@ mod tests {
         engine.warm();
         assert_eq!(
             engine.backlinks("jarvis.tony", "Lang/rust"),
-            vec!["Actions/release.md"]
+            vec!["Agents/notes/memo.md"]
         );
 
-        // Obsidian creates the own-scope note: the shared referrer's link
+        // Obsidian creates the own-scope note: the scoped referrer's link
         // re-points to it on the next query's reconcile.
         tmp.child("Agents/jarvis.tony/topics/rust.jarvis.tony.md")
             .write_str("own rust")
             .unwrap();
         assert_eq!(
             engine.backlinks("jarvis.tony", "Agents/topics/rust"),
-            vec!["Actions/release.md"]
+            vec!["Agents/notes/memo.md"]
         );
         assert!(engine.backlinks("jarvis.tony", "Lang/rust").is_empty());
     }

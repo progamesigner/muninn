@@ -404,3 +404,38 @@ fn rename_keeps_channel_links_inside_the_reader_order() {
         "write_denied"
     );
 }
+
+#[test]
+fn a_link_resolves_to_a_target_its_note_may_link_to() {
+    let tmp = TempDir::new().unwrap();
+    let tb = toolbox(&tmp, Policy::Readwrite);
+    write(&tb, TONY, "Notes/plan.md", "shared plan").unwrap();
+    write(&tb, TONY, "Channels/team/plan.md", "team plan").unwrap();
+    write(&tb, TONY, "Agents/notes/plan.md", "private plan").unwrap();
+
+    // Shared and channel notes skip candidates they could not link to.
+    write(&tb, TONY, "Notes/todo.md", "see [[plan]]").unwrap();
+    write(&tb, TONY, "Channels/team/todo.md", "see [[plan]]").unwrap();
+
+    let backlinks = |path: &str| {
+        let res = call(
+            &tb,
+            TONY,
+            "read_memory_note",
+            json!({"path": path, "backlinks": true}),
+        )
+        .unwrap();
+        strings(&res.structured_content.unwrap()["backlinks"])
+    };
+    assert_eq!(backlinks("Notes/plan.md"), vec!["Notes/todo.md"]);
+    assert_eq!(
+        backlinks("Channels/team/plan.md"),
+        vec!["Channels/team/todo.md"]
+    );
+    // With only a private candidate the guard still reports the leak.
+    write(&tb, TONY, "Agents/notes/solo.md", "solo").unwrap();
+    assert_eq!(
+        code(write(&tb, TONY, "Notes/x.md", "see [[solo]]")),
+        "write_denied"
+    );
+}
