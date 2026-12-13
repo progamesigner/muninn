@@ -253,7 +253,7 @@ Notes may reference each other with Obsidian `[[wikilink]]` syntax and relative 
 
 Links round-trip transparently. On read you only ever see clean shortest names; on write a link to your own scoped note is rewritten to its on-disk suffixed form so a human browsing the vault in Obsidian can follow it, and a link to a shared note is left clean. Aliases (`[[t|alias]]`), headings (`[[t#h]]`), and embeds (`![[t]]`) are preserved. A link that does not resolve is left verbatim as a dangling link. `edit_memory_note` matches against the clean view too, so a search string may start or end inside a link; only the edited range is rewritten on disk.
 
-A note may only link to a note that all of its own readers can read too, so a link never reveals a note to someone who could not open it. A scoped note may link anywhere it can see. A [channel](#channels) note may link to notes in the same channel and to shared notes. A shared note may link only to shared notes. A link that breaks this rule is rejected with `write_denied`, both on write and when a rename would retarget an existing link that way.
+A note may only link to a note that all of its own readers can read too, so a link never reveals a note to someone who could not open it. A scoped note may link anywhere it can see. A [channel](#channels) note may link to notes in the same channel and to shared notes. A shared note may link only to shared notes. A link that breaks this rule is rejected with `write_denied`, both on write and when a rename would retarget an existing link that way. When a name matches several visible notes, the notes the linking note may link to win, so `[[plan]]` in a shared note picks a shared `plan` over one in your scope; the error appears only when every match is off limits.
 
 ## Session context
 
@@ -350,11 +350,13 @@ A channel is a folder that several scopes read and write together, for example a
 - **Notes carry no scope suffix.** Every reader sees the same file at the same path, such as `Channels/team/plan.md`.
 - **Unconfigured folders are denied.** A path under the channels folder that no channel covers is hidden from listings and answers `path_not_permitted`. A folder created before its ACL is written is never exposed.
 - **Errors do not reveal channels.** A scope that cannot read a channel gets `path_not_permitted` for any path in it, the same as for a missing path. A scope that can read but not write gets `write_denied`.
-- **Search is isolated.** Each channel has its own recall index, and a query opens only the channels the caller can read. `path_prefix` accepts a channel path such as `Channels/team`.
+- **Search is isolated.** Each channel has its own recall index, and a query opens only the channels the caller can read. `path_prefix` accepts a channel path such as `Channels/team`, spelled exactly; any other spelling (`channels/…`) means a folder of your own.
 - **Backlinks follow the reader.** A reader of a channel note sees backlinks from the same channel, from the shared region, and from its own scoped notes, never from another scope's notes.
 - **Session files stay private.** Core files, the diary and the heartbeat stay inside the agents folder. The default layout lists the channels the scope can read, so an agent learns where it may share notes.
+- **Renames repair every visible link.** Renaming a note rewrites links to it in every channel you can read, so it needs write access to each of those channels; otherwise it fails with `write_denied` and nothing changes.
+- **Channel folders stay.** Deleting or moving the last note of a channel removes empty subfolders but keeps the channel folder itself.
 
-Channel paths must sit inside the channels folder, must not nest or repeat (compared case-insensitively), and must not overlap the agents folder. `write_memory_note` and `edit_memory_note` take `expected_version`, so agents that write the same channel note can avoid overwriting each other.
+Channel paths must sit inside the channels folder, must not nest or repeat (compared case-insensitively), must not contain hidden (dot-prefixed) segments, and must not overlap the agents folder. `write_memory_note` and `edit_memory_note` take `expected_version`, so agents that write the same channel note can avoid overwriting each other.
 
 ## Client configuration
 

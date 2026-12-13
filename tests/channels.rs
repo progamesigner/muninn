@@ -457,3 +457,30 @@ fn removing_the_last_note_keeps_the_channel_folder() {
     assert!(!tmp.path().join("Channels/team/sub").exists());
     assert!(tmp.path().join("Channels/team").is_dir());
 }
+
+#[test]
+fn rename_needs_write_access_to_every_channel_referrer() {
+    let tmp = TempDir::new().unwrap();
+    let tb = toolbox(&tmp, Policy::Readwrite);
+    write(&tb, PEPPER, "Notes/spec.md", "spec").unwrap();
+    write(&tb, TONY, "Channels/team/plan.md", "see [[Notes/spec]]").unwrap();
+
+    // Pepper reads the channel but cannot rewrite its link, so the rename stops.
+    assert_eq!(
+        code(call(
+            &tb,
+            PEPPER,
+            "rename_memory_note",
+            json!({"path": "Notes/spec.md", "new_path": "Notes/spec-v2.md"}),
+        )),
+        "write_denied"
+    );
+    assert!(tmp.path().join("Notes/spec.md").is_file());
+    call(
+        &tb,
+        TONY,
+        "rename_memory_note",
+        json!({"path": "Notes/spec.md", "new_path": "Notes/spec-v2.md"}),
+    )
+    .unwrap();
+}
