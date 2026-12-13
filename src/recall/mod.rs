@@ -244,6 +244,8 @@ struct RegionIndex {
     manifest: BTreeMap<PathBuf, FileMeta>,
     backend: Box<dyn BackendIndex>,
     last_reconcile: Option<Instant>,
+    /// The watcher generation this index last reconciled at.
+    seen_generation: u64,
     last_access: Instant,
 }
 
@@ -266,8 +268,10 @@ pub struct RecallEngine {
     state: Mutex<EngineState>,
     /// Set true once the eager build has completed; read by `GET /readyz`.
     ready: AtomicBool,
-    /// Set by the filesystem watcher; forces the next query to reconcile.
-    dirty: std::sync::Arc<AtomicBool>,
+    /// Bumped by the filesystem watcher. An index whose `seen_generation` lags
+    /// reconciles on its next use, so one caller's query never consumes the
+    /// signal another index still needs.
+    generation: std::sync::Arc<AtomicU64>,
     /// The live watcher; kept alive for the engine's lifetime.
     watcher: Mutex<Option<notify::RecommendedWatcher>>,
     /// The persisted-index root, when the operator configured one and the
@@ -338,7 +342,7 @@ impl RecallEngine {
                 channels: HashMap::new(),
             }),
             ready: AtomicBool::new(false),
-            dirty: std::sync::Arc::new(AtomicBool::new(false)),
+            generation: std::sync::Arc::new(AtomicU64::new(0)),
             watcher: Mutex::new(None),
             #[cfg(feature = "recall-tantivy")]
             persist,
@@ -439,10 +443,10 @@ impl RecallEngine {
         if guard.is_some() {
             return;
         }
-        let dirty = self.dirty.clone();
+        let generation = self.generation.clone();
         let mut watcher = match notify::recommended_watcher(move |res: notify::Result<_>| {
             if res.is_ok() {
-                dirty.store(true, Ordering::Release);
+                generation.fetch_add(1, Ordering::AcqRel);
             }
         }) {
             Ok(w) => w,
@@ -554,7 +558,6 @@ impl RecallEngine {
 
         let mut state = self.state.lock().expect("recall state poisoned");
         self.ensure_built(&mut state);
-        let force = self.dirty.swap(false, Ordering::AcqRel);
 
         let include_shared = regions.contains(&Region::OutsideAgentsFolder);
         let include_scope = regions.contains(&Region::InsideAgentsFolder);
@@ -568,7 +571,7 @@ impl RecallEngine {
         if include_scope {
             self.ensure_scope_resident(&mut state, rendered_scope);
             if let Some(idx) = state.scopes.get_mut(rendered_scope) {
-                self.refresh(idx, force);
+                self.refresh(idx);
                 idx.last_access = Instant::now();
                 if has_content {
                     let scan = idx
@@ -589,7 +592,7 @@ impl RecallEngine {
                 continue;
             };
             if let Some(idx) = state.channels.get_mut(id) {
-                self.refresh(idx, force);
+                self.refresh(idx);
                 if has_content {
                     let scan = idx
                         .backend
@@ -603,7 +606,7 @@ impl RecallEngine {
             }
         }
         if include_shared && let Some(idx) = state.shared.as_mut() {
-            self.refresh(idx, force);
+            self.refresh(idx);
             if has_content {
                 let scan = idx
                     .backend
@@ -728,6 +731,7 @@ impl RecallEngine {
             manifest,
             backend,
             last_reconcile: None,
+            seen_generation: 0,
             last_access: Instant::now(),
         }
     }
@@ -768,19 +772,27 @@ impl RecallEngine {
         manifest
     }
 
-    /// Reconcile if the index is stale or the engine was marked dirty.
-    fn refresh(&self, idx: &mut RegionIndex, force: bool) {
+    /// Reconcile if the index is stale or the watcher fired since its last one.
+    fn refresh(&self, idx: &mut RegionIndex) {
         let stale = match idx.last_reconcile {
             None => true,
             Some(t) => t.elapsed() >= self.config.freshness,
         };
-        if force || stale {
-            reconcile_with(idx, &self.storage, &self.ingested);
+        if stale || idx.seen_generation < self.generation.load(Ordering::Acquire) {
+            self.reconcile(idx);
         }
     }
 
     fn reconcile(&self, idx: &mut RegionIndex) {
+        // Read first: an event during the reconcile must trigger another one.
+        idx.seen_generation = self.generation.load(Ordering::Acquire);
         reconcile_with(idx, &self.storage, &self.ingested);
+    }
+
+    /// Simulate a watcher event.
+    #[cfg(test)]
+    fn mark_dirty(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Build a scope index on demand when it was never built or was evicted.
@@ -1064,6 +1076,51 @@ mod tests {
         };
         let engine = RecallEngine::new(storage, config).unwrap();
         (tmp, engine)
+    }
+
+    /// A watcher event must reach every index, not just the one the next query
+    /// happens to open: another scope's query may run first.
+    #[test]
+    fn a_watcher_event_is_not_consumed_by_another_scopes_query() {
+        let tmp = TempDir::new().unwrap();
+        let note = tmp.child("Agents/jarvis.sam/topics/plan.jarvis.sam.md");
+        note.write_str("old words").unwrap();
+        tmp.child("Agents/jarvis.tony/topics/x.jarvis.tony.md")
+            .write_str("tony")
+            .unwrap();
+        let resolver = PathResolver::new(
+            tmp.path().canonicalize().unwrap(),
+            camino::Utf8PathBuf::from("Agents"),
+            Scheme::parse("<agent>.<user>").unwrap(),
+        );
+        let config = RecallConfig {
+            backend: RecallBackendKind::Simple,
+            watch_debounce: std::time::Duration::from_secs(3600),
+            regex_scan_byte_cap: usize::MAX,
+            max_resident_scopes: 256,
+            freshness: std::time::Duration::from_secs(3600),
+            index_dir: None,
+        };
+        let engine =
+            RecallEngine::new(Arc::new(Storage::new(resolver, true, false, &[])), config).unwrap();
+        assert!(
+            !engine
+                .recall("jarvis.sam", BOTH, &query("old"))
+                .unwrap()
+                .hits
+                .is_empty()
+        );
+
+        note.write_str("fresh words").unwrap();
+        engine.mark_dirty();
+        engine.recall("jarvis.tony", BOTH, &query("tony")).unwrap();
+        assert!(
+            !engine
+                .recall("jarvis.sam", BOTH, &query("fresh"))
+                .unwrap()
+                .hits
+                .is_empty()
+        );
     }
 
     fn query(text: &str) -> RecallQuery {

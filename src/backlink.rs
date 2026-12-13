@@ -137,6 +137,8 @@ struct ScopeBacklinks {
     /// physical path → last-processed stat, for the stat-diff reconcile.
     manifest: BTreeMap<PathBuf, FileMeta>,
     last_reconcile: Option<Instant>,
+    /// The watcher generation this index last reconciled at.
+    seen_generation: u64,
     last_access: Instant,
 }
 
@@ -151,6 +153,7 @@ impl ScopeBacklinks {
             forward: LinkIndex::default(),
             manifest: BTreeMap::new(),
             last_reconcile: None,
+            seen_generation: 0,
             last_access: Instant::now(),
         }
     }
@@ -275,8 +278,10 @@ pub struct BacklinkEngine {
     state: Mutex<EngineState>,
     /// Set true once the eager build has completed.
     ready: AtomicBool,
-    /// Set by the filesystem watcher; forces the next query to reconcile.
-    dirty: Arc<AtomicBool>,
+    /// Bumped by the filesystem watcher. A scope index whose `seen_generation`
+    /// lags reconciles on its next query, so one scope's query never consumes the
+    /// signal another scope still needs.
+    generation: Arc<AtomicU64>,
     /// The live watcher; kept alive for the engine's lifetime.
     watcher: Mutex<Option<notify::RecommendedWatcher>>,
     /// How many note bodies have been read for edge computation since
@@ -312,7 +317,7 @@ impl BacklinkEngine {
                 scopes: HashMap::new(),
             }),
             ready: AtomicBool::new(false),
-            dirty: Arc::new(AtomicBool::new(false)),
+            generation: Arc::new(AtomicU64::new(0)),
             watcher: Mutex::new(None),
             ingested: AtomicU64::new(0),
             #[cfg(feature = "recall-tantivy")]
@@ -382,10 +387,10 @@ impl BacklinkEngine {
         if guard.is_some() {
             return;
         }
-        let dirty = self.dirty.clone();
+        let generation = self.generation.clone();
         let mut watcher = match notify::recommended_watcher(move |res: notify::Result<_>| {
             if res.is_ok() {
-                dirty.store(true, Ordering::Release);
+                generation.fetch_add(1, Ordering::AcqRel);
             }
         }) {
             Ok(w) => w,
@@ -417,11 +422,10 @@ impl BacklinkEngine {
     ) -> Vec<String> {
         let mut state = self.state.lock().expect("backlink state poisoned");
         self.ensure_built(&mut state);
-        let force = self.dirty.swap(false, Ordering::AcqRel);
         self.ensure_scope_resident(&mut state, rendered_scope, regions);
         let out = match state.scopes.get_mut(rendered_scope) {
             Some(sb) => {
-                self.refresh(sb, force);
+                self.refresh(sb);
                 sb.last_access = Instant::now();
                 sb.reverse.referrers_of(target_clean)
             }
@@ -504,6 +508,12 @@ impl BacklinkEngine {
         self.regions.clone()
     }
 
+    /// Simulate a watcher event.
+    #[cfg(test)]
+    fn mark_dirty(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
     /// Build a scope index on demand when it was never built or was evicted.
     fn ensure_scope_resident(
         &self,
@@ -522,13 +532,13 @@ impl BacklinkEngine {
         state.scopes.insert(rendered_scope.to_string(), sb);
     }
 
-    /// Reconcile if the index is stale or the engine was marked dirty.
-    fn refresh(&self, sb: &mut ScopeBacklinks, force: bool) {
+    /// Reconcile if the index is stale or the watcher fired since its last one.
+    fn refresh(&self, sb: &mut ScopeBacklinks) {
         let stale = match sb.last_reconcile {
             None => true,
             Some(t) => t.elapsed() >= self.freshness,
         };
-        if force || stale {
+        if stale || sb.seen_generation < self.generation.load(Ordering::Acquire) {
             self.reconcile_scope(sb);
             #[cfg(feature = "recall-tantivy")]
             self.persist_scope(sb);
@@ -568,6 +578,8 @@ impl BacklinkEngine {
     /// basenames of membership changes through the shift recompute so other
     /// notes' re-pointed links converge within the reconcile window.
     fn reconcile_scope(&self, sb: &mut ScopeBacklinks) {
+        // Read first: an event during the reconcile must trigger another one.
+        sb.seen_generation = self.generation.load(Ordering::Acquire);
         let resolver = self.storage.resolver();
         let current = self
             .storage
@@ -1579,6 +1591,29 @@ mod tests {
             vec!["Agents/notes/memo.md"]
         );
         assert!(engine.backlinks("jarvis.tony", "Lang/rust").is_empty());
+    }
+
+    /// A watcher event must reach every scope index, not just the one the next
+    /// query happens to touch.
+    #[test]
+    fn a_watcher_event_is_not_consumed_by_another_scopes_query() {
+        let tmp = fixture_vault();
+        let engine = engine_over(&tmp, Duration::from_secs(3600), 256);
+        engine.warm();
+        assert!(
+            engine
+                .backlinks("jarvis.sam", "Agents/notes/smemo")
+                .is_empty()
+        );
+
+        let note = tmp.path().join("Agents/jarvis.sam/notes/new.jarvis.sam.md");
+        std::fs::write(&note, "see [[smemo]]").unwrap();
+        engine.mark_dirty();
+        engine.backlinks("jarvis.tony", "Agents/topics/rust");
+        assert_eq!(
+            engine.backlinks("jarvis.sam", "Agents/notes/smemo"),
+            vec!["Agents/notes/new.md"]
+        );
     }
 
     #[test]
