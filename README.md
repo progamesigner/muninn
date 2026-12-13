@@ -113,6 +113,8 @@ Everything is configured through environment variables. Every CLI flag mirrors �
 |---|---|---|
 | `MUNINN_ROOT_DIR` | *(required)* | Absolute path to the vault root. Must exist, be a directory, and be canonicalisable. |
 | `MUNINN_AGENTS_DIR` | `Agents` | Agents folder relative to the root. `.` or empty means the vault root itself is the agents folder. Must be relative with no traversal. |
+| `MUNINN_CHANNELS_DIR` | `Channels` | Folder, relative to the root, that holds [channels](#channels). Everything under it that no configured channel covers is denied. Must not overlap the agents folder. Unused when the agents folder is the vault root. |
+| `MUNINN_CHANNELS_FILE` | *(unset)* | Path to a JSON file declaring channels and their scope ACLs: `{ "channels": [ { "path": "Channels/team", "read": [ { "agent": "jarvis", "user": "*" } ], "write": [ … ] } ] }` (see [Channels](#channels)). Read once at startup; an invalid file fails startup. Unset means no channels, but `MUNINN_CHANNELS_DIR` stays reserved. |
 | `MUNINN_VFS_SCHEME` | `<agent>.<user>` | VFS suffix scheme. Each `<ident>` becomes a required scope parameter on every tool call. Empty string disables suffixing. |
 | `MUNINN_SESSION_CONTEXT_TEMPLATE_FILE` | `<root>/AGENT_SESSION_CONTEXT.md` | Path to the global full session-context template (see [Session context](#session-context)). Relative paths resolve against the vault root. Need not exist — falls back to the compiled-in default. |
 | `MUNINN_SESSION_BOOTSTRAP_TEMPLATE_FILE` | `<root>/AGENT_SESSION_BOOTSTRAP.md` | Path to the global lean session-bootstrap template (see [Session context](#session-context)). Relative paths resolve against the vault root. Need not exist — falls back to the compiled-in default. |
@@ -251,7 +253,7 @@ Notes may reference each other with Obsidian `[[wikilink]]` syntax and relative 
 
 Links round-trip transparently. On read you only ever see clean shortest names; on write a link to your own scoped note is rewritten to its on-disk suffixed form so a human browsing the vault in Obsidian can follow it, and a link to a shared note is left clean. Aliases (`[[t|alias]]`), headings (`[[t#h]]`), and embeds (`![[t]]`) are preserved. A link that does not resolve is left verbatim as a dangling link. `edit_memory_note` matches against the clean view too, so a search string may start or end inside a link; only the edited range is rewritten on disk.
 
-Because a suffixed link would expose your scope's existence, a note in the **shared region** that links to one of **your own scoped** notes is rejected with `write_denied`; link shared notes from shared notes, or scoped notes from scoped notes.
+A note may only link to a note that all of its own readers can read too, so a link never reveals a note to someone who could not open it. A scoped note may link anywhere it can see. A [channel](#channels) note may link to notes in the same channel and to shared notes. A shared note may link only to shared notes. A link that breaks this rule is rejected with `write_denied`, both on write and when a rename would retarget an existing link that way.
 
 ## Session context
 
@@ -323,6 +325,35 @@ There are two regions per server: **inside** the agents folder (scoped, suffix-a
 | `readwrite` | own-scope read/write | read/write |
 
 Anything resolving outside the vault root is always denied.
+
+[Channels](#channels) are a third region with their own per-scope ACL. The policy is only a ceiling on them: `readonly` removes every channel write, and the other policies leave each channel to its ACL. `scoped` therefore still opens the channels a scope is granted while keeping the rest of the shared region closed.
+
+## Channels
+
+A channel is a folder that several scopes read and write together, for example a hand-off area where one agent writes a plan and another reads it. Channels live under `MUNINN_CHANNELS_DIR` (default `Channels`) and are declared in `MUNINN_CHANNELS_FILE`:
+
+```json
+{
+  "channels": [
+    {
+      "path": "Channels/team",
+      "read":  [{ "agent": "jarvis", "user": "tony" }, { "agent": "friday", "user": "*" }],
+      "write": [{ "agent": "jarvis", "user": "tony" }]
+    }
+  ]
+}
+```
+
+- **ACL entries name every scope placeholder.** Each value is an exact string or `*`. The ACL is matched against the caller's scope parameters, not the HTTP token, so it works the same under `stdio` and with any bearer that may act as that scope.
+- **Write needs read.** A scope listed only under `write` gets no access.
+- **Notes carry no scope suffix.** Every reader sees the same file at the same path, such as `Channels/team/plan.md`.
+- **Unconfigured folders are denied.** A path under the channels folder that no channel covers is hidden from listings and answers `path_not_permitted`. A folder created before its ACL is written is never exposed.
+- **Errors do not reveal channels.** A scope that cannot read a channel gets `path_not_permitted` for any path in it, the same as for a missing path. A scope that can read but not write gets `write_denied`.
+- **Search is isolated.** Each channel has its own recall index, and a query opens only the channels the caller can read. `path_prefix` accepts a channel path such as `Channels/team`.
+- **Backlinks follow the reader.** A reader of a channel note sees backlinks from the same channel, from the shared region, and from its own scoped notes, never from another scope's notes.
+- **Session tools ignore channels.** Core files, the diary, the heartbeat and `load_session_context` stay inside the agents folder.
+
+Channel paths must sit inside the channels folder, must not nest or repeat (compared case-insensitively), and must not overlap the agents folder. `write_memory_note` and `edit_memory_note` take `expected_version`, so agents that write the same channel note can avoid overwriting each other.
 
 ## Client configuration
 

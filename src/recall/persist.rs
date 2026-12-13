@@ -90,6 +90,7 @@ fn region_identity(region: &IndexRegion) -> String {
     match region {
         IndexRegion::Shared => "shared".to_string(),
         IndexRegion::Scoped(scope) => format!("scope:{scope}"),
+        IndexRegion::Channel(_, path) => format!("channel:{path}"),
     }
 }
 
@@ -148,6 +149,7 @@ fn region_dir_name(region: &IndexRegion) -> String {
     match region {
         IndexRegion::Shared => "shared".to_string(),
         IndexRegion::Scoped(scope) => format!("scope-{:016x}", fnv1a64(scope.as_bytes())),
+        IndexRegion::Channel(_, path) => format!("channel-{:016x}", fnv1a64(path.as_bytes())),
     }
 }
 
@@ -159,12 +161,17 @@ fn region_dir_name(region: &IndexRegion) -> String {
 fn fingerprint(storage: &Storage) -> String {
     let resolver = storage.resolver();
     let canonical = format!(
-        "v{INDEX_FORMAT_VERSION}\nscheme={scheme}\nagents_dir={agents}\nhonor_ignore_files={ignore}\ninclude_hidden={hidden}\ninclude_hidden_globs={globs}\n",
+        "v{INDEX_FORMAT_VERSION}\nscheme={scheme}\nagents_dir={agents}\nhonor_ignore_files={ignore}\ninclude_hidden={hidden}\ninclude_hidden_globs={globs}\n{channels}",
         scheme = resolver.scheme(),
         agents = resolver.agents_dir(),
         ignore = storage.honor_ignore_files(),
         hidden = storage.include_hidden(),
         globs = storage.include_hidden_glob_patterns().join(","),
+        // The shared index excludes the channels directory and each channel index
+        // covers one folder, so a changed directory or channel set invalidates
+        // every persisted index rather than leaving a stale one holding notes
+        // that now belong to another region.
+        channels = resolver.channels().fingerprint_text(),
     );
     format!(
         "fp-{INDEX_FORMAT_VERSION}-{:016x}",

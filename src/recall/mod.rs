@@ -33,6 +33,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Instant, SystemTime};
 
+use crate::channels::ChannelId;
 use crate::config::{RecallBackendKind, RecallConfig};
 use crate::error::MuninnError;
 use crate::path::PhysicalPath;
@@ -186,8 +187,16 @@ struct FileMeta {
 pub(crate) enum IndexRegion {
     /// A per-scope index inside the agents folder, keyed by its rendered scope.
     Scoped(String),
-    /// The single shared-region index outside the agents folder.
+    /// The single shared-region index outside the agents folder (and outside the
+    /// channels directory).
     Shared,
+    /// One configured channel's index. The path identifies it on disk, because
+    /// a [`ChannelId`] is only stable within one process.
+    Channel(
+        ChannelId,
+        // Read only by the persisted-index code.
+        #[cfg_attr(not(feature = "recall-tantivy"), expect(dead_code))] String,
+    ),
 }
 
 /// The set of indexes a caller has upserted into but not yet committed: at most
@@ -200,6 +209,7 @@ pub(crate) enum IndexRegion {
 pub struct Touched {
     scope: Option<String>,
     shared: bool,
+    channels: std::collections::BTreeSet<ChannelId>,
 }
 
 impl Touched {
@@ -208,6 +218,9 @@ impl Touched {
         match region {
             IndexRegion::Scoped(scope) => self.scope = Some(scope.clone()),
             IndexRegion::Shared => self.shared = true,
+            IndexRegion::Channel(id, _) => {
+                self.channels.insert(*id);
+            }
         }
     }
 
@@ -217,10 +230,11 @@ impl Touched {
             self.scope = other.scope;
         }
         self.shared |= other.shared;
+        self.channels.extend(other.channels);
     }
 
     fn is_empty(&self) -> bool {
-        self.scope.is_none() && !self.shared
+        self.scope.is_none() && !self.shared && self.channels.is_empty()
     }
 }
 
@@ -238,6 +252,9 @@ struct EngineState {
     built: bool,
     shared: Option<RegionIndex>,
     scopes: HashMap<String, RegionIndex>,
+    /// One resident index per configured channel; never evicted, since the set is
+    /// fixed by configuration.
+    channels: HashMap<ChannelId, RegionIndex>,
 }
 
 /// The recall engine. Holds the in-memory indexes and serves queries; shared
@@ -318,6 +335,7 @@ impl RecallEngine {
                 built: false,
                 shared: None,
                 scopes: HashMap::new(),
+                channels: HashMap::new(),
             }),
             ready: AtomicBool::new(false),
             dirty: std::sync::Arc::new(AtomicBool::new(false)),
@@ -383,6 +401,14 @@ impl RecallEngine {
             let mut idx = self.new_region_index(IndexRegion::Shared);
             self.reconcile(&mut idx);
             state.shared = Some(idx);
+        }
+        // Every configured channel: one isolated index each.
+        let channels = self.storage.resolver().channels().clone();
+        for id in channels.ids() {
+            let mut idx =
+                self.new_region_index(IndexRegion::Channel(id, channels.path(id).to_string()));
+            self.reconcile(&mut idx);
+            state.channels.insert(id, idx);
         }
         // Every scope directory present on disk.
         let mut scope_dirs = self.storage.list_scope_dirs();
@@ -463,6 +489,8 @@ impl RecallEngine {
         let idx = match region {
             Region::OutsideAgentsFolder => state.shared.as_mut(),
             Region::InsideAgentsFolder => state.scopes.get_mut(rendered_scope),
+            Region::Channel(id) => state.channels.get_mut(&id),
+            Region::UnconfiguredChannel => None,
         };
         match idx {
             Some(idx) => {
@@ -494,6 +522,11 @@ impl RecallEngine {
             && let Some(idx) = state.shared.as_mut()
         {
             idx.backend.flush();
+        }
+        for id in &touched.channels {
+            if let Some(idx) = state.channels.get_mut(id) {
+                idx.backend.flush();
+            }
         }
     }
 
@@ -537,6 +570,26 @@ impl RecallEngine {
             if let Some(idx) = state.scopes.get_mut(rendered_scope) {
                 self.refresh(idx, force);
                 idx.last_access = Instant::now();
+                if has_content {
+                    let scan = idx
+                        .backend
+                        .query(&compiled, self.config.regex_scan_byte_cap);
+                    truncated |= scan.truncated;
+                    push_normalized(&mut merged, scan.hits);
+                }
+                for meta in idx.manifest.values() {
+                    mtimes.insert(meta.clean_path.clone(), meta.mtime);
+                }
+            }
+        }
+        // Only the channels the caller may read are opened: a channel the caller
+        // cannot read is never touched, so its content cannot reach the results.
+        for region in regions {
+            let Region::Channel(id) = region else {
+                continue;
+            };
+            if let Some(idx) = state.channels.get_mut(id) {
+                self.refresh(idx, force);
                 if has_content {
                     let scan = idx
                         .backend
@@ -692,7 +745,7 @@ impl RecallEngine {
     ) -> BTreeMap<PathBuf, FileMeta> {
         let resolver = self.storage.resolver();
         let scope = match region {
-            IndexRegion::Shared => "",
+            IndexRegion::Shared | IndexRegion::Channel(..) => "",
             IndexRegion::Scoped(scope) => scope.as_str(),
         };
         let mut manifest = BTreeMap::new();
@@ -782,7 +835,8 @@ fn read_for_index(
         IndexRegion::Scoped(scope) => {
             crate::wikilink::strip_links(&body, scope, storage.resolver())
         }
-        IndexRegion::Shared => body,
+        // Shared and channel notes are stored verbatim: they carry no scope suffix.
+        IndexRegion::Shared | IndexRegion::Channel(..) => body,
     })
 }
 
@@ -791,10 +845,11 @@ fn current_files(idx: &RegionIndex, storage: &Storage) -> Vec<(PhysicalPath, Str
     let resolver = storage.resolver();
     let clean_paths = match &idx.region {
         IndexRegion::Shared => storage.list_outside_agents_folder().unwrap_or_default(),
+        IndexRegion::Channel(id, _) => storage.list_channel(*id).unwrap_or_default(),
         IndexRegion::Scoped(scope) => storage.list_inside_agents_folder(scope).unwrap_or_default(),
     };
     let scope_for_resolve = match &idx.region {
-        IndexRegion::Shared => "",
+        IndexRegion::Shared | IndexRegion::Channel(..) => "",
         IndexRegion::Scoped(scope) => scope.as_str(),
     };
     let mut out = Vec::new();
@@ -913,7 +968,7 @@ fn clean_path_for(idx: &RegionIndex, physical: &PhysicalPath, storage: &Storage)
         IndexRegion::Scoped(scope) => resolver
             .strip_suffix(physical.as_path(), scope)
             .map(|v| v.as_str().to_string()),
-        IndexRegion::Shared => {
+        IndexRegion::Shared | IndexRegion::Channel(..) => {
             let rel = physical
                 .as_path()
                 .strip_prefix(resolver.vault_root())

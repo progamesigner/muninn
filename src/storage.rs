@@ -71,7 +71,7 @@ impl Cursor {
 pub struct LinkEntry {
     /// Clean path, extension stripped (e.g. `Agents/topics/rust`, `Actions/release`).
     pub clean_path: String,
-    /// Whether the note is in the caller's own scope or the shared region.
+    /// Whether the note is in the caller's own scope, a channel, or the shared region.
     pub region: Region,
 }
 
@@ -542,9 +542,50 @@ impl Storage {
             if rel.starts_with(&agents_dir) {
                 continue;
             }
+            // The channels directory is its own region: never part of the shared
+            // listing, configured or not, so a channel can never leak through it.
+            if self.resolver.channels().region_of(&rel).is_some() {
+                continue;
+            }
             out.push(VirtualPath::new(rel.as_str())?);
         }
         Ok(out)
+    }
+
+    /// List the files of one configured channel as clean virtual paths.
+    pub fn list_channel(
+        &self,
+        id: crate::channels::ChannelId,
+    ) -> Result<Vec<VirtualPath>, MuninnError> {
+        let dir = self
+            .resolver
+            .vault_root()
+            .join(self.resolver.channels().path(id).as_str());
+        let mut out = Vec::new();
+        for (_physical, rel) in self.walk_files(&dir) {
+            // Re-classify by name: a walk never follows links, but this keeps the
+            // listing honest if a channel folder is nested inside another's name.
+            if self.resolver.channels().region_of(&rel) != Some(Region::Channel(id)) {
+                continue;
+            }
+            out.push(VirtualPath::new(rel.as_str())?);
+        }
+        Ok(out)
+    }
+
+    /// The files of one region as clean virtual paths, for a caller scoped to
+    /// `rendered_scope`.
+    fn list_region(
+        &self,
+        rendered_scope: &str,
+        region: Region,
+    ) -> Result<Vec<VirtualPath>, MuninnError> {
+        match region {
+            Region::InsideAgentsFolder => self.list_inside_agents_folder(rendered_scope),
+            Region::OutsideAgentsFolder => self.list_outside_agents_folder(),
+            Region::Channel(id) => self.list_channel(id),
+            Region::UnconfiguredChannel => Ok(Vec::new()),
+        }
     }
 
     /// All virtual paths visible to a scope across the supplied regions,
@@ -556,10 +597,7 @@ impl Storage {
     ) -> Result<Vec<VirtualPath>, MuninnError> {
         let mut set: BTreeSet<String> = BTreeSet::new();
         for region in regions {
-            let paths = match region {
-                Region::InsideAgentsFolder => self.list_inside_agents_folder(rendered_scope)?,
-                Region::OutsideAgentsFolder => self.list_outside_agents_folder()?,
-            };
+            let paths = self.list_region(rendered_scope, *region)?;
             for p in paths {
                 set.insert(p.as_str().to_string());
             }
@@ -580,10 +618,7 @@ impl Storage {
     ) -> Result<LinkIndex, MuninnError> {
         let mut index = LinkIndex::default();
         for region in regions {
-            let paths = match region {
-                Region::InsideAgentsFolder => self.list_inside_agents_folder(rendered_scope)?,
-                Region::OutsideAgentsFolder => self.list_outside_agents_folder()?,
-            };
+            let paths = self.list_region(rendered_scope, *region)?;
             for p in paths {
                 index.insert(p.as_str(), *region);
             }

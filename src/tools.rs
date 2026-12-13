@@ -23,6 +23,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::backlink::BacklinkEngine;
+use crate::channels::ChannelAccess;
 use crate::config::Grant;
 use crate::error::MuninnError;
 use crate::path::{PhysicalPath, VirtualPath};
@@ -339,6 +340,23 @@ struct RecallFields {
     cursor: Option<String>,
 }
 
+/// The identity of one request's caller: the rendered scope and the channels its
+/// scope map may read and write. Derefs to the rendered scope so scope-only code
+/// keeps taking `&str`.
+#[derive(Debug)]
+struct Caller {
+    scope: String,
+    access: ChannelAccess,
+}
+
+impl std::ops::Deref for Caller {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.scope
+    }
+}
+
 /// The agent-facing toolbox: holds the storage layer, the active policy, and the
 /// configured timezone, and answers `tools/list` and `tools/call`.
 pub struct Toolbox {
@@ -583,13 +601,75 @@ impl Toolbox {
         &self,
         args: &JsonObject,
         tool_fields: &[&str],
-    ) -> Result<String, MuninnError> {
-        let scope = self.scope_map(args, tool_fields)?;
-        self.scheme()
-            .render(&scope)
+    ) -> Result<Caller, MuninnError> {
+        let map = self.scope_map(args, tool_fields)?;
+        let scope = self
+            .scheme()
+            .render(&map)
             .map_err(|e| MuninnError::InvalidArgument {
                 message: e.to_string(),
-            })
+            })?;
+        let access = self.storage.resolver().channels().access(&map);
+        Ok(Caller { scope, access })
+    }
+
+    /// The regions the caller can see: the policy's regions plus every channel its
+    /// ACL lets it read. Every listing, link index, recall and backlink query goes
+    /// through this, so a channel outside the set is never even opened.
+    fn visible_regions(&self, caller: &Caller, scheme_is_empty: bool) -> Vec<Region> {
+        let mut regions = self.policy.list_visible_regions(scheme_is_empty);
+        regions.extend(caller.access.read_regions());
+        regions
+    }
+
+    /// Gate a read of `region`: the policy first, then the channel ACL. A channel
+    /// the caller cannot read is reported as `path_not_permitted`, the same answer
+    /// as a path that does not exist there.
+    fn gate_read(
+        &self,
+        caller: &Caller,
+        region: Region,
+        vpath: &VirtualPath,
+    ) -> Result<(), MuninnError> {
+        self.policy
+            .gate_read(region)
+            .map_err(|e| self.policy_err(e, vpath))?;
+        if let Region::Channel(id) = region
+            && !caller.access.can_read(id)
+        {
+            return Err(MuninnError::PathNotPermitted {
+                virtual_path: vpath.as_str().to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Gate a write to `region`: read access first (so an unreadable channel stays
+    /// hidden), then the policy, then the channel's write ACL (`write_denied`).
+    fn gate_write(
+        &self,
+        caller: &Caller,
+        region: Region,
+        vpath: &VirtualPath,
+    ) -> Result<(), MuninnError> {
+        if let Region::Channel(id) = region
+            && !caller.access.can_read(id)
+        {
+            return Err(MuninnError::PathNotPermitted {
+                virtual_path: vpath.as_str().to_string(),
+            });
+        }
+        self.policy
+            .gate_write(region)
+            .map_err(|e| self.policy_err(e, vpath))?;
+        if let Region::Channel(id) = region
+            && !caller.access.can_write(id)
+        {
+            return Err(MuninnError::WriteDenied {
+                virtual_path: vpath.as_str().to_string(),
+            });
+        }
+        Ok(())
     }
 
     /// The scheme's placeholder idents, in order — the scope keys every surface
@@ -700,6 +780,14 @@ impl Toolbox {
         vpath: &VirtualPath,
     ) -> Result<Option<CoreRootSpec>, MuninnError> {
         let resolver = self.storage.resolver();
+        // Channel space has no core root files. Returning before any resolve keeps
+        // this pre-gate step from probing a channel the caller may not read.
+        if matches!(
+            resolver.detect_region(vpath),
+            Region::Channel(_) | Region::UnconfiguredChannel
+        ) {
+            return Ok(None);
+        }
         let is_root = if resolver.is_agents_root_level(vpath) {
             true
         } else {
@@ -771,7 +859,7 @@ impl Toolbox {
     /// note links into the caller's own scope.
     fn expand_links_for(
         &self,
-        scope: &str,
+        scope: &Caller,
         vpath: &VirtualPath,
         content: &str,
     ) -> Result<String, MuninnError> {
@@ -780,7 +868,7 @@ impl Toolbox {
         }
         let resolver = self.storage.resolver();
         let region = resolver.detect_region(vpath);
-        let regions = self.policy.list_visible_regions(false);
+        let regions = self.visible_regions(scope, false);
         let index = self.storage.build_link_index(scope, &regions)?;
         crate::wikilink::expand_links(content, scope, region, resolver, &index)
     }
@@ -799,7 +887,7 @@ impl Toolbox {
     /// objects. A no-op when the scheme is empty.
     fn expand_value_links_for(
         &self,
-        scope: &str,
+        scope: &Caller,
         vpath: &VirtualPath,
         value: &Value,
     ) -> Result<Value, MuninnError> {
@@ -808,7 +896,7 @@ impl Toolbox {
         }
         let resolver = self.storage.resolver();
         let region = resolver.detect_region(vpath);
-        let regions = self.policy.list_visible_regions(false);
+        let regions = self.visible_regions(scope, false);
         let index = self.storage.build_link_index(scope, &regions)?;
         crate::wikilink::expand_value_links(value, scope, region, resolver, &index)
     }
@@ -901,7 +989,7 @@ impl Toolbox {
             None => 0,
         };
 
-        let regions = self.policy.list_visible_regions(self.scheme().is_empty());
+        let regions = self.visible_regions(&scope, self.scheme().is_empty());
         let mut items: Vec<String> = self
             .storage
             .list_visible(&scope, &regions)?
@@ -961,12 +1049,10 @@ impl Toolbox {
     /// Gate and read one note's stored bytes for `scope`: policy gate by region,
     /// suffix resolution, visibility check, read — no link transform. Shared by
     /// every reader so their gating cannot drift.
-    fn read_raw(&self, scope: &str, vpath: &VirtualPath) -> Result<String, MuninnError> {
+    fn read_raw(&self, scope: &Caller, vpath: &VirtualPath) -> Result<String, MuninnError> {
         let resolver = self.storage.resolver();
         let region = resolver.detect_region(vpath);
-        self.policy
-            .gate_read(region)
-            .map_err(|e| self.policy_err(e, vpath))?;
+        self.gate_read(scope, region, vpath)?;
         let physical = resolver.resolve(scope, vpath)?;
         if !self.storage.is_visible(&physical) {
             return Err(MuninnError::PathNotPermitted {
@@ -979,7 +1065,7 @@ impl Toolbox {
     /// Read one note for `scope` with full single-read semantics: [`Self::read_raw`]
     /// plus the own-suffix link strip. Shared by `read_memory_note` and
     /// `read_memory_notes` so the two cannot drift.
-    fn read_one(&self, scope: &str, vpath: &VirtualPath) -> Result<String, MuninnError> {
+    fn read_one(&self, scope: &Caller, vpath: &VirtualPath) -> Result<String, MuninnError> {
         Ok(self.strip_links_for(scope, &self.read_raw(scope, vpath)?))
     }
 
@@ -991,7 +1077,7 @@ impl Toolbox {
     /// so range semantics cannot drift.
     fn read_one_ranged(
         &self,
-        scope: &str,
+        scope: &Caller,
         vpath: &VirtualPath,
         range: Option<LineRange>,
     ) -> Result<(String, Option<u64>), MuninnError> {
@@ -1094,11 +1180,12 @@ impl Toolbox {
     /// set, not the vault).
     fn collect_backlinks(
         &self,
-        scope: &str,
+        scope: &Caller,
         vpath: &VirtualPath,
     ) -> Result<Vec<String>, MuninnError> {
         let target_clean = vpath.as_str().strip_suffix(".md").unwrap_or(vpath.as_str());
-        Ok(self.backlinks.backlinks(scope, target_clean))
+        let regions = self.visible_regions(scope, self.scheme().is_empty());
+        Ok(self.backlinks.backlinks_in(scope, &regions, target_clean))
     }
 
     fn write_memory_note(&self, args: &JsonObject) -> Result<CallToolResult, MuninnError> {
@@ -1165,9 +1252,7 @@ impl Toolbox {
         // Gate by policy before the link transform so a read-only/denied region
         // reports its policy error rather than a leak-guard `write_denied`.
         let region = self.storage.resolver().detect_region(&vpath);
-        self.policy
-            .gate_write(region)
-            .map_err(|e| self.policy_err(e, &vpath))?;
+        self.gate_write(&scope, region, &vpath)?;
         let expanded = self.expand_links_for(&scope, &vpath, &raw_content)?;
         if let Some(spec) = core_spec
             && !append
@@ -1268,7 +1353,7 @@ impl Toolbox {
         let index = if self.scheme().is_empty() {
             None
         } else {
-            let regions = self.policy.list_visible_regions(false);
+            let regions = self.visible_regions(&scope, false);
             let base = self.storage.build_link_index(&scope, &regions)?;
             let pending: Vec<LinkEntry> = entries
                 .iter()
@@ -1297,9 +1382,7 @@ impl Toolbox {
                     ),
                 });
             }
-            self.policy
-                .gate_write(region)
-                .map_err(|e| self.policy_err(e, &vpath))?;
+            self.gate_write(&scope, region, &vpath)?;
             let content = match &index {
                 Some(index) => {
                     crate::wikilink::expand_links(&raw_content, &scope, region, resolver, index)?
@@ -1392,9 +1475,7 @@ impl Toolbox {
         }
 
         let region = self.storage.resolver().detect_region(&vpath);
-        self.policy
-            .gate_write(region)
-            .map_err(|e| self.policy_err(e, &vpath))?;
+        self.gate_write(&scope, region, &vpath)?;
         let resolver = self.storage.resolver();
         let physical = resolver.resolve(&scope, &vpath)?;
         if !self.storage.is_visible(&physical) {
@@ -1460,9 +1541,7 @@ impl Toolbox {
         }
         let resolver = self.storage.resolver();
         let region = resolver.detect_region(&vpath);
-        self.policy
-            .gate_write(region)
-            .map_err(|e| self.policy_err(e, &vpath))?;
+        self.gate_write(&scope, region, &vpath)?;
         let physical = resolver.resolve(&scope, &vpath)?;
         if !self.storage.is_visible(&physical) {
             return Err(MuninnError::PathNotPermitted {
@@ -1515,13 +1594,9 @@ impl Toolbox {
 
         // Both the source's and the destination's region must be policy-writable.
         let src_region = resolver.detect_region(&vpath);
-        self.policy
-            .gate_write(src_region)
-            .map_err(|e| self.policy_err(e, &vpath))?;
+        self.gate_write(&scope, src_region, &vpath)?;
         let dest_region = resolver.detect_region(&new_vpath);
-        self.policy
-            .gate_write(dest_region)
-            .map_err(|e| self.policy_err(e, &new_vpath))?;
+        self.gate_write(&scope, dest_region, &new_vpath)?;
 
         let src_physical = resolver.resolve(&scope, &vpath)?;
         if !self.storage.is_visible(&src_physical) {
@@ -1552,7 +1627,7 @@ impl Toolbox {
                 .to_string(),
             region: dest_region,
         };
-        let regions = self.policy.list_visible_regions(self.scheme().is_empty());
+        let regions = self.visible_regions(&scope, self.scheme().is_empty());
         let index = self.storage.build_link_index(&scope, &regions)?;
 
         // The moved note's own content: strip to the clean form, re-point
@@ -1580,7 +1655,11 @@ impl Toolbox {
         // reverse index (proportional to the referrer set, not the vault). Each
         // must live in a writable region; compute each rewritten content now.
         let mut rewrites: Vec<(Region, PhysicalPath, String)> = Vec::new();
-        for referrer in self.backlinks.backlinks(&scope, source_clean) {
+        let referrer_regions = self.visible_regions(&scope, self.scheme().is_empty());
+        for referrer in self
+            .backlinks
+            .backlinks_in(&scope, &referrer_regions, source_clean)
+        {
             let Ok(referrer) = VirtualPath::new(&referrer) else {
                 continue;
             };
@@ -1601,9 +1680,7 @@ impl Toolbox {
                 continue; // unreadable notes cannot contain resolvable links
             };
             let r_region = resolver.detect_region(&referrer);
-            self.policy
-                .gate_write(r_region)
-                .map_err(|e| self.policy_err(e, &referrer))?;
+            self.gate_write(&scope, r_region, &referrer)?;
             let (rewritten, _) = crate::wikilink::retarget_links(
                 &r_content,
                 source_clean,
@@ -1687,9 +1764,7 @@ impl Toolbox {
         }
 
         let region = self.storage.resolver().detect_region(&vpath);
-        self.policy
-            .gate_write(region)
-            .map_err(|e| self.policy_err(e, &vpath))?;
+        self.gate_write(&scope, region, &vpath)?;
         let physical = self.storage.resolver().resolve(&scope, &vpath)?;
         if !self.storage.is_visible(&physical) {
             return Err(MuninnError::PathNotPermitted {
@@ -1790,9 +1865,7 @@ impl Toolbox {
         let vpath = self.agents_vpath(&format!("diary/{date}.md"))?;
 
         let region = self.storage.resolver().detect_region(&vpath);
-        self.policy
-            .gate_write(region)
-            .map_err(|e| self.policy_err(e, &vpath))?;
+        self.gate_write(&scope, region, &vpath)?;
         let content = self.expand_links_for(&scope, &vpath, &content)?;
         let resolver = self.storage.resolver();
         let physical = resolver.resolve(&scope, &vpath)?;
@@ -1815,15 +1888,13 @@ impl Toolbox {
     /// Shared write path: gate by policy, enforce visibility, then run `op`.
     fn gated_write(
         &self,
-        scope: &str,
+        scope: &Caller,
         vpath: &VirtualPath,
         op: impl FnOnce(&crate::path::PhysicalPath, &Storage) -> Result<usize, MuninnError>,
     ) -> Result<CallToolResult, MuninnError> {
         let resolver = self.storage.resolver();
         let region = resolver.detect_region(vpath);
-        self.policy
-            .gate_write(region)
-            .map_err(|e| self.policy_err(e, vpath))?;
+        self.gate_write(scope, region, vpath)?;
         let physical = resolver.resolve(scope, vpath)?;
         if !self.storage.is_visible(&physical) {
             return Err(MuninnError::PathNotPermitted {
@@ -1887,7 +1958,7 @@ impl Toolbox {
             None => 0,
         };
 
-        let regions = self.policy.list_visible_regions(self.scheme().is_empty());
+        let regions = self.visible_regions(&scope, self.scheme().is_empty());
         let query = RecallQuery {
             text,
             regex,

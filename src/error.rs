@@ -97,12 +97,13 @@ pub enum MuninnError {
         suggested_path: String,
     },
 
-    /// A shared note linked to a target in the caller's own scope; persisting its
-    /// suffixed form would leak the scope's existence. Reported with the
+    /// A note linked to a target that some of its own readers cannot read (a shared
+    /// note to a scoped or channel note, a channel note to a scoped note or another
+    /// channel); persisting the link would leak the target's existence. Reported with the
     /// `write_denied` code; the message names the offending link target.
     #[error(
-        "write denied: link target '{target}' resolves into your own scope and cannot be \
-         referenced from a shared note (it would leak your scope's existence)"
+        "write denied: link target '{target}' resolves to a note with a narrower set of \
+         readers and cannot be referenced from this note (it would leak that note's existence)"
     )]
     CrossScopeLink { target: String },
 

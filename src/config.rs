@@ -20,6 +20,8 @@ use crate::scheme::Scheme;
 
 /// The default agents-folder name.
 pub const DEFAULT_AGENTS_DIR: &str = "Agents";
+/// The default channels directory, relative to the vault root.
+pub const DEFAULT_CHANNELS_DIR: &str = "Channels";
 /// The default VFS suffix scheme.
 pub const DEFAULT_SCHEME: &str = "<agent>.<user>";
 /// The default session-context template filename, relative to the vault root.
@@ -47,6 +49,8 @@ pub const DEFAULT_RECALL_FRESHNESS_MS: u64 = 2000;
 
 const VAR_ROOT_DIR: &str = "MUNINN_ROOT_DIR";
 const VAR_AGENTS_DIR: &str = "MUNINN_AGENTS_DIR";
+const VAR_CHANNELS_DIR: &str = "MUNINN_CHANNELS_DIR";
+const VAR_CHANNELS_FILE: &str = "MUNINN_CHANNELS_FILE";
 const VAR_SCHEME: &str = "MUNINN_VFS_SCHEME";
 const VAR_SESSION_CONTEXT_TEMPLATE_FILE: &str = "MUNINN_SESSION_CONTEXT_TEMPLATE_FILE";
 const VAR_SESSION_BOOTSTRAP_TEMPLATE_FILE: &str = "MUNINN_SESSION_BOOTSTRAP_TEMPLATE_FILE";
@@ -375,6 +379,9 @@ pub struct Config {
     /// vault root".
     pub agents_dir: Utf8PathBuf,
     pub scheme: Scheme,
+    /// The channels directory and configured channels (inert when the agents
+    /// folder is the vault root).
+    pub channels: crate::channels::ChannelSet,
     /// Absolute path to the global session-context (full) template file (may not exist).
     pub session_context_template_file: PathBuf,
     /// Absolute path to the global session-bootstrap (lean) template file (may not exist).
@@ -417,6 +424,12 @@ pub struct Cli {
     /// VFS suffix scheme (overrides MUNINN_VFS_SCHEME).
     #[arg(long)]
     pub vfs_scheme: Option<String>,
+    /// Channels folder name (overrides MUNINN_CHANNELS_DIR).
+    #[arg(long)]
+    pub channels_dir: Option<String>,
+    /// JSON file declaring channels and their scope ACLs (overrides MUNINN_CHANNELS_FILE).
+    #[arg(long)]
+    pub channels_file: Option<PathBuf>,
     /// Global session-context template file (overrides MUNINN_SESSION_CONTEXT_TEMPLATE_FILE).
     #[arg(long)]
     pub session_context_template_file: Option<PathBuf>,
@@ -492,6 +505,12 @@ impl Cli {
         }
         if let Some(v) = &self.vfs_scheme {
             m.insert(VAR_SCHEME, v.clone());
+        }
+        if let Some(v) = &self.channels_dir {
+            m.insert(VAR_CHANNELS_DIR, v.clone());
+        }
+        if let Some(v) = &self.channels_file {
+            m.insert(VAR_CHANNELS_FILE, v.to_string_lossy().into_owned());
         }
         if let Some(v) = &self.session_context_template_file {
             m.insert(
@@ -614,6 +633,9 @@ impl Config {
         let scheme = Scheme::parse(&scheme_raw)
             .map_err(|e| config_err(format!("{VAR_SCHEME} is invalid ({scheme_raw:?}): {e}")))?;
 
+        // --- channels ---
+        let channels = parse_channels(get, &agents_dir, &scheme)?;
+
         // --- template files (full context, lean bootstrap, layout) ---
         // A relative path is resolved against the vault root; each has a default
         // filename under the root. The files need not exist.
@@ -689,6 +711,7 @@ impl Config {
             root_dir,
             agents_dir,
             scheme,
+            channels,
             session_context_template_file,
             session_bootstrap_template_file,
             memory_layout_template_file,
@@ -712,6 +735,7 @@ impl Config {
             self.agents_dir.clone(),
             self.scheme.clone(),
         )
+        .with_channels(self.channels.clone())
     }
 
     /// A human-readable multi-line summary for `--print-config`.
@@ -740,6 +764,8 @@ impl Config {
             "root_dir = {root}\n\
              agents_dir = {agents}\n\
              scheme = {scheme:?}\n\
+             channels_dir = {channels_dir}\n\
+             channels = {channels}\n\
              session_context_template_file = {sctf}\n\
              session_bootstrap_template_file = {sbtf}\n\
              memory_layout_template_file = {mltf}\n\
@@ -761,6 +787,23 @@ impl Config {
                 self.agents_dir.as_str()
             },
             scheme = self.scheme,
+            channels_dir = if self.channels.is_disabled() {
+                "<disabled>".to_string()
+            } else {
+                self.channels.dir().to_string()
+            },
+            channels = {
+                let paths: Vec<String> = self
+                    .channels
+                    .ids()
+                    .map(|id| self.channels.path(id).to_string())
+                    .collect();
+                if paths.is_empty() {
+                    "<none>".to_string()
+                } else {
+                    paths.join(", ")
+                }
+            },
             sctf = self.session_context_template_file.display(),
             sbtf = self.session_bootstrap_template_file.display(),
             mltf = self.memory_layout_template_file.display(),
@@ -792,6 +835,46 @@ impl Config {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         Config::build(&|k| map.get(k).cloned())
+    }
+}
+
+/// Parse the channels directory and the optional channels file. Channels cannot
+/// coexist with an agents folder that is the vault root: the whole vault would be
+/// the agents region.
+fn parse_channels(
+    get: &dyn Fn(&str) -> Option<String>,
+    agents_dir: &Utf8PathBuf,
+    scheme: &Scheme,
+) -> Result<crate::channels::ChannelSet, MuninnError> {
+    use crate::channels::ChannelSet;
+    let file = get(VAR_CHANNELS_FILE).filter(|s| !s.is_empty());
+    if agents_dir.as_str().is_empty() {
+        return match file {
+            Some(_) => Err(config_err(format!(
+                "{VAR_CHANNELS_FILE} requires {VAR_AGENTS_DIR} to be a folder, not the vault root"
+            ))),
+            None => Ok(ChannelSet::disabled()),
+        };
+    }
+    let dir = get(VAR_CHANNELS_DIR)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_CHANNELS_DIR.to_string());
+    match file {
+        None => {
+            let set = ChannelSet::reserved(&dir)?;
+            // Reserve-only: still must not overlap the agents folder.
+            ChannelSet::parse(r#"{"channels":[]}"#, &dir, scheme, agents_dir)?;
+            Ok(set)
+        }
+        Some(path) => {
+            let text = std::fs::read_to_string(&path).map_err(|e| {
+                config_err(format!(
+                    "{VAR_CHANNELS_FILE} could not be read ({path}): {kind}",
+                    kind = e.kind()
+                ))
+            })?;
+            ChannelSet::parse(&text, &dir, scheme, agents_dir)
+        }
     }
 }
 
@@ -1555,6 +1638,57 @@ mod tests {
             }
             _ => panic!("expected http"),
         }
+    }
+
+    // --- MUNINN_CHANNELS_FILE / MUNINN_CHANNELS_DIR ---------------------
+
+    #[test]
+    fn channels_dir_is_reserved_by_default_even_without_a_file() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = build(with_root(&tmp, &[])).unwrap();
+        assert_eq!(cfg.channels.dir().as_str(), DEFAULT_CHANNELS_DIR);
+        assert_eq!(cfg.channels.ids().count(), 0);
+        let cfg = build(with_root(&tmp, &[(VAR_CHANNELS_DIR, "Shared")])).unwrap();
+        assert_eq!(cfg.channels.dir().as_str(), "Shared");
+    }
+
+    #[test]
+    fn channels_file_is_read_and_validated() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("channels.json");
+        std::fs::write(
+            &path,
+            r#"{"channels":[{"path":"Channels/team","read":[{"agent":"*","user":"*"}]}]}"#,
+        )
+        .unwrap();
+        let path = path.to_string_lossy().into_owned();
+        let cfg = build(with_root(&tmp, &[(VAR_CHANNELS_FILE, &path)])).unwrap();
+        assert_eq!(cfg.channels.ids().count(), 1);
+        assert!(cfg.describe().contains("channels = Channels/team"));
+
+        let err = build(with_root(
+            &tmp,
+            &[(VAR_CHANNELS_FILE, &path), (VAR_CHANNELS_DIR, "Agents")],
+        ))
+        .unwrap_err();
+        assert!(err.to_string().contains("overlap"), "{err}");
+
+        let missing = tmp.path().join("nope.json").to_string_lossy().into_owned();
+        let err = build(with_root(&tmp, &[(VAR_CHANNELS_FILE, &missing)])).unwrap_err();
+        assert!(err.to_string().contains("could not be read"), "{err}");
+    }
+
+    #[test]
+    fn channels_need_an_agents_folder_below_the_vault_root() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = build(with_root(&tmp, &[(VAR_AGENTS_DIR, ".")])).unwrap();
+        assert!(cfg.channels.is_disabled());
+        let err = build(with_root(
+            &tmp,
+            &[(VAR_AGENTS_DIR, "."), (VAR_CHANNELS_FILE, "/x.json")],
+        ))
+        .unwrap_err();
+        assert!(err.to_string().contains("vault root"), "{err}");
     }
 
     // --- MUNINN_HTTP_TOKENS_FILE ---------------------------------------

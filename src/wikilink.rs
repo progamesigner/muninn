@@ -17,6 +17,7 @@
 
 use camino::Utf8Path;
 
+use crate::channels::may_link;
 use crate::error::MuninnError;
 use crate::path::{
     PathResolver, VirtualPath, apply_suffix_to_link_target, strip_suffix_from_link_target,
@@ -54,9 +55,10 @@ pub fn expand_links(
             return Ok(None); // dangling — leave verbatim
         };
 
-        // Leak guard: a shared file must not embed a suffixed link to a scoped note.
-        if file_region == Region::OutsideAgentsFolder && entry.region == Region::InsideAgentsFolder
-        {
+        // Leak guard: a note may only link to a note its own readers can also
+        // read (shared → scoped, channel → scoped or another channel, and
+        // shared → channel are refused).
+        if !may_link(file_region, entry.region) {
             return Err(MuninnError::CrossScopeLink {
                 target: target.to_string(),
             });
@@ -80,10 +82,9 @@ pub fn expand_links(
                 Ok(Some(rel))
             }
             // Shared target → leave clean (resolves for every scope, no suffix).
-            (LinkKind::Wikilink, Region::OutsideAgentsFolder) => Ok(Some(rendered)),
-            (LinkKind::Markdown, Region::OutsideAgentsFolder) => {
-                Ok(Some(format!("{}.md", entry.clean_path)))
-            }
+            // Shared and channel targets carry no suffix; leave them clean.
+            (LinkKind::Wikilink, _) => Ok(Some(rendered)),
+            (LinkKind::Markdown, _) => Ok(Some(format!("{}.md", entry.clean_path))),
         }
     })
 }
@@ -293,9 +294,7 @@ pub(crate) fn retarget_links(
         if !selects_source {
             return Ok(None); // resolves elsewhere or dangles — leave verbatim
         }
-        if file_region == Region::OutsideAgentsFolder
-            && destination.region == Region::InsideAgentsFolder
-        {
+        if !may_link(file_region, destination.region) {
             return Err(MuninnError::CrossScopeLink {
                 target: target.to_string(),
             });
@@ -321,10 +320,8 @@ pub(crate) fn retarget_links(
                     .unwrap_or_else(|_| destination.clean_path.clone());
                 Ok(Some(rel))
             }
-            (LinkKind::Wikilink, Region::OutsideAgentsFolder) => Ok(Some(rendered)),
-            (LinkKind::Markdown, Region::OutsideAgentsFolder) => {
-                Ok(Some(format!("{}.md", destination.clean_path)))
-            }
+            (LinkKind::Wikilink, _) => Ok(Some(rendered)),
+            (LinkKind::Markdown, _) => Ok(Some(format!("{}.md", destination.clean_path))),
         }
     })?;
     Ok((rewritten, count))
@@ -382,7 +379,9 @@ pub(crate) fn resolve_target<'a>(
     matches.sort_by(|a, b| {
         let region_rank = |r: Region| match r {
             Region::InsideAgentsFolder => 0,
-            Region::OutsideAgentsFolder => 1,
+            Region::Channel(_) => 1,
+            Region::OutsideAgentsFolder => 2,
+            Region::UnconfiguredChannel => 3,
         };
         region_rank(a.region)
             .cmp(&region_rank(b.region))

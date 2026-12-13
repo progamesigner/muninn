@@ -119,11 +119,18 @@ expose the scope's existence to every reader. This is refused before any bytes a
 written, with code `write_denied` and a message naming the offending target. With
 an empty scheme there are no scopes and the transform is a no-op.
 
+With channels configured, the rule becomes a partial order over reader sets: a note
+may link only to a note whose readers include all of its own readers. A scoped note
+may link to its own scope, to channels it can read, and to the shared region. A
+channel note may link to the same channel and to the shared region. A shared note may
+link only to the shared region. A rename that would retarget an existing link against
+this order is refused the same way.
+
 ## The four policies and their guarantees outside the agents folder
 
-There are exactly two regions: **inside** the agents folder and **outside** it but
-still within the vault root. One server-wide policy (`MUNINN_POLICY`) governs
-both:
+The policy governs two regions: **inside** the agents folder and **outside** it but
+still within the vault root. Channels form a third region, described in the next
+section. One server-wide policy (`MUNINN_POLICY`) governs both:
 
 | Policy | Inside agents folder | Outside agents folder |
 |---|---|---|
@@ -137,6 +144,30 @@ entirely unreachable (`scoped` outside) reports `path_not_permitted` and does no
 confirm whether a file exists; a region that is readable but not writable reports
 `write_denied`. When the agents folder is the vault root (`MUNINN_AGENTS_DIR=.`),
 the "outside" region is empty and that column has no effect.
+
+## Channels
+
+A channel (see the README) is a folder under `MUNINN_CHANNELS_DIR` with its own
+per-scope ACL from `MUNINN_CHANNELS_FILE`. The guarantees:
+
+- **Default deny.** Any path under the channels folder that no configured channel
+  covers is unreachable: hidden from listings and recall, and `path_not_permitted`
+  on direct access. The channels folder never appears in the shared region, under
+  any policy.
+- **The ACL is matched on the scope map.** Entries are compared placeholder by
+  placeholder against the caller's scope parameters, never against the rendered
+  scope string, which can be ambiguous when a value contains the scheme's
+  separator. Write access requires read access.
+- **No existence leak.** A scope that cannot read a channel gets
+  `path_not_permitted` for every path in it, reads and writes alike, so it cannot
+  tell a configured channel from a missing folder.
+- **Policy is a ceiling.** `readonly` removes every channel write. The other
+  policies defer to the ACL; `scoped` still denies the shared region.
+- **No aliasing.** Channel paths are compared case-insensitively at startup and at
+  lookup, so a case-folding filesystem cannot reach a channel under another
+  spelling. A resolved path must land in the same channel (or outside all channels)
+  after symlinks are followed, so a link inside one channel or in the shared region
+  cannot reach into another channel.
 
 ## Visibility filters
 
@@ -162,8 +193,9 @@ to the conservative setting.
 
 ## Recall index isolation
 
-Content recall (`recall_memory_notes`) is backed by **per-scope in-memory indexes
-plus one shared-region index** — never a single combined index. A scope's notes
+Content recall (`recall_memory_notes`) is backed by **per-scope in-memory indexes,
+one index per channel, plus one shared-region index** — never a single combined
+index. A query opens a channel's index only when the caller's ACL can read it. A scope's notes
 live only in that scope's index, and a query opens **only** the caller's own-scope
 index plus (when the policy permits reading the shared region) the shared index.
 Cross-scope recall is therefore **structurally impossible**, not merely filtered:

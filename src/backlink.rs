@@ -122,6 +122,10 @@ struct FileMeta {
 struct ScopeBacklinks {
     /// The rendered scope this index serves ("" in single-tenant).
     scope: String,
+    /// The regions this index was built over: the policy's visible regions plus
+    /// the channels the scope may read. A query naming a different set rebuilds
+    /// the index, so it never serves edges from a region the caller cannot read.
+    regions: Vec<Region>,
     /// target clean path → referrers (the query-facing map).
     reverse: BacklinkIndex,
     /// referrer vpath → its edges (drives removal and shift detection).
@@ -137,9 +141,10 @@ struct ScopeBacklinks {
 }
 
 impl ScopeBacklinks {
-    fn new(scope: &str) -> ScopeBacklinks {
+    fn new(scope: &str, regions: &[Region]) -> ScopeBacklinks {
         ScopeBacklinks {
             scope: scope.to_string(),
+            regions: regions.to_vec(),
             reverse: BacklinkIndex::default(),
             referrers: HashMap::new(),
             by_basename: HashMap::new(),
@@ -245,8 +250,8 @@ struct EngineState {
 /// queries; shared behind the `Toolbox`'s `Arc`.
 pub struct BacklinkEngine {
     storage: Arc<Storage>,
-    /// The regions indexed for every scope — the server's visible regions,
-    /// fixed at construction from the active policy.
+    /// The regions indexed for every scope at startup — the policy's visible
+    /// regions. A query adds the channels its caller may read.
     regions: Vec<Region>,
     /// Reused from the recall configuration: the resident-scope bound and the
     /// reconcile freshness window.
@@ -341,7 +346,8 @@ impl BacklinkEngine {
             scope_dirs.push(String::new());
         }
         for scope in scope_dirs {
-            let sb = self.build_scope(&scope);
+            let regions = self.startup_regions(&scope);
+            let sb = self.build_scope(&scope, &regions);
             state.scopes.insert(scope, sb);
         }
         state.built = true;
@@ -385,11 +391,19 @@ impl BacklinkEngine {
     /// note whose links resolve to `target_clean` under `rendered_scope` — the
     /// same set the scan-based `collect_backlinks` computed, from the
     /// maintained index.
-    pub fn backlinks(&self, rendered_scope: &str, target_clean: &str) -> Vec<String> {
+    ///
+    /// `regions` is the caller's full visible set (policy regions plus readable
+    /// channels). An index resident over a different set is rebuilt first.
+    pub fn backlinks_in(
+        &self,
+        rendered_scope: &str,
+        regions: &[Region],
+        target_clean: &str,
+    ) -> Vec<String> {
         let mut state = self.state.lock().expect("backlink state poisoned");
         self.ensure_built(&mut state);
         let force = self.dirty.swap(false, Ordering::AcqRel);
-        self.ensure_scope_resident(&mut state, rendered_scope);
+        self.ensure_scope_resident(&mut state, rendered_scope, regions);
         let out = match state.scopes.get_mut(rendered_scope) {
             Some(sb) => {
                 self.refresh(sb, force);
@@ -401,6 +415,12 @@ impl BacklinkEngine {
         drop(state);
         self.evict_if_needed();
         out
+    }
+
+    /// [`BacklinkEngine::backlinks_in`] over the policy's visible regions only
+    /// (no channels).
+    pub fn backlinks(&self, rendered_scope: &str, target_clean: &str) -> Vec<String> {
+        self.backlinks_in(rendered_scope, &self.regions, target_clean)
     }
 
     /// Incrementally update the index after the server's own write to
@@ -420,11 +440,16 @@ impl BacklinkEngine {
                     self.apply_path(sb, Region::InsideAgentsFolder, physical);
                 }
             }
-            Region::OutsideAgentsFolder => {
+            // A shared or channel note's edges differ per scope: update every
+            // resident scope that indexes the region.
+            Region::OutsideAgentsFolder | Region::Channel(_) => {
                 for sb in state.scopes.values_mut() {
-                    self.apply_path(sb, Region::OutsideAgentsFolder, physical);
+                    if sb.regions.contains(&region) {
+                        self.apply_path(sb, region, physical);
+                    }
                 }
             }
+            Region::UnconfiguredChannel => {}
         }
     }
 
@@ -441,8 +466,8 @@ impl BacklinkEngine {
     /// Build one scope's index: reopen its persisted snapshot when configured
     /// and valid, reconcile against the vault (a stat-diff; a fresh index reads
     /// every visible note), then persist the result.
-    fn build_scope(&self, scope: &str) -> ScopeBacklinks {
-        let mut sb = ScopeBacklinks::new(scope);
+    fn build_scope(&self, scope: &str, regions: &[Region]) -> ScopeBacklinks {
+        let mut sb = ScopeBacklinks::new(scope, regions);
         #[cfg(feature = "recall-tantivy")]
         self.load_persisted(&mut sb);
         self.reconcile_scope(&mut sb);
@@ -451,12 +476,34 @@ impl BacklinkEngine {
         sb
     }
 
+    /// The regions to build `scope` over at startup. The scope map behind a
+    /// rendered scope is unknown until a query names it, so reuse the region set
+    /// of the scope's snapshot when every region in it still exists; a query with
+    /// a different set rebuilds anyway.
+    fn startup_regions(&self, scope: &str) -> Vec<Region> {
+        #[cfg(feature = "recall-tantivy")]
+        if let Some(regions) = self.persisted_regions(scope) {
+            return regions;
+        }
+        let _ = scope;
+        self.regions.clone()
+    }
+
     /// Build a scope index on demand when it was never built or was evicted.
-    fn ensure_scope_resident(&self, state: &mut EngineState, rendered_scope: &str) {
-        if state.scopes.contains_key(rendered_scope) {
+    fn ensure_scope_resident(
+        &self,
+        state: &mut EngineState,
+        rendered_scope: &str,
+        regions: &[Region],
+    ) {
+        if state
+            .scopes
+            .get(rendered_scope)
+            .is_some_and(|sb| sb.regions == regions)
+        {
             return;
         }
-        let sb = self.build_scope(rendered_scope);
+        let sb = self.build_scope(rendered_scope, regions);
         state.scopes.insert(rendered_scope.to_string(), sb);
     }
 
@@ -509,7 +556,7 @@ impl BacklinkEngine {
         let resolver = self.storage.resolver();
         let current = self
             .storage
-            .list_visible(&sb.scope, &self.regions)
+            .list_visible(&sb.scope, &sb.regions)
             .unwrap_or_default();
 
         // The current visible set as the scope's fresh forward index (paths
@@ -650,12 +697,13 @@ impl BacklinkEngine {
             Region::InsideAgentsFolder => resolver
                 .strip_suffix(physical.as_path(), &sb.scope)
                 .map(|v| v.as_str().to_string()),
-            Region::OutsideAgentsFolder => physical
+            Region::OutsideAgentsFolder | Region::Channel(_) => physical
                 .as_path()
                 .strip_prefix(resolver.vault_root())
                 .ok()
                 .and_then(camino::Utf8Path::from_path)
                 .map(|p| p.as_str().to_string()),
+            Region::UnconfiguredChannel => None,
         };
         let Some(vpath) = vpath else {
             // Not part of this scope's region (e.g. another scope's file).
@@ -718,7 +766,7 @@ impl BacklinkEngine {
 /// The backlink snapshot format version. Bump on any change to the serialized
 /// layout; snapshots carrying another version are discarded and rebuilt.
 #[cfg(feature = "recall-tantivy")]
-const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_VERSION: u32 = 2;
 
 /// The snapshot file inside a scope's persisted directory.
 #[cfg(feature = "recall-tantivy")]
@@ -732,6 +780,10 @@ const SNAPSHOT_FILE: &str = "index.json";
 struct ScopeSnapshot {
     version: u32,
     scope: String,
+    /// The regions the snapshot was built over, by stable name (a channel by its
+    /// path). A snapshot over another region set is discarded, so edges into a
+    /// channel the scope can no longer read are never reloaded.
+    regions: Vec<String>,
     notes: Vec<NoteRecord>,
 }
 
@@ -751,6 +803,57 @@ struct NoteRecord {
 
 #[cfg(feature = "recall-tantivy")]
 impl BacklinkEngine {
+    /// Stable names for a region set, for the snapshot's identity check.
+    fn region_names(&self, regions: &[Region]) -> Vec<String> {
+        let channels = self.storage.resolver().channels();
+        regions
+            .iter()
+            .map(|region| match region {
+                Region::InsideAgentsFolder => "agents".to_string(),
+                Region::OutsideAgentsFolder => "shared".to_string(),
+                Region::Channel(id) => format!("channel:{}", channels.path(*id)),
+                Region::UnconfiguredChannel => "unconfigured".to_string(),
+            })
+            .collect()
+    }
+
+    /// The region set a scope's snapshot was taken over, mapped back to the
+    /// current configuration; `None` when there is no usable snapshot or it names
+    /// a channel that is no longer configured.
+    fn persisted_regions(&self, scope: &str) -> Option<Vec<Region>> {
+        #[derive(serde::Deserialize)]
+        struct Header {
+            version: u32,
+            scope: String,
+            regions: Vec<String>,
+        }
+        let dir = self.persist.as_ref()?.backlink_scope_dir(scope)?;
+        let bytes = std::fs::read(dir.join(SNAPSHOT_FILE)).ok()?;
+        let header: Header = serde_json::from_slice(&bytes).ok()?;
+        if header.version != SNAPSHOT_VERSION || header.scope != scope {
+            return None;
+        }
+        let channels = self.storage.resolver().channels();
+        let regions: Vec<Region> = header
+            .regions
+            .iter()
+            .map(|name| match name.as_str() {
+                "agents" => Some(Region::InsideAgentsFolder),
+                "shared" => Some(Region::OutsideAgentsFolder),
+                other => channels
+                    .id_for_path(other.strip_prefix("channel:")?)
+                    .map(Region::Channel),
+            })
+            .collect::<Option<_>>()?;
+        // The policy part must still match: only the channel part is per scope.
+        let policy_part: Vec<Region> = regions
+            .iter()
+            .copied()
+            .filter(|r| !matches!(r, Region::Channel(_)))
+            .collect();
+        (policy_part == self.regions).then_some(regions)
+    }
+
     /// Seed a scope's index from its persisted snapshot. A missing snapshot
     /// leaves the scope cold; a corrupt or foreign one is discarded and rebuilt
     /// from the vault (the reconcile that follows re-reads everything).
@@ -765,7 +868,11 @@ impl BacklinkEngine {
             return; // no snapshot yet: cold build
         };
         match serde_json::from_slice::<ScopeSnapshot>(&bytes) {
-            Ok(snap) if snap.version == SNAPSHOT_VERSION && snap.scope == sb.scope => {
+            Ok(snap)
+                if snap.version == SNAPSHOT_VERSION
+                    && snap.scope == sb.scope
+                    && snap.regions == self.region_names(&sb.regions) =>
+            {
                 let resolver = self.storage.resolver();
                 for rec in snap.notes {
                     let Ok(vpath) = VirtualPath::new(&rec.vpath) else {
@@ -839,6 +946,7 @@ impl BacklinkEngine {
         let snap = ScopeSnapshot {
             version: SNAPSHOT_VERSION,
             scope: sb.scope.clone(),
+            regions: self.region_names(&sb.regions),
             notes,
         };
         let Ok(bytes) = serde_json::to_vec(&snap) else {
@@ -973,7 +1081,7 @@ mod tests {
             targets: targets.iter().map(|s| s.to_string()).collect(),
             basenames: bases.iter().map(|s| s.to_string()).collect(),
         };
-        let mut sb = ScopeBacklinks::new("jarvis.tony");
+        let mut sb = ScopeBacklinks::new("jarvis.tony", BOTH);
         sb.apply_referrer(
             "Agents/notes/memo.md",
             Some(edges(&["Agents/topics/rust"], &["rust"])),
@@ -1599,6 +1707,67 @@ mod tests {
         assert!(
             warm.backlinks("jarvis.tony", "Agents/notes/smemo")
                 .is_empty()
+        );
+    }
+
+    /// A scope whose first query adds a readable channel must not rebuild from
+    /// scratch on every restart: the eager build reuses the region set its
+    /// snapshot was taken over.
+    #[cfg(feature = "recall-tantivy")]
+    #[test]
+    fn restart_reuses_a_snapshot_that_includes_channels() {
+        let vault = fixture_vault();
+        vault
+            .child("Channels/team/plan.md")
+            .write_str("see [[Lang/rust]]")
+            .unwrap();
+        let index = TempDir::new().unwrap();
+        let engine = || {
+            let scheme = Scheme::parse("<agent>.<user>").unwrap();
+            let channels = crate::channels::ChannelSet::parse(
+                r#"{"channels":[{"path":"Channels/team","read":[{"agent":"jarvis","user":"tony"}]}]}"#,
+                "Channels",
+                &scheme,
+                camino::Utf8Path::new("Agents"),
+            )
+            .unwrap();
+            let resolver = PathResolver::new(
+                vault.path().canonicalize().unwrap(),
+                camino::Utf8PathBuf::from("Agents"),
+                scheme,
+            )
+            .with_channels(channels);
+            let config = RecallConfig {
+                backend: RecallBackendKind::Simple,
+                watch_debounce: Duration::from_secs(3600),
+                regex_scan_byte_cap: usize::MAX,
+                max_resident_scopes: 256,
+                freshness: Duration::from_secs(3600),
+                index_dir: Some(index.path().to_path_buf()),
+            };
+            let storage = Arc::new(Storage::new(resolver, true, false, &[]));
+            BacklinkEngine::new(storage, BOTH.to_vec(), &config)
+        };
+        let tony = [
+            Region::InsideAgentsFolder,
+            Region::OutsideAgentsFolder,
+            Region::Channel(crate::channels::ChannelId(0)),
+        ];
+
+        let cold = engine();
+        cold.warm();
+        let before = cold.backlinks_in("jarvis.tony", &tony, "Lang/rust");
+        assert!(before.contains(&"Channels/team/plan.md".to_string()));
+        drop(cold);
+
+        let warm = engine();
+        warm.warm();
+        let after = warm.backlinks_in("jarvis.tony", &tony, "Lang/rust");
+        assert_eq!(before, after);
+        assert_eq!(
+            warm.ingested_count(),
+            0,
+            "a restart must not re-read any note"
         );
     }
 

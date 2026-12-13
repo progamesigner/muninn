@@ -1,9 +1,14 @@
-//! The server-wide policy and the two-region permission model.
+//! The server-wide policy and the region permission model.
 //!
-//! There are exactly two regions per server instance: *inside the agents folder*
-//! (scoped, suffix-applied) and *outside the agents folder but inside the vault
-//! root* (shared, no suffix). A single [`Policy`] governs the read/write
-//! permissions in each region.
+//! A path falls in one of four regions: *inside the agents folder* (scoped,
+//! suffix-applied), *outside the agents folder but inside the vault root* (shared,
+//! no suffix), a configured *channel* (shared by the scopes its ACL lists, no
+//! suffix), or *unconfigured channel space* (under the channels directory but
+//! covered by no channel; always denied). A single [`Policy`] governs the
+//! read/write permissions in each region; a channel's per-scope ACL narrows the
+//! policy further and is enforced by the toolbox.
+
+use crate::channels::ChannelId;
 
 /// The region a resolved path falls into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,6 +19,10 @@ pub enum Region {
     /// Outside the agents folder but still inside the vault root — shared, no
     /// suffix.
     OutsideAgentsFolder,
+    /// Inside a configured channel — shared by the scopes its ACL lists.
+    Channel(ChannelId),
+    /// Under the channels directory but covered by no configured channel.
+    UnconfiguredChannel,
 }
 
 /// The server-wide policy (`MUNINN_POLICY`).
@@ -68,6 +77,20 @@ impl Policy {
         use Policy::*;
         use Region::*;
         match (self, region) {
+            // Channels are governed by their own ACL, not by the outside-region
+            // rules; the policy is only a ceiling (`readonly` forbids all writes).
+            (_, UnconfiguredChannel) => Permission {
+                read: false,
+                write: false,
+            },
+            (Readonly, Channel(_)) => Permission {
+                read: true,
+                write: false,
+            },
+            (_, Channel(_)) => Permission {
+                read: true,
+                write: true,
+            },
             (Scoped, InsideAgentsFolder) => Permission {
                 read: true,
                 write: true,

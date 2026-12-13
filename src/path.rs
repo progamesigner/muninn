@@ -18,6 +18,7 @@
 
 use camino::{Utf8Path, Utf8PathBuf};
 
+use crate::channels::{ChannelClass, ChannelSet};
 use crate::error::MuninnError;
 use crate::policy::Region;
 use crate::scheme::Scheme;
@@ -124,6 +125,8 @@ pub struct PathResolver {
     /// vault root".
     agents_dir: Utf8PathBuf,
     scheme: Scheme,
+    /// The channels directory and configured channels (inert when disabled).
+    channels: ChannelSet,
 }
 
 impl PathResolver {
@@ -136,7 +139,21 @@ impl PathResolver {
             vault_root,
             agents_dir,
             scheme,
+            channels: ChannelSet::disabled(),
         }
+    }
+
+    /// Attach the channels configuration. Channels have no meaning when the agents
+    /// folder is the vault root, so the set is ignored there.
+    pub fn with_channels(mut self, channels: ChannelSet) -> PathResolver {
+        if !self.agents_is_root() {
+            self.channels = channels;
+        }
+        self
+    }
+
+    pub fn channels(&self) -> &ChannelSet {
+        &self.channels
     }
 
     pub fn vault_root(&self) -> &std::path::Path {
@@ -154,7 +171,12 @@ impl PathResolver {
     pub fn prefix_filter(&self, prefix: &str) -> String {
         let prefix = prefix.trim_end_matches('/');
         let agents = self.agents_dir.as_str();
-        if agents.is_empty() || prefix == agents || prefix.starts_with(&format!("{agents}/")) {
+        let in_channels = self.channels.region_of(Utf8Path::new(prefix)).is_some();
+        if agents.is_empty()
+            || in_channels
+            || prefix == agents
+            || prefix.starts_with(&format!("{agents}/"))
+        {
             prefix.to_string()
         } else {
             format!("{agents}/{prefix}")
@@ -172,6 +194,9 @@ impl PathResolver {
 
     /// Classify a virtual path as inside or outside the agents folder.
     pub fn detect_region(&self, vpath: &VirtualPath) -> Region {
+        if let Some(region) = self.channels.region_of(&vpath.0) {
+            return region;
+        }
         if self.agents_is_root() {
             return Region::InsideAgentsFolder;
         }
@@ -228,7 +253,12 @@ impl PathResolver {
         let region = self.detect_region(vpath);
 
         let relative: Utf8PathBuf = match region {
-            Region::OutsideAgentsFolder => vpath.0.clone(),
+            Region::UnconfiguredChannel => {
+                return Err(MuninnError::PathNotPermitted {
+                    virtual_path: vpath.as_str().to_string(),
+                });
+            }
+            Region::OutsideAgentsFolder | Region::Channel(_) => vpath.0.clone(),
             Region::InsideAgentsFolder => {
                 let remainder = self.agents_remainder(vpath);
                 if self.scheme.is_empty() {
@@ -249,6 +279,7 @@ impl PathResolver {
 
         let physical = self.vault_root.join(relative.as_std_path());
         self.assert_contained(&physical, vpath)?;
+        self.assert_same_channel_space(&physical, vpath)?;
         Ok(PhysicalPath(physical))
     }
 
@@ -358,6 +389,51 @@ impl PathResolver {
             return None;
         }
         Some(VirtualPath::from_relative(self.join_agents(beneath)))
+    }
+
+    /// Reject a path that reaches a different part of the channel space than it
+    /// names: through a symlink (a note in one channel, or outside the channels,
+    /// that points into another channel) or a case variant on a case-folding
+    /// filesystem. The real location must classify exactly like the lexical one.
+    fn assert_same_channel_space(
+        &self,
+        physical: &std::path::Path,
+        vpath: &VirtualPath,
+    ) -> Result<(), MuninnError> {
+        if self.channels.is_disabled() {
+            return Ok(());
+        }
+        let escapes = || MuninnError::PathEscapesRoot {
+            virtual_path: vpath.as_str().to_string(),
+        };
+        let mut probe = physical;
+        let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+        let real = loop {
+            match probe.canonicalize() {
+                Ok(real) => break real,
+                Err(_) => match (probe.parent(), probe.file_name()) {
+                    (Some(parent), Some(name)) => {
+                        tail.push(name);
+                        probe = parent;
+                    }
+                    _ => return Err(escapes()),
+                },
+            }
+        };
+        let mut real = real;
+        real.extend(tail.iter().rev());
+        let rel = real.strip_prefix(&self.vault_root).map_err(|_| escapes())?;
+        let rel = Utf8Path::from_path(rel).ok_or_else(escapes)?;
+        let lexical = self.channels.classify(vpath.as_path());
+        let actual = self.channels.classify(rel);
+        // `Unconfigured` on either side never matches a configured channel, and
+        // `None` must stay `None`: the real location must be the named one.
+        let same = match (lexical, actual) {
+            (ChannelClass::None, ChannelClass::None) => true,
+            (ChannelClass::Channel(a), ChannelClass::Channel(b)) => a == b,
+            _ => false,
+        };
+        if same { Ok(()) } else { Err(escapes()) }
     }
 
     /// Reject any physical path whose nearest existing ancestor canonicalises to
@@ -789,5 +865,66 @@ mod tests {
         let root = tmp.path().canonicalize().unwrap();
         let clean = r.clean_dir_path(&root.join("topics/rust"), "").unwrap();
         assert_eq!(clean.as_str(), "topics/rust");
+    }
+
+    fn channel_resolver(root: &std::path::Path) -> PathResolver {
+        let scheme = Scheme::parse("<agent>.<user>").unwrap();
+        let set = ChannelSet::parse(
+            r#"{"channels":[{"path":"Channels/a"},{"path":"Channels/b"}]}"#,
+            "Channels",
+            &scheme,
+            Utf8Path::new("Agents"),
+        )
+        .unwrap();
+        resolver(root, "Agents", "<agent>.<user>").with_channels(set)
+    }
+
+    #[test]
+    fn prefix_filter_keeps_channel_prefixes_at_the_vault_root() {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let r = channel_resolver(tmp.path());
+        assert_eq!(r.prefix_filter("Channels/a"), "Channels/a");
+        assert_eq!(r.prefix_filter("Channels/"), "Channels");
+        assert_eq!(r.prefix_filter("topics"), "Agents/topics");
+    }
+
+    #[test]
+    fn channel_paths_resolve_unsuffixed_and_unconfigured_ones_are_denied() {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let r = channel_resolver(tmp.path());
+        let root = tmp.path().canonicalize().unwrap();
+        let vp = VirtualPath::new("Channels/a/plan.md").unwrap();
+        assert_eq!(
+            r.resolve("jarvis.tony", &vp).unwrap().as_path(),
+            root.join("Channels/a/plan.md")
+        );
+        let vp = VirtualPath::new("Channels/c/plan.md").unwrap();
+        assert!(matches!(
+            r.resolve("jarvis.tony", &vp),
+            Err(MuninnError::PathNotPermitted { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_into_another_channel_is_rejected() {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        tmp.child("Channels/b/secret.md").write_str("x").unwrap();
+        tmp.child("Channels/a").create_dir_all().unwrap();
+        tmp.child("Notes").create_dir_all().unwrap();
+        let b = tmp.path().join("Channels/b");
+        std::os::unix::fs::symlink(&b, tmp.path().join("Channels/a/link")).unwrap();
+        std::os::unix::fs::symlink(&b, tmp.path().join("Notes/link")).unwrap();
+        let r = channel_resolver(tmp.path());
+        for path in ["Channels/a/link/secret.md", "Notes/link/secret.md"] {
+            let vp = VirtualPath::new(path).unwrap();
+            assert!(
+                matches!(
+                    r.resolve("jarvis.tony", &vp),
+                    Err(MuninnError::PathEscapesRoot { .. })
+                ),
+                "{path}"
+            );
+        }
     }
 }
