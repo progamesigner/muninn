@@ -10,6 +10,9 @@
 //! rest of the HTTP suite would just make everything slower, and the runtime is
 //! pinned to two workers to model the container CPU limit that triggered the bug.
 
+// Spawns the binary as an HTTP server, so it needs the HTTP transport.
+#![cfg(feature = "transport-http")]
+
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 

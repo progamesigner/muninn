@@ -58,15 +58,6 @@ sha2 = "0.11"
 name = "recall"
 harness = false
 
-# These spawn the binary as an HTTP server, so they need the HTTP transport.
-[[test]]
-name = "http_transport"
-required-features = ["transport-http"]
-
-[[test]]
-name = "liveness_under_build"
-required-features = ["transport-http"]
-
 [dev-dependencies]
 assert_fs = "1.1.4"
 criterion = { version = "0.8.2", features = ["html_reports"] }

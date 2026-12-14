@@ -3,6 +3,9 @@
 //! Each test spawns the real `muninn` binary as a child process bound to a
 //! loopback (or wildcard) address and drives it over HTTP.
 
+// Spawns the binary as an HTTP server, so it needs the HTTP transport.
+#![cfg(feature = "transport-http")]
+
 use std::process::Stdio;
 use std::time::Duration;
 
