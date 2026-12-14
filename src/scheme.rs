@@ -58,6 +58,8 @@ pub enum RenderError {
     MissingKey(String),
     #[error("unexpected scope key '{0}'")]
     UnexpectedKey(String),
+    #[error("scope key '{key}' must not contain '/', '\\' or NUL, or be '.' or '..'")]
+    InvalidValue { key: String },
 }
 
 impl Scheme {
@@ -117,7 +119,8 @@ impl Scheme {
     /// Render the scheme into a single dotted string.
     ///
     /// Validates that `scope` contains exactly the placeholder idents — no missing
-    /// keys, no extra keys. A repeated placeholder repeats its value.
+    /// keys, no extra keys — and that no value could leave its path segment. A
+    /// repeated placeholder repeats its value.
     pub fn render(
         &self,
         scope: &BTreeMap<String, String>,
@@ -129,9 +132,13 @@ impl Scheme {
                 return Err(RenderError::MissingKey((*key).to_string()));
             }
         }
-        for key in scope.keys() {
+        for (key, value) in scope {
             if !placeholders.contains(&key.as_str()) {
                 return Err(RenderError::UnexpectedKey(key.clone()));
+            }
+            // A value becomes part of a folder and file name, so it must stay one segment.
+            if value.contains(['/', '\\', '\0']) || value == "." || value == ".." {
+                return Err(RenderError::InvalidValue { key: key.clone() });
             }
         }
 
@@ -330,6 +337,25 @@ mod tests {
         assert_eq!(
             t.render(&scope(&[("agent", "jarvis")])),
             Err(RenderError::MissingKey("user".to_string()))
+        );
+    }
+
+    #[test]
+    fn render_rejects_values_that_could_leave_the_scope_folder() {
+        let t = Scheme::parse("<agent>.<user>").unwrap();
+        for bad in ["q/../other", "a\\b", "..", ".", "nul\0"] {
+            assert!(
+                matches!(
+                    t.render(&scope(&[("agent", "jarvis"), ("user", bad)])),
+                    Err(RenderError::InvalidValue { .. })
+                ),
+                "{bad:?} must be rejected"
+            );
+        }
+        // Dots inside a value are ordinary characters.
+        assert!(
+            t.render(&scope(&[("agent", "j.r"), ("user", "a..b")]))
+                .is_ok()
         );
     }
 

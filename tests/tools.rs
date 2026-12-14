@@ -5260,3 +5260,21 @@ fn delete_that_removes_folders_keeps_recall_and_backlinks_consistent() {
     ));
     assert_eq!(read["backlinks"], json!([]));
 }
+
+#[test]
+fn a_scope_value_cannot_walk_into_another_scope() {
+    // With the vault root as the agents folder only the vault bound applied to scope values.
+    let tmp = TempDir::new().unwrap();
+    let tb = toolbox(&tmp, "", "<agent>.<user>", Policy::Namespaced);
+    let ok = json!({"agent": "jarvis", "user": "tony", "path": "notes/ok.md", "content": "x"});
+    call(&tb, "write_memory_note", ok).unwrap();
+    for user in ["q/../../friday.pepper/notes", "q\\..\\x", "..", "nul\0"] {
+        let res = call(
+            &tb,
+            "write_memory_note",
+            json!({"agent": "jarvis", "user": user, "path": "notes/evil.md", "content": "x"}),
+        );
+        assert_code(res, "invalid_argument");
+    }
+    assert!(!tmp.path().join("friday.pepper").exists());
+}

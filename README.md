@@ -147,7 +147,7 @@ The scheme defines how scope keys are spelled into directory segments and filena
 <root>/Agents/jarvis.tony/tasks/plan.jarvis.tony.md
 ```
 
-The scope appears both as the per-scope directory and as a suffix on the file stem, so a human opening the vault in any editor can immediately see whose file is whose, and another scope's file is structurally unaddressable.
+The scope appears both as the per-scope directory and as a suffix on the file stem, so a human opening the vault in any editor can immediately see whose file is whose, and another scope's file is structurally unaddressable. A scope value must stay one path segment: values containing `/`, `\` or NUL, or equal to `.` or `..`, are rejected with `invalid_argument`.
 
 ### Worked layouts
 
