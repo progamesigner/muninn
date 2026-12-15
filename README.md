@@ -610,3 +610,7 @@ cargo fmt --all
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-features
 ```
+
+## License
+
+Released under the [MIT License](LICENSE).
