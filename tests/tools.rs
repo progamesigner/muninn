@@ -2058,7 +2058,7 @@ fn rename_recall_reflects_every_rewritten_referrer_immediately() {
 }
 
 #[test]
-fn rename_mid_loop_write_failure_leaves_recall_consistent_with_disk() {
+fn rename_write_failure_changes_nothing_and_keeps_recall_consistent() {
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = TempDir::new().unwrap();
@@ -2094,8 +2094,8 @@ fn rename_mid_loop_write_failure_leaves_recall_consistent_with_disk() {
     ));
     assert_eq!(hit_paths(&before), vec!["Agents/topics/rust.md"]);
 
-    // Make one referrer's directory unwritable so its Phase-2 write fails after
-    // the destination and an earlier referrer have already landed on disk.
+    // Make one referrer's directory unwritable so its temp file cannot be
+    // created. Every temp file is written before any target is replaced.
     let mid_dir = tmp.path().join("Agents/jarvis.tony/notes/mid");
     std::fs::set_permissions(&mid_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
     let res = call(
@@ -2108,44 +2108,39 @@ fn rename_mid_loop_write_failure_leaves_recall_consistent_with_disk() {
     std::fs::set_permissions(&mid_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert_code(res, "io");
 
-    // Disk truth: the destination and the first referrer landed; the blocked
-    // referrer and everything after it were never written; the source was
-    // never deleted.
-    assert_eq!(
-        read_clean(&tb, "Agents/topics/rust-lang.md"),
-        "the zyzzyva fact"
+    // Disk truth: nothing changed. No destination, no rewritten referrer,
+    // and the source is still in place.
+    assert_code(
+        call(
+            &tb,
+            "read_memory_note",
+            json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust-lang.md"}),
+        ),
+        "not_found",
     );
     assert_eq!(read_clean(&tb, "Agents/topics/rust.md"), "the zyzzyva fact");
-    assert_eq!(
-        read_clean(&tb, "Agents/notes/a-first.md"),
-        "see [[rust-lang]]"
-    );
-    assert_eq!(
-        read_clean(&tb, "Agents/notes/mid/blocked.md"),
-        "see [[rust]]"
-    );
-    assert_eq!(read_clean(&tb, "Agents/notes/z-last.md"), "see [[rust]]");
+    for path in [
+        "Agents/notes/a-first.md",
+        "Agents/notes/mid/blocked.md",
+        "Agents/notes/z-last.md",
+    ] {
+        assert_eq!(read_clean(&tb, path), "see [[rust]]");
+    }
 
-    // The frozen index can only reflect the guard's commit: exactly the files
-    // that reached disk before the failure — no phantom entry for the blocked
-    // referrer's rewrite, no missing entry for the writes that landed.
+    // The frozen index matches disk: no phantom entry for any write that
+    // never landed.
     let renamed = structured(call(
         &tb,
         "recall_memory_notes",
         json!({"agent":"jarvis","user":"tony","query":"zyzzyva"}),
     ));
-    let mut paths = hit_paths(&renamed);
-    paths.sort();
-    assert_eq!(
-        paths,
-        vec!["Agents/topics/rust-lang.md", "Agents/topics/rust.md"]
-    );
+    assert_eq!(hit_paths(&renamed), vec!["Agents/topics/rust.md"]);
     let new_links = structured(call(
         &tb,
         "recall_memory_notes",
         json!({"agent":"jarvis","user":"tony","regex":r"\[\[rust-lang\]\]"}),
     ));
-    assert_eq!(hit_paths(&new_links), vec!["Agents/notes/a-first.md"]);
+    assert!(hit_paths(&new_links).is_empty());
     let old_links = structured(call(
         &tb,
         "recall_memory_notes",
@@ -2155,7 +2150,11 @@ fn rename_mid_loop_write_failure_leaves_recall_consistent_with_disk() {
     paths.sort();
     assert_eq!(
         paths,
-        vec!["Agents/notes/mid/blocked.md", "Agents/notes/z-last.md"]
+        vec![
+            "Agents/notes/a-first.md",
+            "Agents/notes/mid/blocked.md",
+            "Agents/notes/z-last.md"
+        ]
     );
 }
 

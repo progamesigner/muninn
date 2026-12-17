@@ -360,6 +360,54 @@ impl Storage {
         })
     }
 
+    /// Atomically write several files, paying one fsync wait instead of one per
+    /// file: every temp file is written and fsynced in parallel before any target
+    /// is replaced, then each is renamed over its target in the given order, with
+    /// `on_persist(i)` after each. A failure before the renames changes no target.
+    pub fn write_atomic_many(
+        &self,
+        files: &[(&PhysicalPath, &str)],
+        on_persist: impl FnMut(usize),
+    ) -> Result<(), MuninnError> {
+        self.write_atomic_many_with(files, &std::fs::File::sync_all, on_persist)
+    }
+
+    fn write_atomic_many_with(
+        &self,
+        files: &[(&PhysicalPath, &str)],
+        sync: &(dyn Fn(&std::fs::File) -> std::io::Result<()> + Sync),
+        mut on_persist: impl FnMut(usize),
+    ) -> Result<(), MuninnError> {
+        const MAX_THREADS: usize = 16;
+        let prepare = |(physical, content): &(&PhysicalPath, &str)| {
+            let mut temp = self.open_temp_for(physical, &|_| {})?;
+            temp.write_all(content.as_bytes())
+                .map_err(|e| MuninnError::io("writing temp file", &e))?;
+            sync(temp.as_file()).map_err(|e| MuninnError::io("syncing temp file", &e))?;
+            Ok::<_, MuninnError>(temp)
+        };
+        let chunk = files.len().div_ceil(MAX_THREADS).max(1);
+        // Dropping the prepared temps on any error removes them all.
+        let temps = std::thread::scope(|s| {
+            let workers: Vec<_> = files
+                .chunks(chunk)
+                .map(|part| s.spawn(move || part.iter().map(prepare).collect::<Vec<_>>()))
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|w| w.join().expect("temp writer panicked"))
+                .collect::<Result<Vec<_>, _>>()
+        })?;
+        for (i, ((physical, _), temp)) in files.iter().zip(temps).enumerate() {
+            self.with_target_lock(physical.as_path(), || {
+                temp.persist(physical.as_path())
+                    .map_err(|e| MuninnError::io("renaming temp file", &e.error))
+            })?;
+            on_persist(i);
+        }
+        Ok(())
+    }
+
     fn write_atomic_locked(
         &self,
         physical: &PhysicalPath,
@@ -824,6 +872,86 @@ mod tests {
 
     fn vp(s: &str) -> VirtualPath {
         VirtualPath::new(s).unwrap()
+    }
+
+    #[test]
+    fn write_atomic_many_syncs_files_in_parallel() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        const FILES: usize = 8;
+        const SYNC: Duration = Duration::from_millis(200);
+        let tmp = TempDir::new().unwrap();
+        let s = storage(&tmp, "Agents", "", true, false);
+        let targets: Vec<PhysicalPath> = (0..FILES)
+            .map(|i| s.resolver().resolve("", &vp(&format!("n{i}.md"))).unwrap())
+            .collect();
+        let contents: Vec<String> = (0..FILES).map(|i| format!("note {i}")).collect();
+        let files: Vec<(&PhysicalPath, &str)> = targets
+            .iter()
+            .zip(&contents)
+            .map(|(p, c)| (p, c.as_str()))
+            .collect();
+
+        let in_flight = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let slow_sync = |_: &std::fs::File| {
+            let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(SYNC);
+            in_flight.fetch_sub(1, Ordering::SeqCst);
+            Ok(())
+        };
+        let mut persisted = Vec::new();
+        let started = Instant::now();
+        s.write_atomic_many_with(&files, &slow_sync, |i| persisted.push(i))
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(peak.load(Ordering::SeqCst) > 1, "syncs never overlapped");
+        assert!(elapsed < SYNC * (FILES as u32) / 2, "took {elapsed:?}");
+        assert_eq!(persisted, (0..FILES).collect::<Vec<_>>());
+        for (p, c) in &files {
+            assert_eq!(std::fs::read_to_string(p.as_path()).unwrap(), *c);
+        }
+    }
+
+    #[test]
+    fn write_atomic_many_changes_nothing_when_a_sync_fails() {
+        let tmp = TempDir::new().unwrap();
+        let s = storage(&tmp, "Agents", "", true, false);
+        let targets: Vec<PhysicalPath> = (0..4)
+            .map(|i| {
+                let p = s.resolver().resolve("", &vp(&format!("n{i}.md"))).unwrap();
+                s.write_atomic(&p, "old").unwrap();
+                p
+            })
+            .collect();
+        let files: Vec<(&PhysicalPath, &str)> = targets.iter().map(|p| (p, "new")).collect();
+
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let failing_sync = |_: &std::fs::File| {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2 {
+                Err(std::io::Error::other("disk full"))
+            } else {
+                Ok(())
+            }
+        };
+        let mut persisted = 0;
+        assert!(
+            s.write_atomic_many_with(&files, &failing_sync, |_| persisted += 1)
+                .is_err()
+        );
+
+        assert_eq!(persisted, 0);
+        for p in &targets {
+            assert_eq!(std::fs::read_to_string(p.as_path()).unwrap(), "old");
+        }
+        // Every temp file of the failed batch is removed.
+        assert_eq!(
+            std::fs::read_dir(tmp.path()).unwrap().count(),
+            targets.len()
+        );
     }
 
     #[test]

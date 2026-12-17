@@ -1703,21 +1703,23 @@ impl Toolbox {
         }
 
         // --- Phase 2: mutate. Destination first, source last, so a crash
-        // mid-flight leaves every link resolvable to at least one copy. Each
-        // write is upserted into the recall index as it lands on disk; the
-        // guard commits each touched index exactly once on every exit path,
-        // including a mid-loop `write_atomic`/`delete` failure, so the index
-        // never trails disk truth further than the not-yet-written files. ---
+        // mid-flight leaves every link resolvable to at least one copy. All
+        // files are fsynced together before the first rename, so the wait does
+        // not grow with the referrer count. Each write is upserted into the
+        // recall index as it lands on disk; the guard commits each touched
+        // index exactly once on every exit path, including a mid-batch rename
+        // or `delete` failure, so the index never trails disk truth further
+        // than the not-yet-written files. ---
         let mut recall_guard = RecallCommitGuard::new(self.recall.clone());
-        self.storage.write_atomic(&dest_physical, &dest_content)?;
-        recall_guard.upsert(&scope, dest_region, &dest_physical);
-        self.backlinks_on_write(&scope, dest_region, &dest_physical);
         let notes_rewritten = rewrites.len();
-        for (r_region, r_physical, rewritten) in rewrites {
-            self.storage.write_atomic(&r_physical, &rewritten)?;
-            recall_guard.upsert(&scope, r_region, &r_physical);
-            self.backlinks_on_write(&scope, r_region, &r_physical);
-        }
+        let mut targets = vec![(dest_region, &dest_physical, dest_content.as_str())];
+        targets.extend(rewrites.iter().map(|(r, p, c)| (*r, p, c.as_str())));
+        let files: Vec<_> = targets.iter().map(|(_, p, c)| (*p, *c)).collect();
+        self.storage.write_atomic_many(&files, |i| {
+            let (region, physical, _) = targets[i];
+            recall_guard.upsert(&scope, region, physical);
+            self.backlinks_on_write(&scope, region, physical);
+        })?;
         self.storage.delete(&src_physical)?;
         recall_guard.upsert(&scope, src_region, &src_physical);
         self.backlinks_on_delete(&scope, src_region, &src_physical);
