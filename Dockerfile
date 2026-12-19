@@ -42,7 +42,7 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
     cargo build --release --target "$(cat /tmp/triple)" \
         ${CARGO_FEATURES:+--features "$CARGO_FEATURES"} \
  && cp "target/$(cat /tmp/triple)/release/muninn" /muninn \
- && mkdir -p /vault
+ && mkdir -p /vault /run/muninn/locks
 
 # ---- runtime ----------------------------------------------------------------
 # Empty base: the static binary needs no libc, CA bundle, shell, or /tmp.
@@ -52,6 +52,7 @@ COPY --from=builder /muninn /muninn
 # Vault mountpoint owned by the nonroot uid so atomic writes (NamedTempFile in
 # the vault dir) and unmounted / anonymous-volume runs succeed.
 COPY --from=builder --chown=65532:65532 /vault /vault
+COPY --from=builder --chown=65532:65532 /run/muninn/locks /run/muninn/locks
 
 # Run unprivileged. The static binary resolves no usernames, so a bare numeric
 # uid:gid works without /etc/passwd.
@@ -67,11 +68,12 @@ ARG MUNINN_RECALL_BACKEND=simple
 # volume. Bind HTTP to all interfaces; the built-in default (127.0.0.1) is
 # unreachable from outside the container.
 ENV MUNINN_ROOT_DIR=/vault \
+    MUNINN_LOCK_DIR=/run/muninn/locks \
     MUNINN_TRANSPORT=http \
     MUNINN_HTTP_BIND=0.0.0.0:8000 \
     MUNINN_RECALL_BACKEND=${MUNINN_RECALL_BACKEND}
 
-VOLUME ["/vault"]
+VOLUME ["/vault", "/run/muninn/locks"]
 EXPOSE 8000
 
 ENTRYPOINT ["/muninn"]

@@ -34,7 +34,7 @@ Tags per release: `:<version>` (e.g. `:0.1.0`), the moving `:latest`, and an imm
 
 The published image is built with the [tantivy recall backend](#recall) and defaults `MUNINN_RECALL_BACKEND=tantivy`, so BM25 recall works out of the box; set `MUNINN_RECALL_BACKEND=simple` (or `off`) to opt out. The lightweight `simple` backend is not published as an image — build it from source (`cargo build`) or use a [release binary](#install).
 
-Run it with a vault mounted at `/vault` (the image sets `MUNINN_ROOT_DIR=/vault` and binds the HTTP transport to `0.0.0.0:8000`):
+Run a single writer with a vault mounted at `/vault` (the image sets `MUNINN_ROOT_DIR=/vault`, provides `/run/muninn/locks` as its lock volume, and binds the HTTP transport to `0.0.0.0:8000`):
 
 ```sh
 # The mounted vault must be writable by the image's non-root UID (65532).
@@ -99,19 +99,106 @@ docker inspect ghcr.io/progamesigner/muninn:latest -f '{{json .Config.Labels}}'
 
 ```sh
 # HTTP transport (default), loopback, no auth — ideal for local development.
-MUNINN_ROOT_DIR=/path/to/vault muninn
+MUNINN_ROOT_DIR=/path/to/vault MUNINN_LOCK_DIR=/path/to/muninn-locks muninn
 
 # Inspect the effective configuration without starting the server.
-MUNINN_ROOT_DIR=/path/to/vault muninn --print-config
+MUNINN_ROOT_DIR=/path/to/vault MUNINN_LOCK_DIR=/path/to/muninn-locks muninn --print-config
 ```
+
+## Write locks and upgrades
+
+Every mutation uses a process-local mutex and an OS advisory file lock for the
+same stripe: CAS, full writes, append, edit, properties, delete, rename and batch
+writes. The stripe is FNV-1a 64-bit over the UTF-8 **actual vault-relative path**
+(including rendered scope, with `/` separators), modulo `MUNINN_LOCK_STRIPES`. Different paths may
+collide and serialize. Multi-file operations acquire unique stripe IDs in ascending
+order. A rename checks its source and referrer snapshots under that lock set and
+returns `conflict` if another writer changed them during planning. Batch calls
+and rename remain nontransactional across files; a crash can leave a completed
+prefix. Each file still uses temp-file, fsync and atomic rename.
+
+The lock directory contains at most one file per stripe, plus `layout` and
+`layout.lock`; initialization can additionally leave one `layout.pending` after
+a crash, which the next initializer replaces. The default is at most 258 steady
+files, regardless of note count. Each lock manager has exactly 256 mutexes by
+default and at most one open stripe descriptor per mutex; descriptors close when
+the operation returns, errors or unwinds. Initialization holds at most three
+additional descriptors. The layout records the hash protocol and stripe count,
+and concurrent initializers serialize before publishing it atomically.
+
+Keep the lock directory writable only by trusted operators and Muninn. Do not
+remove or replace lock files, change the directory, or change the stripe count
+while any writer is running. To upgrade, **stop every old writer first**, configure
+one shared lock directory, then start the new writers. The per-note `.cas-lock`
+protocol has been removed completely; old and new writers cannot safely overlap.
+Old sidecars are ignored and may be removed only while all writers are stopped.
+To change stripe count later, stop all writers and use a fresh lock directory.
+No automatic sidecar cleanup touches vault data.
+
+For a single Kubernetes Pod, use a `Recreate` Deployment with a memory-backed
+lock volume. This fragment assumes the vault PVC already exists:
+
+```yaml
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  template:
+    spec:
+      securityContext:
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+      containers:
+        - name: muninn
+          image: ghcr.io/progamesigner/muninn:latest
+          env:
+            - { name: MUNINN_ROOT_DIR, value: /vault }
+            - { name: MUNINN_LOCK_DIR, value: /run/muninn/locks }
+            - { name: MUNINN_LOCK_STRIPES, value: "256" }
+          volumeMounts:
+            - { name: vault, mountPath: /vault }
+            - { name: locks, mountPath: /run/muninn/locks }
+      volumes:
+        - name: vault
+          persistentVolumeClaim:
+            claimName: muninn-vault
+        - name: locks
+          emptyDir:
+            medium: Memory
+            sizeLimit: 4Mi
+```
+
+The 4 MiB example is for 256 stripes; higher counts need more inode and directory
+metadata capacity. A Pod-local `emptyDir` or Docker anonymous volume is safe only
+when it covers **all** writers of that vault. Multiple Pods, containers, stdio
+sidecars or host processes must mount the **same lock files** with the same rules;
+sharing only the vault does not coordinate writes. Give each vault its own lock
+directory. Use a case-sensitive, Unicode-normalization-sensitive vault filesystem with
+cross-client advisory locks and atomic rename. Case-insensitive or Unicode-normalizing
+mounts can alias different path keys and are outside this protocol’s guarantees.
+Test the filesystem semantics on the actual shared mount before deployment.
+Locking does not coordinate editors that ignore the protocol. Ordinary full writes
+still replace earlier content in lock acquisition order; read-modify-write calls
+preserve concurrent updates. Memory-backed locks avoid persistent lock I/O but
+note temp files and fsync still use the vault filesystem.
+
+A local Linux lock-only comparison over 32,768 distinct paths reduced retained
+lock files from 32,768 to 258 (about 127× fewer) and mutexes from 32,768 to 256.
+Cold acquisition took 4,103 ms with per-target files versus 363 ms with stripes;
+warm acquisition took 359 ms versus 323 ms. These are single-machine synthetic
+results, excluding note writes and fsync; they do not establish an end-to-end
+throughput gain on a vault or shared filesystem.
 
 ## Configuration
 
-Everything is configured through environment variables. Every CLI flag mirrors — and overrides — the matching variable (`--root-dir`, `--policy`, `--http-bind`, …). `MUNINN_ROOT_DIR` is the only required variable; all others have defaults.
+Everything is configured through environment variables. Every CLI flag mirrors — and overrides — the matching variable (`--root-dir`, `--policy`, `--http-bind`, …). `MUNINN_ROOT_DIR` and `MUNINN_LOCK_DIR` are required; all others have defaults.
 
 | Variable | Default | Description |
 |---|---|---|
 | `MUNINN_ROOT_DIR` | *(required)* | Absolute path to the vault root. Must exist, be a directory, and be canonicalisable. |
+| `MUNINN_LOCK_DIR` | *(required; image: `/run/muninn/locks`)* | Absolute directory shared by every writer of the same vault. Must be separate from both the vault and recall index, including ancestor paths and symlink aliases. Missing or invalid values fail startup. |
+| `MUNINN_LOCK_STRIPES` | `256` | Integer from 1 to 65536, including non-powers of two. All writers must agree; an existing layout with different rules fails startup. |
 | `MUNINN_AGENTS_DIR` | `Agents` | Agents folder relative to the root. `.` or empty means the vault root itself is the agents folder. Must be relative with no traversal. |
 | `MUNINN_CHANNELS_DIR` | `Channels` | Folder, relative to the root, that holds [channels](#channels). Everything under it that no configured channel covers is denied. Must not overlap the agents folder. Unused when the agents folder is the vault root. |
 | `MUNINN_CHANNELS_FILE` | *(unset)* | Path to a JSON file declaring channels and their scope ACLs: `{ "channels": [ { "path": "Channels/team", "read": [ { "agent": "jarvis", "user": "*" } ], "write": [ … ] } ] }` (see [Channels](#channels)). Read once at startup; an invalid file fails startup. Unset means no channels, but `MUNINN_CHANNELS_DIR` stays reserved. |
@@ -213,7 +300,7 @@ Inside the agents folder the root level is **whitelisted**: only the seven core 
 
 Read the brief using `read_memory_note` with `include_version: true`, then pass that exact version to `write_memory_note`, `edit_memory_note`, or `update_note_properties`. For an absent brief, pass `expected_absent: true` to `write_memory_note` instead. A conflict is an MCP error result with `code: "conflict"`; read again before deciding whether to retry. Batch writes, appends, deletes, renames, and incoming-link rewrites cannot change the brief. The byte cap applies both before and after wikilink expansion.
 
-Versions identify stored bytes (SHA-256), not ordered revisions: identical content has an identical version, including after an A-to-B-to-A sequence. Comparison and replacement hold an OS advisory lock on a persistent hidden sidecar next to the resolved brief (for example `.AGENTS.jarvis.tony.md.cas-lock`). Never delete these sidecars while writers may run: replacing a lock inode breaks mutual exclusion. They contain no note content. Independent Muninn processes sharing a vault must use a filesystem supporting advisory locks and atomic rename; validate those semantics on the actual shared mount before deployment. External editors must cooperate with the lock to obtain transactional guarantees. Ordinary generic-note writes retain their existing last-writer-wins behavior across processes.
+Versions identify stored bytes (SHA-256), not ordered revisions: identical content has an identical version, including after an A-to-B-to-A sequence. Comparison and replacement hold the same [striped write locks](#write-locks-and-upgrades) used by ordinary writes. Independent Muninn processes sharing a vault must share those locks. External editors must cooperate with the locking protocol to obtain the same guarantees.
 
 #### Persistent recall index
 
@@ -362,7 +449,7 @@ Channel paths must sit inside the channels folder, must not nest or repeat (comp
 
 Every MCP client connects over one of the two transports:
 
-- **stdio sidecar** — the client *launches* `muninn` itself, so it owns the process lifecycle. You supply `MUNINN_ROOT_DIR` and `MUNINN_TRANSPORT=stdio` through the client's env block. The binary must be on `PATH` (or give an absolute path).
+- **stdio sidecar** — the client *launches* `muninn` itself, so it owns the process lifecycle. You supply `MUNINN_ROOT_DIR`, `MUNINN_LOCK_DIR` and `MUNINN_TRANSPORT=stdio` through the client's env block. The binary must be on `PATH` (or give an absolute path).
 - **Local HTTP** — you run `muninn` yourself (HTTP is the default transport, on `127.0.0.1:8000`) and point the client at `http://127.0.0.1:8000/mcp`. Start the server *before* the client connects.
 - **Docker sidecar** — a stdio sidecar that needs no local `muninn` binary: the client launches `docker run -i ... ghcr.io/progamesigner/muninn:latest`, which speaks stdio over the container's stdin/stdout. The image already sets `MUNINN_ROOT_DIR=/vault`, so mount your vault there.
 
@@ -379,6 +466,7 @@ The snippets below show all three per client. When `MUNINN_HTTP_BEARER` is set, 
       "command": "muninn",
       "env": {
         "MUNINN_ROOT_DIR": "/Users/me/vault",
+        "MUNINN_LOCK_DIR": "/Users/me/muninn-locks",
         "MUNINN_TRANSPORT": "stdio"
       }
     },
@@ -401,7 +489,8 @@ Add it from the CLI — stdio (note the `--` before the server command):
 
 ```sh
 claude mcp add muninn \
-  --env MUNINN_ROOT_DIR=/path/to/vault --env MUNINN_TRANSPORT=stdio \
+  --env MUNINN_ROOT_DIR=/path/to/vault --env MUNINN_LOCK_DIR=/path/to/muninn-locks \
+  --env MUNINN_TRANSPORT=stdio \
   -- muninn
 
 # …or HTTP against an already-running server:
@@ -415,7 +504,7 @@ Or commit a project-scoped `.mcp.json` (`mcpServers` key; `command`/`env` for st
   "mcpServers": {
     "muninn-stdio": {
       "command": "muninn",
-      "env": { "MUNINN_ROOT_DIR": "/path/to/vault", "MUNINN_TRANSPORT": "stdio" }
+      "env": { "MUNINN_ROOT_DIR": "/path/to/vault", "MUNINN_LOCK_DIR": "/path/to/muninn-locks", "MUNINN_TRANSPORT": "stdio" }
     },
     "muninn-http": {
       "type": "http",
@@ -442,7 +531,7 @@ Or commit a project-scoped `.mcp.json` (`mcpServers` key; `command`/`env` for st
 # stdio sidecar
 [mcp_servers.muninn]
 command = "muninn"
-env = { MUNINN_ROOT_DIR = "/path/to/vault", MUNINN_TRANSPORT = "stdio" }
+env = { MUNINN_ROOT_DIR = "/path/to/vault", MUNINN_LOCK_DIR = "/path/to/muninn-locks", MUNINN_TRANSPORT = "stdio" }
 
 # …or HTTP against an already-running server (use one table or the other)
 [mcp_servers.muninn]
@@ -466,7 +555,7 @@ Edit the MCP config at `~/.gemini/antigravity/mcp_config.json` (in the IDE: Agen
   "mcpServers": {
     "muninn-stdio": {
       "command": "muninn",
-      "env": { "MUNINN_ROOT_DIR": "/path/to/vault", "MUNINN_TRANSPORT": "stdio" }
+      "env": { "MUNINN_ROOT_DIR": "/path/to/vault", "MUNINN_LOCK_DIR": "/path/to/muninn-locks", "MUNINN_TRANSPORT": "stdio" }
     },
     "muninn-http": {
       "serverUrl": "http://127.0.0.1:8000/mcp"
@@ -497,7 +586,7 @@ Workspace `.vscode/mcp.json` — Copilot (agent mode) reads VS Code's MCP config
     "muninn-stdio": {
       "type": "stdio",
       "command": "muninn",
-      "env": { "MUNINN_ROOT_DIR": "${workspaceFolder}/vault", "MUNINN_TRANSPORT": "stdio" }
+      "env": { "MUNINN_ROOT_DIR": "${workspaceFolder}/vault", "MUNINN_LOCK_DIR": "${workspaceFolder}/muninn-locks", "MUNINN_TRANSPORT": "stdio" }
     },
     "muninn-http": {
       "type": "http",
@@ -536,7 +625,7 @@ VS Code's native MCP support uses the **same `.vscode/mcp.json` format** shown f
       "type": "local",
       "command": ["muninn"],
       "enabled": true,
-      "environment": { "MUNINN_ROOT_DIR": "/path/to/vault", "MUNINN_TRANSPORT": "stdio" }
+      "environment": { "MUNINN_ROOT_DIR": "/path/to/vault", "MUNINN_LOCK_DIR": "/path/to/muninn-locks", "MUNINN_TRANSPORT": "stdio" }
     },
     "muninn-remote": {
       "type": "remote",
@@ -563,7 +652,7 @@ Most clients accept the canonical `mcpServers` block — `command`/`env` for a s
   "mcpServers": {
     "muninn-stdio": {
       "command": "muninn",
-      "env": { "MUNINN_ROOT_DIR": "/path/to/vault", "MUNINN_TRANSPORT": "stdio" }
+      "env": { "MUNINN_ROOT_DIR": "/path/to/vault", "MUNINN_LOCK_DIR": "/path/to/muninn-locks", "MUNINN_TRANSPORT": "stdio" }
     },
     "muninn-http": {
       "url": "http://127.0.0.1:8000/mcp"

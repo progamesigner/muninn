@@ -1035,7 +1035,17 @@ mod tests {
     }
 
     fn engine_over(tmp: &TempDir, freshness: Duration, max_resident: usize) -> BacklinkEngine {
-        let storage = Arc::new(Storage::new(test_resolver(tmp.path()), true, false, &[]));
+        let storage = Arc::new({
+            let resolver = test_resolver(tmp.path());
+            let locks = std::sync::Arc::new(
+                crate::write_locks::WriteLocks::new(
+                    &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                    256,
+                )
+                .unwrap(),
+            );
+            Storage::new(resolver, true, false, &[], locks)
+        });
         let config = RecallConfig {
             backend: RecallBackendKind::Simple,
             watch_debounce: Duration::ZERO,
@@ -1305,7 +1315,17 @@ mod tests {
         let tmp = fixture_vault();
         let engine = engine_over(&tmp, Duration::from_secs(3600), 256);
         engine.warm();
-        let storage = Storage::new(test_resolver(tmp.path()), true, false, &[]);
+        let storage = {
+            let resolver = test_resolver(tmp.path());
+            let locks = std::sync::Arc::new(
+                crate::write_locks::WriteLocks::new(
+                    &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                    256,
+                )
+                .unwrap(),
+            );
+            Storage::new(resolver, true, false, &[], locks)
+        };
         for scope in ["jarvis.tony", "jarvis.sam"] {
             // Every visible note as a target, plus a non-target.
             let mut targets: Vec<String> = storage
@@ -1392,7 +1412,16 @@ mod tests {
             camino::Utf8PathBuf::from("Agents"),
             Scheme::parse("").unwrap(),
         );
-        let storage = Arc::new(Storage::new(resolver, true, false, &[]));
+        let storage = Arc::new({
+            let locks = std::sync::Arc::new(
+                crate::write_locks::WriteLocks::new(
+                    &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                    256,
+                )
+                .unwrap(),
+            );
+            Storage::new(resolver, true, false, &[], locks)
+        });
         let config = RecallConfig {
             backend: RecallBackendKind::Simple,
             watch_debounce: Duration::ZERO,
@@ -1749,7 +1778,16 @@ mod tests {
             camino::Utf8PathBuf::from("Agents"),
             Scheme::parse(scheme).unwrap(),
         );
-        let storage = Arc::new(Storage::new(resolver, true, false, &[]));
+        let storage = Arc::new({
+            let locks = std::sync::Arc::new(
+                crate::write_locks::WriteLocks::new(
+                    &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                    256,
+                )
+                .unwrap(),
+            );
+            Storage::new(resolver, true, false, &[], locks)
+        });
         let config = RecallConfig {
             backend: RecallBackendKind::Simple,
             watch_debounce: Duration::from_secs(3600),
@@ -1840,7 +1878,17 @@ mod tests {
                 freshness: Duration::from_secs(3600),
                 index_dir: Some(index.path().to_path_buf()),
             };
-            let storage = Arc::new(Storage::new(resolver, true, false, &[]));
+            let storage = Arc::new({
+                let locks = std::sync::Arc::new(
+                    crate::write_locks::WriteLocks::new(
+                        &std::env::temp_dir()
+                            .join(format!("muninn-test-locks-{}", std::process::id())),
+                        256,
+                    )
+                    .unwrap(),
+                );
+                Storage::new(resolver, true, false, &[], locks)
+            });
             BacklinkEngine::new(storage, BOTH.to_vec(), &config)
         };
         let tony = [

@@ -435,7 +435,16 @@ mod tests {
             Utf8PathBuf::from("Agents"),
             Scheme::parse(scheme).unwrap(),
         );
-        Storage::new(resolver, true, false, &[])
+        {
+            let locks = std::sync::Arc::new(
+                crate::write_locks::WriteLocks::new(
+                    &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                    256,
+                )
+                .unwrap(),
+            );
+            Storage::new(resolver, true, false, &[], locks)
+        }
     }
 
     fn scope(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -794,7 +803,16 @@ mod tests {
             scheme,
         )
         .with_channels(channels);
-        let storage = Storage::new(resolver, true, false, &[]);
+        let storage = {
+            let locks = std::sync::Arc::new(
+                crate::write_locks::WriteLocks::new(
+                    &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                    256,
+                )
+                .unwrap(),
+            );
+            Storage::new(resolver, true, false, &[], locks)
+        };
         let global = tmp.path().join("missing.md");
         let layout = |agent: &str, user: &str, writes: bool| {
             render_layout(
@@ -834,7 +852,17 @@ mod tests {
             Utf8PathBuf::from("Memory"),
             Scheme::parse("<agent>.<user>").unwrap(),
         );
-        let custom_storage = Storage::new(custom_resolver, true, false, &[]);
+        let custom_storage = {
+            let resolver = custom_resolver;
+            let locks = std::sync::Arc::new(
+                crate::write_locks::WriteLocks::new(
+                    &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                    256,
+                )
+                .unwrap(),
+            );
+            Storage::new(resolver, true, false, &[], locks)
+        };
         let custom_layout =
             render_layout(&custom_storage, &global, &no_conv(&tmp), &s, true).unwrap();
         assert!(custom_layout.contains("`Memory/PERSONA.md`"));
@@ -848,7 +876,17 @@ mod tests {
             Utf8PathBuf::from(""),
             Scheme::parse("<agent>.<user>").unwrap(),
         );
-        let root_storage = Storage::new(root_resolver, true, false, &[]);
+        let root_storage = {
+            let resolver = root_resolver;
+            let locks = std::sync::Arc::new(
+                crate::write_locks::WriteLocks::new(
+                    &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                    256,
+                )
+                .unwrap(),
+            );
+            Storage::new(resolver, true, false, &[], locks)
+        };
         let root_layout = render_layout(&root_storage, &global, &no_conv(&tmp), &s, true).unwrap();
         assert!(root_layout.contains("`PERSONA.md`"));
         assert!(root_layout.contains("`topics/rust.md`"));

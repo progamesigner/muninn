@@ -20,7 +20,8 @@ async fn stdio_initialize_list_and_roundtrip() {
     let service = ()
         .serve(
             TokioChildProcess::new(Command::new(bin).configure(|cmd| {
-                cmd.env("MUNINN_ROOT_DIR", tmp.path());
+                cmd.env("MUNINN_LOCK_DIR", tmp.path().with_extension("locks"))
+                    .env("MUNINN_ROOT_DIR", tmp.path());
                 cmd.env("MUNINN_TRANSPORT", "stdio");
             }))
             .unwrap(),
@@ -86,7 +87,8 @@ async fn stdio_ignores_tokens_file_and_enforces_no_grants() {
     let service = ()
         .serve(
             TokioChildProcess::new(Command::new(bin).configure(|cmd| {
-                cmd.env("MUNINN_ROOT_DIR", tmp.path());
+                cmd.env("MUNINN_LOCK_DIR", tmp.path().with_extension("locks"))
+                    .env("MUNINN_ROOT_DIR", tmp.path());
                 cmd.env("MUNINN_TRANSPORT", "stdio");
                 cmd.env("MUNINN_HTTP_TOKENS_FILE", "/nonexistent/tokens.json");
             }))

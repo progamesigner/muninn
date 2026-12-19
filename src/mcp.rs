@@ -49,22 +49,27 @@ pub struct MuninnServer {
 
 impl MuninnServer {
     /// Build a server from a fully-resolved [`Config`].
-    pub fn new(config: &Config) -> MuninnServer {
+    pub fn new(config: &Config) -> Result<MuninnServer, MuninnError> {
+        let locks = Arc::new(crate::write_locks::WriteLocks::new(
+            &config.lock_dir,
+            config.lock_stripes,
+        )?);
         let storage = Storage::new(
             config.resolver(),
             config.honor_ignore_files,
             config.include_hidden,
             &config.include_hidden_globs,
+            locks.clone(),
         )
         .with_prune_empty_dirs(config.prune_empty_dirs);
-        // The recall engine reads through its own `Storage` view (it never writes,
-        // so it needs no share of the write-lock map). `None` when recall is off.
+        // Read-only index views share the same write-lock manager.
         let recall = {
             let engine_storage = Arc::new(Storage::new(
                 config.resolver(),
                 config.honor_ignore_files,
                 config.include_hidden,
                 &config.include_hidden_globs,
+                locks.clone(),
             ));
             crate::recall::RecallEngine::new(engine_storage, config.recall.clone()).map(Arc::new)
         };
@@ -78,6 +83,7 @@ impl MuninnServer {
                 config.honor_ignore_files,
                 config.include_hidden,
                 &config.include_hidden_globs,
+                locks.clone(),
             ));
             let regions = config
                 .policy
@@ -101,9 +107,9 @@ impl MuninnServer {
             recall,
             backlinks,
         );
-        MuninnServer {
+        Ok(MuninnServer {
             toolbox: Arc::new(toolbox),
-        }
+        })
     }
 
     /// `true` when the server is ready to serve recall traffic — backs `GET

@@ -9,16 +9,15 @@ use muninn::scheme::Scheme;
 use muninn::storage::{ExpectedState, Storage, content_version};
 
 fn storage(root: &std::path::Path) -> Storage {
-    Storage::new(
-        PathResolver::new(
-            root.canonicalize().unwrap(),
-            Utf8PathBuf::from("Agents"),
-            Scheme::parse("").unwrap(),
-        ),
-        true,
-        false,
-        &[],
-    )
+    let resolver = PathResolver::new(
+        root.canonicalize().unwrap(),
+        Utf8PathBuf::from("Agents"),
+        Scheme::parse("").unwrap(),
+    );
+    let locks = std::sync::Arc::new(
+        muninn::write_locks::WriteLocks::new(&root.with_extension("locks"), 1).unwrap(),
+    );
+    Storage::new(resolver, true, false, &[], locks)
 }
 
 #[test]
@@ -54,9 +53,14 @@ fn race(initial: Option<&str>) {
     if let Some(initial) = initial {
         std::fs::write(&target, initial).unwrap();
     }
-    // Hold the stable sidecar while both independent processes enter their writes.
-    // The target itself is replaced, so locking its inode would be insufficient.
-    let lock = std::fs::File::create(dir.join(".AGENTS.md.cas-lock")).unwrap();
+    let _storage = storage(tmp.path());
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(tmp.path().with_extension("locks").join("stripe-00000.lock"))
+        .unwrap();
     lock.lock().unwrap();
     let mut children = Vec::new();
     for identity in ["first", "second"] {
@@ -99,7 +103,7 @@ fn race(initial: Option<&str>) {
         std::fs::read_to_string(target).unwrap(),
         ["first", "second"][winner]
     );
-    assert!(dir.join(".AGENTS.md.cas-lock").is_file());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
 }
 
 #[test]

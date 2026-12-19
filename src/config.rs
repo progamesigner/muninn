@@ -2,8 +2,8 @@
 //!
 //! The canonical configuration surface is the environment; CLI flags (parsed by
 //! [`Cli`]) override the matching variable. Every variable except
-//! `MUNINN_ROOT_DIR` has a default, and invalid values fail fast with a
-//! human-readable message naming the offending variable.
+//! `MUNINN_ROOT_DIR` and `MUNINN_LOCK_DIR` has a default. Invalid values fail fast
+//! with a human-readable message naming the offending variable.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -47,6 +47,8 @@ pub const DEFAULT_RECALL_MAX_RESIDENT_SCOPES: usize = 256;
 /// reconcile for this long after the last one (unless the watcher marks it dirty).
 pub const DEFAULT_RECALL_FRESHNESS_MS: u64 = 2000;
 
+const VAR_LOCK_DIR: &str = "MUNINN_LOCK_DIR";
+const VAR_LOCK_STRIPES: &str = "MUNINN_LOCK_STRIPES";
 const VAR_ROOT_DIR: &str = "MUNINN_ROOT_DIR";
 const VAR_AGENTS_DIR: &str = "MUNINN_AGENTS_DIR";
 const VAR_CHANNELS_DIR: &str = "MUNINN_CHANNELS_DIR";
@@ -375,6 +377,9 @@ pub struct RecallConfig {
 pub struct Config {
     /// Canonical absolute vault root.
     pub root_dir: PathBuf,
+    /// Shared lock directory, separate from the vault and recall index.
+    pub lock_dir: PathBuf,
+    pub lock_stripes: usize,
     /// Agents folder relative to the root; empty means "the agents folder is the
     /// vault root".
     pub agents_dir: Utf8PathBuf,
@@ -418,6 +423,12 @@ pub struct Cli {
     /// Vault root directory (overrides MUNINN_ROOT_DIR).
     #[arg(long)]
     pub root_dir: Option<PathBuf>,
+    /// Shared lock directory (overrides MUNINN_LOCK_DIR).
+    #[arg(long)]
+    pub lock_dir: Option<PathBuf>,
+    /// Number of lock stripes, 1–65536 (overrides MUNINN_LOCK_STRIPES).
+    #[arg(long)]
+    pub lock_stripes: Option<usize>,
     /// Agents folder name (overrides MUNINN_AGENTS_DIR).
     #[arg(long)]
     pub agents_dir: Option<String>,
@@ -499,6 +510,12 @@ impl Cli {
         let mut m = HashMap::new();
         if let Some(v) = &self.root_dir {
             m.insert(VAR_ROOT_DIR, v.to_string_lossy().into_owned());
+        }
+        if let Some(v) = &self.lock_dir {
+            m.insert(VAR_LOCK_DIR, v.to_string_lossy().into_owned());
+        }
+        if let Some(v) = self.lock_stripes {
+            m.insert(VAR_LOCK_STRIPES, v.to_string());
         }
         if let Some(v) = &self.agents_dir {
             m.insert(VAR_AGENTS_DIR, v.clone());
@@ -707,8 +724,27 @@ impl Config {
         // --- recall ---
         let recall = parse_recall(get, &root_dir)?;
 
+        let lock_raw = get(VAR_LOCK_DIR)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| config_err(format!("{VAR_LOCK_DIR} is required but was not set")))?;
+        let lock_dir = parse_lock_dir(&lock_raw, &root_dir, recall.index_dir.as_deref())?;
+        let lock_stripes = match get(VAR_LOCK_STRIPES) {
+            None => crate::write_locks::DEFAULT_STRIPES,
+            Some(raw) => raw
+                .parse::<usize>()
+                .ok()
+                .filter(|v| (1..=crate::write_locks::MAX_STRIPES).contains(v))
+                .ok_or_else(|| {
+                    config_err(format!(
+                        "{VAR_LOCK_STRIPES} must be an integer from 1 to 65536"
+                    ))
+                })?,
+        };
+
         Ok(Config {
             root_dir,
+            lock_dir,
+            lock_stripes,
             agents_dir,
             scheme,
             channels,
@@ -762,6 +798,8 @@ impl Config {
         };
         format!(
             "root_dir = {root}\n\
+             lock_dir = {lock_dir}\n\
+             lock_stripes = {lock_stripes}\n\
              agents_dir = {agents}\n\
              scheme = {scheme:?}\n\
              channels_dir = {channels_dir}\n\
@@ -780,6 +818,8 @@ impl Config {
              log_filter = {log}\n\
              recall_backend = {recall}\n\
              recall_index_dir = {index_dir}",
+            lock_dir = self.lock_dir.display(),
+            lock_stripes = self.lock_stripes,
             root = self.root_dir.display(),
             agents = if self.agents_dir.as_str().is_empty() {
                 "<vault root>"
@@ -1023,28 +1063,46 @@ fn parse_index_dir(raw: &str, root_dir: &std::path::Path) -> Result<PathBuf, Mun
     Ok(resolved)
 }
 
+fn parse_lock_dir(
+    raw: &str,
+    root: &std::path::Path,
+    index: Option<&std::path::Path>,
+) -> Result<PathBuf, MuninnError> {
+    let path = PathBuf::from(raw);
+    if !path.is_absolute() {
+        return Err(config_err(format!(
+            "{VAR_LOCK_DIR} must be an absolute path"
+        )));
+    }
+    let path = resolve_existing_prefix(&path);
+    if [Some(root), index]
+        .into_iter()
+        .flatten()
+        .any(|other| path.starts_with(other) || other.starts_with(&path))
+    {
+        return Err(config_err(format!(
+            "{VAR_LOCK_DIR} must be separate from the vault and recall index"
+        )));
+    }
+    Ok(path)
+}
+
 /// Canonicalise the longest existing ancestor of `path` and re-append the
 /// components that do not exist yet.
-fn resolve_existing_prefix(path: &std::path::Path) -> PathBuf {
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cursor = path;
-    loop {
-        if let Ok(canonical) = cursor.canonicalize() {
-            let mut out = canonical;
-            for part in tail.iter().rev() {
-                out.push(part);
-            }
-            return out;
-        }
-        match (cursor.file_name(), cursor.parent()) {
-            (Some(name), Some(parent)) => {
-                tail.push(name.to_os_string());
-                cursor = parent;
-            }
-            // No existing ancestor (or a root that cannot be canonicalised):
-            // fall back to the path as written.
-            _ => return path.to_path_buf(),
-        }
+pub(crate) fn resolve_existing_prefix(path: &std::path::Path) -> PathBuf {
+    if let Ok(resolved) = path.canonicalize() {
+        return resolved;
+    }
+    let Some(parent) = path.parent() else {
+        return path.to_path_buf();
+    };
+    let parent = resolve_existing_prefix(parent);
+    if let Some(name) = path.file_name() {
+        parent.join(name)
+    } else if path.ends_with("..") {
+        parent.parent().unwrap_or(&parent).to_path_buf()
+    } else {
+        parent
     }
 }
 
@@ -1102,8 +1160,16 @@ mod tests {
     use assert_fs::TempDir;
 
     fn with_root<'a>(tmp: &'a TempDir, extra: &[(&'a str, &'a str)]) -> Vec<(&'a str, String)> {
-        let mut v: Vec<(&str, String)> =
-            vec![(VAR_ROOT_DIR, tmp.path().to_string_lossy().into_owned())];
+        let mut v: Vec<(&str, String)> = vec![
+            (VAR_ROOT_DIR, tmp.path().to_string_lossy().into_owned()),
+            (
+                VAR_LOCK_DIR,
+                tmp.path()
+                    .with_extension("locks")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        ];
         for (k, val) in extra {
             v.push((k, val.to_string()));
         }
@@ -1114,6 +1180,90 @@ mod tests {
         let map: HashMap<String, String> =
             pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
         Config::build(&|k| map.get(k).cloned())
+    }
+
+    #[test]
+    fn lock_directory_is_required_and_must_be_separate() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().to_string_lossy().into_owned();
+        let err = Config::from_pairs(&[(VAR_ROOT_DIR, &root)]).unwrap_err();
+        assert!(err.to_string().contains(VAR_LOCK_DIR));
+        for lock in [
+            "relative".to_string(),
+            root.clone(),
+            format!("{root}/locks"),
+            format!("{root}/missing/../locks"),
+            tmp.path().parent().unwrap().to_string_lossy().into_owned(),
+        ] {
+            let err = build(with_root(&tmp, &[(VAR_LOCK_DIR, &lock)])).unwrap_err();
+            assert!(err.to_string().contains(VAR_LOCK_DIR), "{lock}: {err}");
+        }
+        let outside = TempDir::new().unwrap();
+        let index = outside.path().join("index");
+        for lock in [
+            outside.path().to_path_buf(),
+            index.clone(),
+            index.join("locks"),
+        ] {
+            let err = build(with_root(
+                &tmp,
+                &[
+                    (VAR_LOCK_DIR, lock.to_str().unwrap()),
+                    (VAR_RECALL_INDEX_DIR, index.to_str().unwrap()),
+                ],
+            ))
+            .unwrap_err();
+            assert!(err.to_string().contains(VAR_LOCK_DIR), "{err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_directory_cannot_reenter_vault_through_a_symlink() {
+        let tmp = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let link = outside.path().join("link");
+        std::os::unix::fs::symlink(tmp.path(), &link).unwrap();
+        for lock in [link.join("locks"), link.join("new/../locks")] {
+            assert!(build(with_root(&tmp, &[(VAR_LOCK_DIR, lock.to_str().unwrap())])).is_err());
+        }
+    }
+
+    #[test]
+    fn stripe_counts_and_cli_overrides_are_validated() {
+        let tmp = TempDir::new().unwrap();
+        assert_eq!(build(with_root(&tmp, &[])).unwrap().lock_stripes, 256);
+        for count in ["1", "3", "65536"] {
+            assert_eq!(
+                build(with_root(&tmp, &[(VAR_LOCK_STRIPES, count)]))
+                    .unwrap()
+                    .lock_stripes,
+                count.parse::<usize>().unwrap()
+            );
+        }
+        for count in [
+            "",
+            "0",
+            "65537",
+            "-1",
+            "2.5",
+            "many",
+            "18446744073709551616",
+        ] {
+            let err = build(with_root(&tmp, &[(VAR_LOCK_STRIPES, count)])).unwrap_err();
+            assert!(err.to_string().contains(VAR_LOCK_STRIPES));
+        }
+        let cli = Cli {
+            lock_dir: Some(tmp.path().with_extension("cli-locks")),
+            lock_stripes: Some(3),
+            ..Default::default()
+        };
+        let overrides = cli.as_overrides();
+        assert_eq!(overrides[VAR_LOCK_STRIPES], "3");
+        assert_eq!(
+            overrides[VAR_LOCK_DIR],
+            tmp.path().with_extension("cli-locks").to_string_lossy()
+        );
     }
 
     #[test]
@@ -1294,6 +1444,7 @@ mod tests {
         let from_env = TempDir::new().unwrap();
         let cli = Cli {
             root_dir: Some(tmp.path().to_path_buf()),
+            lock_dir: Some(tmp.path().with_extension("locks")),
             recall_index_dir: Some(flagged.path().to_path_buf()),
             ..Default::default()
         };
@@ -1545,6 +1696,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let cli = Cli {
             root_dir: Some(tmp.path().to_path_buf()),
+            lock_dir: Some(tmp.path().with_extension("locks")),
             http_bind: Some("0.0.0.0:9000".to_string()),
             ..Default::default()
         };
@@ -1620,6 +1772,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let cli = Cli {
             root_dir: Some(tmp.path().to_path_buf()),
+            lock_dir: Some(tmp.path().with_extension("locks")),
             http_allowed_hosts: Some("from-cli.example.com".to_string()),
             ..Default::default()
         };
@@ -1924,6 +2077,7 @@ mod tests {
         );
         let cli = Cli {
             root_dir: Some(tmp.path().to_path_buf()),
+            lock_dir: Some(tmp.path().with_extension("locks")),
             http_tokens_file: Some(PathBuf::from(&path)),
             ..Default::default()
         };
@@ -1970,6 +2124,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let cli = Cli {
             root_dir: Some(tmp.path().to_path_buf()),
+            lock_dir: Some(tmp.path().with_extension("locks")),
             include_hidden_globs: Some(".obsidian/**".to_string()),
             ..Default::default()
         };
@@ -2006,6 +2161,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let cli = Cli {
             root_dir: Some(tmp.path().to_path_buf()),
+            lock_dir: Some(tmp.path().with_extension("locks")),
             prune_empty_dirs: Some(false),
             ..Default::default()
         };

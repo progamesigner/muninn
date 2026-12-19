@@ -13,14 +13,14 @@ The system SHALL be configured exclusively via environment variables. CLI flags 
 
 #### Scenario: Env vars are read at startup
 - **WHEN** the server is launched
-- **THEN** it reads `MUNINN_ROOT_DIR`, `MUNINN_AGENTS_DIR`, `MUNINN_VFS_SCHEME`, `MUNINN_SESSION_CONTEXT_TEMPLATE_FILE`, `MUNINN_SESSION_BOOTSTRAP_TEMPLATE_FILE`, `MUNINN_MEMORY_LAYOUT_TEMPLATE_FILE`, `MUNINN_POLICY`, `MUNINN_TRANSPORT`, `MUNINN_HTTP_BIND`, `MUNINN_HTTP_BEARER`, `MUNINN_HTTP_ALLOWED_HOSTS`, `MUNINN_TIMEZONE`, `MUNINN_HONOR_IGNORE_FILES`, `MUNINN_INCLUDE_HIDDEN`, and `MUNINN_LOG` from the process environment
+- **THEN** it reads `MUNINN_ROOT_DIR`, `MUNINN_LOCK_DIR`, `MUNINN_LOCK_STRIPES`, `MUNINN_AGENTS_DIR`, `MUNINN_VFS_SCHEME`, `MUNINN_SESSION_CONTEXT_TEMPLATE_FILE`, `MUNINN_SESSION_BOOTSTRAP_TEMPLATE_FILE`, `MUNINN_MEMORY_LAYOUT_TEMPLATE_FILE`, `MUNINN_POLICY`, `MUNINN_TRANSPORT`, `MUNINN_HTTP_BIND`, `MUNINN_HTTP_BEARER`, `MUNINN_HTTP_ALLOWED_HOSTS`, `MUNINN_TIMEZONE`, `MUNINN_HONOR_IGNORE_FILES`, `MUNINN_INCLUDE_HIDDEN`, and `MUNINN_LOG` from the process environment
 
 #### Scenario: CLI flag overrides env var
 - **WHEN** the server is launched with `--http-bind 0.0.0.0:9000` and `MUNINN_HTTP_BIND` is also set
 - **THEN** the CLI flag wins and the bind address is `0.0.0.0:9000`
 
 ### Requirement: Required configuration variables
-The system SHALL require `MUNINN_ROOT_DIR` to be present and valid at startup, and SHALL refuse to start otherwise. All other variables have defaults.
+The system SHALL require `MUNINN_ROOT_DIR` and `MUNINN_LOCK_DIR` to be present and valid at startup, and SHALL refuse to start otherwise. All other variables have defaults.
 
 #### Scenario: Missing root dir
 - **WHEN** `MUNINN_ROOT_DIR` is unset
@@ -31,8 +31,24 @@ The system SHALL require `MUNINN_ROOT_DIR` to be present and valid at startup, a
 - **THEN** the process exits non-zero with a stderr message naming the variable and the offending value
 
 #### Scenario: All other variables have defaults
-- **WHEN** only `MUNINN_ROOT_DIR` is set and every other variable is unset
+- **WHEN** `MUNINN_ROOT_DIR` and a separate absolute `MUNINN_LOCK_DIR` are set and every other variable is unset
 - **THEN** the server starts successfully with: agents folder `Agents`, scheme `<agent>.<user>`, global session-context template path `<root>/AGENT_SESSION_CONTEXT.md`, global session-bootstrap template path `<root>/AGENT_SESSION_BOOTSTRAP.md`, global memory-layout template path `<root>/AGENT_MEMORY_LAYOUT.md`, policy `namespaced`, transport `http`, bind `127.0.0.1:8000`, timezone `UTC`, ignore files honoured, hidden entries excluded
+
+### Requirement: Shared striped write locks
+The system SHALL require an absolute `MUNINN_LOCK_DIR` separate from the vault and recall index, rejecting overlapping ancestor paths and symlink aliases. `MUNINN_LOCK_STRIPES` SHALL default to 256 and accept integers from 1 through 65536, including non-powers of two. CLI overrides SHALL be `--lock-dir` and `--lock-stripes`.
+
+#### Scenario: Missing or invalid lock configuration
+- **WHEN** the lock directory is missing, relative, or overlaps the vault or index, or the stripe count is invalid
+- **THEN** startup fails with a message naming the offending variable
+
+#### Scenario: Inconsistent shared layout
+- **WHEN** a writer opens a shared lock directory initialized with different hash rules or stripe count
+- **THEN** startup fails before serving requests
+
+#### Scenario: Concurrent initialization and crash recovery
+- **WHEN** writers initialize the same new directory concurrently
+- **THEN** initialization serializes and atomically publishes one consistent layout
+- **AND** an interrupted initialization leaves at most one pending file that the next initializer replaces
 
 ### Requirement: Session-context template file configuration
 The system SHALL honour `MUNINN_SESSION_CONTEXT_TEMPLATE_FILE` as the filesystem path to the global session-context template document. The default value SHALL be `<root>/AGENT_SESSION_CONTEXT.md`. A relative value SHALL be interpreted relative to the vault root. The configured file need not exist; when it is absent, the system SHALL fall back to the compiled-in default template (subject to the layered resolution defined in the memory-tools capability).

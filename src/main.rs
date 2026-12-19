@@ -29,7 +29,7 @@ fn main() -> anyhow::Result<()> {
         std::process::exit(1);
     }
 
-    let server = MuninnServer::new(&config);
+    let server = MuninnServer::new(&config)?;
 
     // Floor the worker count at two. The default follows the cgroup CPU quota, so
     // a container limited to 1 CPU gets a single worker — and one future that

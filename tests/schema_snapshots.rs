@@ -36,7 +36,16 @@ fn backlink_engine(tmp: &TempDir, scheme: &str) -> Arc<BacklinkEngine> {
         index_dir: None,
     };
     Arc::new(BacklinkEngine::new(
-        Arc::new(Storage::new(resolver, true, false, &[])),
+        Arc::new({
+            let locks = std::sync::Arc::new(
+                muninn::write_locks::WriteLocks::new(
+                    &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                    256,
+                )
+                .unwrap(),
+            );
+            Storage::new(resolver, true, false, &[], locks)
+        }),
         Policy::Namespaced.list_visible_regions(scheme.is_empty()),
         &config,
     ))
@@ -50,7 +59,16 @@ fn schemas_for(scheme: &str) -> Value {
         Utf8PathBuf::from("Agents"),
         Scheme::parse(scheme).unwrap(),
     );
-    let storage = Storage::new(resolver, true, false, &[]);
+    let storage = {
+        let locks = std::sync::Arc::new(
+            muninn::write_locks::WriteLocks::new(
+                &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                256,
+            )
+            .unwrap(),
+        );
+        Storage::new(resolver, true, false, &[], locks)
+    };
     let toolbox = Toolbox::new(
         storage,
         Policy::Namespaced,
@@ -89,7 +107,17 @@ fn recall_schema_for(scheme: &str) -> Value {
             Scheme::parse(scheme).unwrap(),
         )
     };
-    let storage = Storage::new(mk(), true, false, &[]);
+    let storage = {
+        let resolver = mk();
+        let locks = std::sync::Arc::new(
+            muninn::write_locks::WriteLocks::new(
+                &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                256,
+            )
+            .unwrap(),
+        );
+        Storage::new(resolver, true, false, &[], locks)
+    };
     let config = RecallConfig {
         backend: RecallBackendKind::Simple,
         watch_debounce: Duration::ZERO,
@@ -98,8 +126,21 @@ fn recall_schema_for(scheme: &str) -> Value {
         freshness: Duration::ZERO,
         index_dir: None,
     };
-    let recall =
-        RecallEngine::new(Arc::new(Storage::new(mk(), true, false, &[])), config).map(Arc::new);
+    let recall = RecallEngine::new(
+        Arc::new({
+            let resolver = mk();
+            let locks = std::sync::Arc::new(
+                muninn::write_locks::WriteLocks::new(
+                    &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                    256,
+                )
+                .unwrap(),
+            );
+            Storage::new(resolver, true, false, &[], locks)
+        }),
+        config,
+    )
+    .map(Arc::new);
     let toolbox = Toolbox::new(
         storage,
         Policy::Namespaced,

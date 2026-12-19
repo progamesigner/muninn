@@ -28,7 +28,17 @@ fn toolbox(tmp: &TempDir, policy: Policy) -> Toolbox {
             Scheme::parse("<agent>.<user>").unwrap(),
         )
     };
-    let storage = Storage::new(mk(), true, false, &[]);
+    let storage = {
+        let resolver = mk();
+        let locks = std::sync::Arc::new(
+            muninn::write_locks::WriteLocks::new(
+                &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                256,
+            )
+            .unwrap(),
+        );
+        Storage::new(resolver, true, false, &[], locks)
+    };
     // Freshness zero: every backlink query reconciles by stat-diff, matching
     // the pre-index always-scan behavior for externally-written fixtures.
     let backlinks = {
@@ -41,7 +51,18 @@ fn toolbox(tmp: &TempDir, policy: Policy) -> Toolbox {
             index_dir: None,
         };
         Arc::new(BacklinkEngine::new(
-            Arc::new(Storage::new(mk(), true, false, &[])),
+            Arc::new({
+                let resolver = mk();
+                let locks = std::sync::Arc::new(
+                    muninn::write_locks::WriteLocks::new(
+                        &std::env::temp_dir()
+                            .join(format!("muninn-test-locks-{}", std::process::id())),
+                        256,
+                    )
+                    .unwrap(),
+                );
+                Storage::new(resolver, true, false, &[], locks)
+            }),
             policy.list_visible_regions(false),
             &config,
         ))

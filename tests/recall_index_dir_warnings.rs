@@ -80,7 +80,16 @@ fn engine(
         camino::Utf8PathBuf::from("Agents"),
         Scheme::parse("<agent>.<user>").unwrap(),
     );
-    let storage = Arc::new(Storage::new(resolver, true, false, &[]));
+    let storage = Arc::new({
+        let locks = std::sync::Arc::new(
+            muninn::write_locks::WriteLocks::new(
+                &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                256,
+            )
+            .unwrap(),
+        );
+        Storage::new(resolver, true, false, &[], locks)
+    });
     let config = RecallConfig {
         backend,
         watch_debounce: Duration::from_secs(3600),
@@ -191,7 +200,17 @@ fn an_unusable_index_directory_warns_and_the_server_carries_on() {
                 camino::Utf8PathBuf::from("Agents"),
                 Scheme::parse("<agent>.<user>").unwrap(),
             );
-            let storage = Arc::new(Storage::new(resolver, true, false, &[]));
+            let storage = Arc::new({
+                let locks = std::sync::Arc::new(
+                    muninn::write_locks::WriteLocks::new(
+                        &std::env::temp_dir()
+                            .join(format!("muninn-test-locks-{}", std::process::id())),
+                        256,
+                    )
+                    .unwrap(),
+                );
+                Storage::new(resolver, true, false, &[], locks)
+            });
             let config = RecallConfig {
                 backend: RecallBackendKind::Tantivy,
                 watch_debounce: Duration::from_secs(3600),

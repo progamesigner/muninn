@@ -33,7 +33,8 @@ fn spawn_full(
 ) -> Child {
     let bin = env!("CARGO_BIN_EXE_muninn");
     let mut cmd = Command::new(bin);
-    cmd.env("MUNINN_ROOT_DIR", root)
+    cmd.env("MUNINN_LOCK_DIR", root.with_extension("locks"))
+        .env("MUNINN_ROOT_DIR", root)
         .env("MUNINN_TRANSPORT", "http")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -100,7 +101,8 @@ fn spawn_scoped(
 ) -> Child {
     let bin = env!("CARGO_BIN_EXE_muninn");
     let mut cmd = Command::new(bin);
-    cmd.env("MUNINN_ROOT_DIR", root)
+    cmd.env("MUNINN_LOCK_DIR", root.with_extension("locks"))
+        .env("MUNINN_ROOT_DIR", root)
         .env("MUNINN_TRANSPORT", "http")
         .env("MUNINN_HTTP_BIND", bind)
         .env("MUNINN_HTTP_TOKENS_FILE", tokens_file)
@@ -1046,6 +1048,7 @@ async fn print_config_redacts_tokens() {
     let bin = env!("CARGO_BIN_EXE_muninn");
     let output = Command::new(bin)
         .arg("--print-config")
+        .env("MUNINN_LOCK_DIR", tmp.path().with_extension("locks"))
         .env("MUNINN_ROOT_DIR", tmp.path())
         .env("MUNINN_TRANSPORT", "http")
         .env("MUNINN_HTTP_TOKENS_FILE", &tokens)

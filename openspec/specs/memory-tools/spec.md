@@ -563,7 +563,7 @@ The system SHALL expose an `append_diary_entry` tool that appends a timestamped 
 
 #### Scenario: Concurrent appends in the same process are serialised
 - **WHEN** two concurrent `append_diary_entry` calls for the same scope target the same diary file
-- **THEN** the per-target advisory lock serialises them so the final on-disk file contains both sections, each formatted correctly, with no interleaving
+- **THEN** the shared stripe advisory lock serialises them so the final on-disk file contains both sections, each formatted correctly, with no interleaving
 
 #### Scenario: Path argument is rejected
 - **WHEN** a client attempts to pass a `path` argument to override the hardcoded target
@@ -906,3 +906,28 @@ The rendered session-context (the server-generated memory-tools guide and the mi
 #### Scenario: Vault-root-relative prefix
 - **WHEN** either tool is called with `path_prefix="Agents/topics/"` and the agents folder is `Agents`
 - **THEN** the same entries are returned as for `path_prefix="topics"`
+
+### Requirement: Bounded locking for every mutation
+Every Storage mutation SHALL hold process-local and cross-process stripe locks from read or validation through atomic persistence or deletion. Stripe selection SHALL use FNV-1a 64-bit over the UTF-8 actual vault-relative path modulo the configured count. Multi-target locks SHALL be sorted and deduplicated before acquisition and released through RAII on success, failure and unwind. No per-note sidecar compatibility path or fallback SHALL remain.
+
+#### Scenario: Concurrent independent-process appends
+- **WHEN** independent writers append to the same note under one shared layout
+- **THEN** every append survives exactly once
+
+#### Scenario: Colliding paths and reversed batch order
+- **WHEN** a multi-file operation includes duplicate or colliding stripe IDs, or another batch requests targets in reverse order
+- **THEN** each stripe is acquired once in ascending order without deadlock
+
+#### Scenario: Concurrent edits during rename planning
+- **WHEN** the source, destination or a referrer changes after rename planning
+- **THEN** snapshot validation under the complete lock set rejects the stale rename before changing any target
+
+#### Scenario: Crashed writer and empty directory cleanup
+- **WHEN** a writer dies while holding a stripe
+- **THEN** the OS releases its lock and another writer can proceed
+- **AND** lock files outside the vault do not prevent pruning empty note directories
+
+#### Scenario: Resource bounds
+- **WHEN** writers touch arbitrarily many distinct paths
+- **THEN** each manager retains only the configured number of mutexes and at most that many open stripe descriptors
+- **AND** the directory contains at most that many stripe files plus two layout files and one possible interrupted-initialization file

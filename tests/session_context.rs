@@ -21,7 +21,8 @@ async fn serve(
     let bin = env!("CARGO_BIN_EXE_muninn");
     ().serve(
         TokioChildProcess::new(Command::new(bin).configure(|cmd| {
-            cmd.env("MUNINN_ROOT_DIR", tmp.path());
+            cmd.env("MUNINN_LOCK_DIR", tmp.path().with_extension("locks"))
+                .env("MUNINN_ROOT_DIR", tmp.path());
             cmd.env("MUNINN_TRANSPORT", "stdio");
             cmd.env("MUNINN_VFS_SCHEME", scheme);
         }))

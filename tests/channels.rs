@@ -57,7 +57,19 @@ fn toolbox(tmp: &TempDir, policy: Policy) -> Toolbox {
         freshness: Duration::ZERO,
         index_dir: None,
     };
-    let engine_storage = || Arc::new(Storage::new(resolver(tmp), true, false, &[]));
+    let engine_storage = || {
+        Arc::new({
+            let resolver = resolver(tmp);
+            let locks = std::sync::Arc::new(
+                muninn::write_locks::WriteLocks::new(
+                    &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                    256,
+                )
+                .unwrap(),
+            );
+            Storage::new(resolver, true, false, &[], locks)
+        })
+    };
     let recall = RecallEngine::new(engine_storage(), config.clone()).map(Arc::new);
     let backlinks = Arc::new(BacklinkEngine::new(
         engine_storage(),
@@ -65,7 +77,17 @@ fn toolbox(tmp: &TempDir, policy: Policy) -> Toolbox {
         &config,
     ));
     Toolbox::new(
-        Storage::new(resolver(tmp), true, false, &[]),
+        {
+            let resolver = resolver(tmp);
+            let locks = std::sync::Arc::new(
+                muninn::write_locks::WriteLocks::new(
+                    &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                    256,
+                )
+                .unwrap(),
+            );
+            Storage::new(resolver, true, false, &[], locks)
+        },
         policy,
         Tz::UTC,
         TemplatePaths {

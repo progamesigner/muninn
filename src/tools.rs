@@ -1663,7 +1663,7 @@ impl Toolbox {
         // Referrers: discovered by looking the source up in the caller's
         // reverse index (proportional to the referrer set, not the vault). Each
         // must live in a writable region; compute each rewritten content now.
-        let mut rewrites: Vec<(Region, PhysicalPath, String)> = Vec::new();
+        let mut rewrites: Vec<(Region, PhysicalPath, String, String)> = Vec::new();
         let referrer_regions = self.visible_regions(&scope, self.scheme().is_empty());
         for referrer in self
             .backlinks
@@ -1699,7 +1699,7 @@ impl Toolbox {
                 resolver,
                 &index,
             )?;
-            rewrites.push((r_region, r_physical, rewritten));
+            rewrites.push((r_region, r_physical, rewritten, r_content));
         }
 
         // --- Phase 2: mutate. Destination first, source last, so a crash
@@ -1713,14 +1713,19 @@ impl Toolbox {
         let mut recall_guard = RecallCommitGuard::new(self.recall.clone());
         let notes_rewritten = rewrites.len();
         let mut targets = vec![(dest_region, &dest_physical, dest_content.as_str())];
-        targets.extend(rewrites.iter().map(|(r, p, c)| (*r, p, c.as_str())));
-        let files: Vec<_> = targets.iter().map(|(_, p, c)| (*p, *c)).collect();
-        self.storage.write_atomic_many(&files, |i| {
-            let (region, physical, _) = targets[i];
-            recall_guard.upsert(&scope, region, physical);
-            self.backlinks_on_write(&scope, region, physical);
-        })?;
-        self.storage.delete(&src_physical)?;
+        targets.extend(rewrites.iter().map(|(r, p, c, _)| (*r, p, c.as_str())));
+        let mut files = vec![(&dest_physical, dest_content.as_str(), None)];
+        files.extend(
+            rewrites
+                .iter()
+                .map(|(_, p, c, old)| (p, c.as_str(), Some(old.as_str()))),
+        );
+        self.storage
+            .rename_many(&src_physical, &stored, &files, |i| {
+                let (region, physical, _) = targets[i];
+                recall_guard.upsert(&scope, region, physical);
+                self.backlinks_on_write(&scope, region, physical);
+            })?;
         recall_guard.upsert(&scope, src_region, &src_physical);
         self.backlinks_on_delete(&scope, src_region, &src_physical);
         drop(recall_guard);

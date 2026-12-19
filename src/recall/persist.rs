@@ -244,7 +244,16 @@ mod tests {
             Scheme::parse(scheme).unwrap(),
         );
         // The temp dir is dropped here; nothing in these tests touches the vault.
-        Storage::new(resolver, true, hidden, &[])
+        {
+            let locks = std::sync::Arc::new(
+                crate::write_locks::WriteLocks::new(
+                    &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                    256,
+                )
+                .unwrap(),
+            );
+            Storage::new(resolver, true, hidden, &[], locks)
+        }
     }
 
     #[test]

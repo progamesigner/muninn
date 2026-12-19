@@ -36,6 +36,7 @@ const PROBE_BUDGET: Duration = Duration::from_secs(1);
 
 fn spawn(root: &std::path::Path) -> Child {
     Command::new(env!("CARGO_BIN_EXE_muninn"))
+        .env("MUNINN_LOCK_DIR", root.with_extension("locks"))
         .env("MUNINN_ROOT_DIR", root)
         .env("MUNINN_TRANSPORT", "http")
         .env("MUNINN_HTTP_BIND", BIND)

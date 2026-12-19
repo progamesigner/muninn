@@ -78,7 +78,17 @@ fn build_engine_with(
     backend: RecallBackendKind,
     index_dir: Option<&std::path::Path>,
 ) -> RecallEngine {
-    let storage = Arc::new(Storage::new(resolver(vault), true, false, &[]));
+    let storage = Arc::new({
+        let resolver = resolver(vault);
+        let locks = std::sync::Arc::new(
+            muninn::write_locks::WriteLocks::new(
+                &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                256,
+            )
+            .unwrap(),
+        );
+        Storage::new(resolver, true, false, &[], locks)
+    });
     let config = RecallConfig {
         backend,
         watch_debounce: Duration::from_secs(3600),

@@ -44,7 +44,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 chrono-tz = "0.10.4"
 ignore = "0.4.26"
 base64 = "0.23.1"
-dashmap = "6.2"
+libc = "0.2"
 camino = "1.2"
 regex = "1.11.1"
 globset = "0.4.18"

@@ -50,7 +50,16 @@ fn resident_scopes_never_exceed_the_cap() {
         camino::Utf8PathBuf::from("Agents"),
         Scheme::parse("<agent>.<user>").unwrap(),
     );
-    let storage = Arc::new(Storage::new(resolver, true, false, &[]));
+    let storage = Arc::new({
+        let locks = std::sync::Arc::new(
+            muninn::write_locks::WriteLocks::new(
+                &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                256,
+            )
+            .unwrap(),
+        );
+        Storage::new(resolver, true, false, &[], locks)
+    });
     let config = RecallConfig {
         backend: RecallBackendKind::Simple,
         watch_debounce: Duration::from_secs(3600),

@@ -48,7 +48,16 @@ fn backlink_engine(
         index_dir: None,
     };
     Arc::new(BacklinkEngine::new(
-        Arc::new(Storage::new(resolver, true, false, &[])),
+        Arc::new({
+            let locks = std::sync::Arc::new(
+                muninn::write_locks::WriteLocks::new(
+                    &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                    256,
+                )
+                .unwrap(),
+            );
+            Storage::new(resolver, true, false, &[], locks)
+        }),
         regions,
         &config,
     ))
@@ -68,7 +77,17 @@ fn recall_toolbox_tz(tmp: &TempDir, timezone: Tz) -> Toolbox {
             Scheme::parse("<agent>.<user>").unwrap(),
         )
     };
-    let storage = Storage::new(mk(), true, false, &[]);
+    let storage = {
+        let resolver = mk();
+        let locks = std::sync::Arc::new(
+            muninn::write_locks::WriteLocks::new(
+                &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                256,
+            )
+            .unwrap(),
+        );
+        Storage::new(resolver, true, false, &[], locks)
+    };
     let config = RecallConfig {
         backend: RecallBackendKind::Simple,
         watch_debounce: Duration::ZERO,
@@ -77,8 +96,21 @@ fn recall_toolbox_tz(tmp: &TempDir, timezone: Tz) -> Toolbox {
         freshness: Duration::ZERO,
         index_dir: None,
     };
-    let recall =
-        RecallEngine::new(Arc::new(Storage::new(mk(), true, false, &[])), config).map(Arc::new);
+    let recall = RecallEngine::new(
+        Arc::new({
+            let resolver = mk();
+            let locks = std::sync::Arc::new(
+                muninn::write_locks::WriteLocks::new(
+                    &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                    256,
+                )
+                .unwrap(),
+            );
+            Storage::new(resolver, true, false, &[], locks)
+        }),
+        config,
+    )
+    .map(Arc::new);
     Toolbox::new(
         storage,
         Policy::Namespaced,
@@ -121,7 +153,17 @@ fn frozen_toolbox_policy(tmp: &TempDir, backend: RecallBackendKind, policy: Poli
             Scheme::parse("<agent>.<user>").unwrap(),
         )
     };
-    let storage = Storage::new(mk(), true, false, &[]);
+    let storage = {
+        let resolver = mk();
+        let locks = std::sync::Arc::new(
+            muninn::write_locks::WriteLocks::new(
+                &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                256,
+            )
+            .unwrap(),
+        );
+        Storage::new(resolver, true, false, &[], locks)
+    };
     let config = RecallConfig {
         backend,
         watch_debounce: Duration::from_secs(3600),
@@ -130,8 +172,21 @@ fn frozen_toolbox_policy(tmp: &TempDir, backend: RecallBackendKind, policy: Poli
         freshness: Duration::from_secs(3600),
         index_dir: None,
     };
-    let recall =
-        RecallEngine::new(Arc::new(Storage::new(mk(), true, false, &[])), config).map(Arc::new);
+    let recall = RecallEngine::new(
+        Arc::new({
+            let resolver = mk();
+            let locks = std::sync::Arc::new(
+                muninn::write_locks::WriteLocks::new(
+                    &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                    256,
+                )
+                .unwrap(),
+            );
+            Storage::new(resolver, true, false, &[], locks)
+        }),
+        config,
+    )
+    .map(Arc::new);
     Toolbox::new(
         storage,
         policy,
@@ -164,7 +219,17 @@ fn toolbox_prune(
         Utf8PathBuf::from(agents),
         Scheme::parse(scheme).unwrap(),
     );
-    let storage = Storage::new(resolver, true, false, &[]).with_prune_empty_dirs(prune);
+    let storage = {
+        let locks = std::sync::Arc::new(
+            muninn::write_locks::WriteLocks::new(
+                &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                256,
+            )
+            .unwrap(),
+        );
+        Storage::new(resolver, true, false, &[], locks)
+    }
+    .with_prune_empty_dirs(prune);
     Toolbox::new(
         storage,
         policy,
@@ -4464,7 +4529,17 @@ fn frozen_backlink_toolbox(tmp: &TempDir) -> Toolbox {
             Scheme::parse("<agent>.<user>").unwrap(),
         )
     };
-    let storage = Storage::new(mk(), true, false, &[]);
+    let storage = {
+        let resolver = mk();
+        let locks = std::sync::Arc::new(
+            muninn::write_locks::WriteLocks::new(
+                &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                256,
+            )
+            .unwrap(),
+        );
+        Storage::new(resolver, true, false, &[], locks)
+    };
     Toolbox::new(
         storage,
         Policy::Namespaced,
@@ -4495,7 +4570,17 @@ fn frozen_backlink_toolbox_readwrite(tmp: &TempDir) -> Toolbox {
             Scheme::parse("<agent>.<user>").unwrap(),
         )
     };
-    let storage = Storage::new(mk(), true, false, &[]);
+    let storage = {
+        let resolver = mk();
+        let locks = std::sync::Arc::new(
+            muninn::write_locks::WriteLocks::new(
+                &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                256,
+            )
+            .unwrap(),
+        );
+        Storage::new(resolver, true, false, &[], locks)
+    };
     Toolbox::new(
         storage,
         Policy::Readwrite,

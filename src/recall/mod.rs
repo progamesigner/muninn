@@ -1065,7 +1065,16 @@ mod tests {
             camino::Utf8PathBuf::from("Agents"),
             Scheme::parse("<agent>.<user>").unwrap(),
         );
-        let storage = Arc::new(Storage::new(resolver, true, false, &[]));
+        let storage = Arc::new({
+            let locks = std::sync::Arc::new(
+                crate::write_locks::WriteLocks::new(
+                    &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                    256,
+                )
+                .unwrap(),
+            );
+            Storage::new(resolver, true, false, &[], locks)
+        });
         let config = RecallConfig {
             backend: RecallBackendKind::Simple,
             watch_debounce: std::time::Duration::from_millis(0),
@@ -1101,8 +1110,21 @@ mod tests {
             freshness: std::time::Duration::from_secs(3600),
             index_dir: None,
         };
-        let engine =
-            RecallEngine::new(Arc::new(Storage::new(resolver, true, false, &[])), config).unwrap();
+        let engine = RecallEngine::new(
+            Arc::new({
+                let locks = std::sync::Arc::new(
+                    crate::write_locks::WriteLocks::new(
+                        &std::env::temp_dir()
+                            .join(format!("muninn-test-locks-{}", std::process::id())),
+                        256,
+                    )
+                    .unwrap(),
+                );
+                Storage::new(resolver, true, false, &[], locks)
+            }),
+            config,
+        )
+        .unwrap();
         assert!(
             !engine
                 .recall("jarvis.sam", BOTH, &query("old"))
@@ -1270,7 +1292,16 @@ mod tests {
             camino::Utf8PathBuf::from("Agents"),
             Scheme::parse("<agent>.<user>").unwrap(),
         );
-        let storage = Arc::new(Storage::new(resolver, true, false, &[]));
+        let storage = Arc::new({
+            let locks = std::sync::Arc::new(
+                crate::write_locks::WriteLocks::new(
+                    &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                    256,
+                )
+                .unwrap(),
+            );
+            Storage::new(resolver, true, false, &[], locks)
+        });
         let config = RecallConfig {
             backend: RecallBackendKind::Tantivy,
             watch_debounce: std::time::Duration::from_millis(0),
@@ -1425,7 +1456,16 @@ mod tests {
             camino::Utf8PathBuf::from("Agents"),
             Scheme::parse("<agent>.<user>").unwrap(),
         );
-        let storage = Arc::new(Storage::new(resolver, true, false, &[]));
+        let storage = Arc::new({
+            let locks = std::sync::Arc::new(
+                crate::write_locks::WriteLocks::new(
+                    &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                    256,
+                )
+                .unwrap(),
+            );
+            Storage::new(resolver, true, false, &[], locks)
+        });
         let config = RecallConfig {
             backend: RecallBackendKind::Tantivy,
             watch_debounce: std::time::Duration::from_millis(0),
@@ -1562,7 +1602,16 @@ mod tests {
             camino::Utf8PathBuf::from("Agents"),
             Scheme::parse("<agent>.<user>").unwrap(),
         );
-        let storage = Arc::new(Storage::new(resolver, true, false, &[]));
+        let storage = Arc::new({
+            let locks = std::sync::Arc::new(
+                crate::write_locks::WriteLocks::new(
+                    &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                    256,
+                )
+                .unwrap(),
+            );
+            Storage::new(resolver, true, false, &[], locks)
+        });
         // A cap of one resident scope (so a sam query evicts tony) and an
         // hour-long freshness (so only the exercised path re-ingests).
         let config = RecallConfig {
@@ -1633,7 +1682,16 @@ mod tests {
             camino::Utf8PathBuf::from("Agents"),
             Scheme::parse("<agent>.<user>").unwrap(),
         );
-        let storage = Arc::new(Storage::new(resolver, true, false, &[]));
+        let storage = Arc::new({
+            let locks = std::sync::Arc::new(
+                crate::write_locks::WriteLocks::new(
+                    &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                    256,
+                )
+                .unwrap(),
+            );
+            Storage::new(resolver, true, false, &[], locks)
+        });
         let config = RecallConfig {
             backend: RecallBackendKind::Tantivy,
             watch_debounce: std::time::Duration::from_millis(0),
@@ -1679,7 +1737,16 @@ mod tests {
             camino::Utf8PathBuf::from("Agents"),
             Scheme::parse("<agent>.<user>").unwrap(),
         );
-        let storage = Arc::new(Storage::new(resolver, true, false, &[]));
+        let storage = Arc::new({
+            let locks = std::sync::Arc::new(
+                crate::write_locks::WriteLocks::new(
+                    &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                    256,
+                )
+                .unwrap(),
+            );
+            Storage::new(resolver, true, false, &[], locks)
+        });
         let config = RecallConfig {
             backend: RecallBackendKind::Tantivy,
             watch_debounce: std::time::Duration::from_millis(0),
@@ -1780,7 +1847,16 @@ mod tests {
             camino::Utf8PathBuf::from("Agents"),
             Scheme::parse(scheme).unwrap(),
         );
-        let storage = Arc::new(Storage::new(resolver, true, false, &[]));
+        let storage = Arc::new({
+            let locks = std::sync::Arc::new(
+                crate::write_locks::WriteLocks::new(
+                    &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                    256,
+                )
+                .unwrap(),
+            );
+            Storage::new(resolver, true, false, &[], locks)
+        });
         let config = RecallConfig {
             backend: RecallBackendKind::Tantivy,
             watch_debounce: std::time::Duration::from_secs(3600),
@@ -2092,7 +2168,16 @@ mod tests {
             camino::Utf8PathBuf::from("Agents"),
             Scheme::parse("<agent>.<user>").unwrap(),
         );
-        let storage = Arc::new(Storage::new(resolver, true, false, &[]));
+        let storage = Arc::new({
+            let locks = std::sync::Arc::new(
+                crate::write_locks::WriteLocks::new(
+                    &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                    256,
+                )
+                .unwrap(),
+            );
+            Storage::new(resolver, true, false, &[], locks)
+        });
         let config = RecallConfig {
             backend: RecallBackendKind::Simple,
             watch_debounce: std::time::Duration::from_millis(0),
@@ -2150,7 +2235,16 @@ mod tests {
             camino::Utf8PathBuf::from("Agents"),
             Scheme::parse("<agent>.<user>").unwrap(),
         );
-        let storage = Arc::new(Storage::new(resolver, true, false, &[]));
+        let storage = Arc::new({
+            let locks = std::sync::Arc::new(
+                crate::write_locks::WriteLocks::new(
+                    &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                    256,
+                )
+                .unwrap(),
+            );
+            Storage::new(resolver, true, false, &[], locks)
+        });
         let config = RecallConfig {
             backend: RecallBackendKind::Tantivy,
             watch_debounce: std::time::Duration::from_millis(0),

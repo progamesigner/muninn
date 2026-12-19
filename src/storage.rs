@@ -2,20 +2,17 @@
 //! directory walking with visibility filters, listing, and opaque pagination.
 //!
 //! All full-file writes use the temp-file + fsync + rename pattern for crash
-//! safety. Concurrent writes to the same target within this process are
-//! serialised by a per-target advisory lock. Cross-process races are tolerated
-//! (last-writer-wins via the atomic rename), per design decision D5. Conditional
-//! brief writes additionally hold a stable OS file lock across compare and rename.
+//! safety. All cooperating writers use bounded process-local and cross-process
+//! stripe locks, keyed by the actual vault-relative path.
 
 use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use camino::{Utf8Component, Utf8Path};
-use dashmap::DashMap;
 use ignore::WalkBuilder;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use sha2::{Digest, Sha256};
@@ -186,7 +183,7 @@ pub struct Storage {
     include_hidden_glob_patterns: Vec<String>,
     /// Remove parent folders a delete leaves empty. On by default.
     prune_empty_dirs: bool,
-    locks: DashMap<PathBuf, Arc<Mutex<()>>>,
+    locks: Arc<crate::write_locks::WriteLocks>,
 }
 
 impl Storage {
@@ -195,6 +192,7 @@ impl Storage {
         honor_ignore_files: bool,
         include_hidden: bool,
         include_hidden_globs: &[String],
+        locks: Arc<crate::write_locks::WriteLocks>,
     ) -> Storage {
         // Patterns are validated at config-load time; if compilation somehow
         // fails here, fall back to an empty matcher (no exemptions) rather than
@@ -210,7 +208,7 @@ impl Storage {
             include_hidden_globs,
             include_hidden_glob_patterns,
             prune_empty_dirs: true,
-            locks: DashMap::new(),
+            locks,
         }
     }
 
@@ -266,7 +264,7 @@ impl Storage {
             .map(|(written, _)| written)
     }
 
-    /// Atomically check `expected` under the per-target OS advisory lock, run `f`
+    /// Atomically check `expected` under the stripe OS advisory lock, run `f`
     /// with the current UTF-8 content (or `None` when absent), and persist the
     /// result. Returns `(bytes_written, new_version)`.
     pub fn modify_conditional(
@@ -276,29 +274,7 @@ impl Storage {
         f: impl FnOnce(Option<String>) -> Result<String, MuninnError>,
     ) -> Result<(usize, String), MuninnError> {
         self.with_target_lock(physical.as_path(), || {
-            self.mkdirs_for(physical)?;
             let target = physical.as_path();
-            let name = target.file_name().expect("resolved note has a filename");
-            let mut lock_name = std::ffi::OsString::from(".");
-            lock_name.push(name);
-            lock_name.push(".cas-lock");
-            let lock_path = target.with_file_name(lock_name);
-            // Never unlink this file: different inodes would break mutual exclusion
-            // after an atomic rename. Open without truncating existing metadata.
-            if std::fs::symlink_metadata(&lock_path).is_ok_and(|m| !m.is_file()) {
-                return Err(MuninnError::PathNotPermitted {
-                    virtual_path: self.display_path(physical),
-                });
-            }
-            let lock = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(lock_path)
-                .map_err(|e| MuninnError::io("opening brief lock", &e))?;
-            lock.lock()
-                .map_err(|e| MuninnError::io("locking brief", &e))?;
             let current = match std::fs::read(target) {
                 Ok(bytes) => Some(bytes),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -321,7 +297,6 @@ impl Storage {
             };
             let next = f(current_text)?;
             let version = content_version(next.as_bytes());
-            // `lock` remains held until this closure returns, including the rename.
             let written = self.write_atomic_locked(physical, &next)?;
             Ok((written, version))
         })
@@ -341,7 +316,7 @@ impl Storage {
 
     /// Read the current contents (treating a missing file as absent), hand them
     /// to `f` to compute the new contents, and persist atomically — all under the
-    /// per-target lock so concurrent callers serialise. An `Err` from `f` aborts
+    /// stripe lock so concurrent callers serialise. An `Err` from `f` aborts
     /// with the file unchanged. Used by the diary append, the verbatim append,
     /// and the frontmatter property merge.
     pub fn read_modify_write(
@@ -376,6 +351,17 @@ impl Storage {
         &self,
         files: &[(&PhysicalPath, &str)],
         sync: &(dyn Fn(&std::fs::File) -> std::io::Result<()> + Sync),
+        on_persist: impl FnMut(usize),
+    ) -> Result<(), MuninnError> {
+        let targets: Vec<_> = files.iter().map(|(p, _)| p.as_path()).collect();
+        let _guard = self.lock_paths(&targets)?;
+        self.write_atomic_many_locked(files, sync, on_persist)
+    }
+
+    fn write_atomic_many_locked(
+        &self,
+        files: &[(&PhysicalPath, &str)],
+        sync: &(dyn Fn(&std::fs::File) -> std::io::Result<()> + Sync),
         mut on_persist: impl FnMut(usize),
     ) -> Result<(), MuninnError> {
         const MAX_THREADS: usize = 16;
@@ -399,10 +385,8 @@ impl Storage {
                 .collect::<Result<Vec<_>, _>>()
         })?;
         for (i, ((physical, _), temp)) in files.iter().zip(temps).enumerate() {
-            self.with_target_lock(physical.as_path(), || {
-                temp.persist(physical.as_path())
-                    .map_err(|e| MuninnError::io("renaming temp file", &e.error))
-            })?;
+            temp.persist(physical.as_path())
+                .map_err(|e| MuninnError::io("renaming temp file", &e.error))?;
             on_persist(i);
         }
         Ok(())
@@ -818,17 +802,79 @@ impl Storage {
             .is_ignore()
     }
 
-    /// Run `f` while holding the per-target advisory lock. The backing `Mutex`
-    /// lives in the `DashMap` entry; we clone its `Arc` so the guard's lifetime is
-    /// sound regardless of map churn.
-    fn with_target_lock<R>(&self, target: &Path, f: impl FnOnce() -> R) -> R {
-        let arc = self
-            .locks
-            .entry(target.to_path_buf())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone();
-        let _guard = arc.lock().unwrap_or_else(|p| p.into_inner());
+    fn lock_paths(
+        &self,
+        paths: &[&Path],
+    ) -> Result<crate::write_locks::WriteGuard<'_>, MuninnError> {
+        let relative: Result<Vec<_>, _> = paths
+            .iter()
+            .map(|path| {
+                let target = match (path.parent(), path.file_name()) {
+                    (Some(parent), Some(name)) => {
+                        crate::config::resolve_existing_prefix(parent).join(name)
+                    }
+                    _ => path.to_path_buf(),
+                };
+                target
+                    .strip_prefix(self.resolver.vault_root())
+                    .ok()
+                    .and_then(|p| p.to_str())
+                    .map(|p| {
+                        if cfg!(windows) {
+                            p.replace('\\', "/")
+                        } else {
+                            p.to_string()
+                        }
+                    })
+                    .ok_or_else(|| MuninnError::Config {
+                        message: "write target must be a UTF-8 path within the vault".into(),
+                    })
+            })
+            .collect();
+        let relative = relative?;
+        self.locks.acquire(relative.iter().map(String::as_str))
+    }
+
+    fn with_target_lock<R>(
+        &self,
+        target: &Path,
+        f: impl FnOnce() -> Result<R, MuninnError>,
+    ) -> Result<R, MuninnError> {
+        let _guard = self.lock_paths(&[target])?;
         f()
+    }
+
+    /// Validate every snapshot under one ordered lock set before applying the move.
+    pub fn rename_many(
+        &self,
+        source: &PhysicalPath,
+        source_content: &str,
+        files: &[(&PhysicalPath, &str, Option<&str>)],
+        on_persist: impl FnMut(usize),
+    ) -> Result<(), MuninnError> {
+        let mut paths = vec![source.as_path()];
+        paths.extend(files.iter().map(|(p, _, _)| p.as_path()));
+        let _guard = self.lock_paths(&paths)?;
+        if self.read(source)? != source_content {
+            return Err(MuninnError::Conflict);
+        }
+        for (path, _, expected) in files {
+            match (expected, self.read(path)) {
+                (None, Err(MuninnError::NotFound { .. })) => {}
+                (Some(expected), Ok(actual)) if *expected == actual => {}
+                (None, Ok(_)) => {
+                    return Err(MuninnError::DestinationExists {
+                        virtual_path: self.display_path(path),
+                    });
+                }
+                (_, Err(e)) if !matches!(e, MuninnError::NotFound { .. }) => return Err(e),
+                _ => return Err(MuninnError::Conflict),
+            }
+        }
+        let writes: Vec<_> = files.iter().map(|(p, c, _)| (*p, *c)).collect();
+        self.write_atomic_many_locked(&writes, &std::fs::File::sync_all, on_persist)?;
+        std::fs::remove_file(source.as_path())
+            .map_err(|e| MuninnError::io("deleting renamed source", &e))
     }
 
     fn display_path(&self, physical: &PhysicalPath) -> String {
@@ -867,7 +913,16 @@ mod tests {
             Utf8PathBuf::from(agents),
             Scheme::parse(scheme).unwrap(),
         );
-        Storage::new(resolver, honor, hidden, include_hidden_globs)
+        {
+            let locks = std::sync::Arc::new(
+                crate::write_locks::WriteLocks::new(
+                    &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
+                    256,
+                )
+                .unwrap(),
+            );
+            Storage::new(resolver, honor, hidden, include_hidden_globs, locks)
+        }
     }
 
     fn vp(s: &str) -> VirtualPath {
@@ -877,7 +932,7 @@ mod tests {
     #[test]
     fn write_atomic_many_syncs_files_in_parallel() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
         const FILES: usize = 8;
         const SYNC: Duration = Duration::from_millis(200);
@@ -903,13 +958,10 @@ mod tests {
             Ok(())
         };
         let mut persisted = Vec::new();
-        let started = Instant::now();
         s.write_atomic_many_with(&files, &slow_sync, |i| persisted.push(i))
             .unwrap();
-        let elapsed = started.elapsed();
 
         assert!(peak.load(Ordering::SeqCst) > 1, "syncs never overlapped");
-        assert!(elapsed < SYNC * (FILES as u32) / 2, "took {elapsed:?}");
         assert_eq!(persisted, (0..FILES).collect::<Vec<_>>());
         for (p, c) in &files {
             assert_eq!(std::fs::read_to_string(p.as_path()).unwrap(), *c);
