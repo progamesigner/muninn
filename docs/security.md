@@ -103,22 +103,14 @@ Anyone with direct filesystem access can bypass the MCP policy.
 
 ## The four policies and their guarantees outside the agents folder
 
-The policy governs two regions: **inside** the agents folder and **outside** it but
-still within the vault root. Channels form a third region, described in the next
-section. One server-wide policy (`MUNINN_POLICY`) governs both:
-
-| Policy | Inside agents folder | Outside agents folder |
-|---|---|---|
-| `scoped` | own-scope read/write | **denied** (`path_not_permitted`) |
-| `namespaced` *(default)* | own-scope read/write | read-only (writes → `write_denied`) |
-| `readonly` | own-scope read-only | read-only (writes → `write_denied`) |
-| `readwrite` | own-scope read/write | read/write |
+The [policy table](configuration.md#policies) covers private notes and files
+outside the managed folder. Shared channels use the access rules below.
+The managed folder must be a subdirectory of the vault.
 
 The distinction between the two refusal codes is deliberate: a region that is
 entirely unreachable (`scoped` outside) reports `path_not_permitted` and does not
 confirm whether a file exists; a region that is readable but not writable reports
-`write_denied`. When the agents folder is the vault root (`MUNINN_AGENTS_DIR=.`),
-the "outside" region is empty and that column has no effect.
+`write_denied`.
 
 ## Channels
 
@@ -165,21 +157,13 @@ to the conservative setting.
 
 ## Recall index isolation
 
-Content recall (`recall_memory_notes`) is backed by **per-scope in-memory indexes,
-one index per channel, plus one shared-region index** — never a single combined
-index. A query opens a channel's index only when the caller's ACL can read it. A scope's notes
-live only in that scope's index, and a query opens **only** the caller's own-scope
-index plus (when the policy permits reading the shared region) the shared index.
-Cross-scope recall is therefore **structurally impossible**, not merely filtered:
-there is no index that holds two scopes' content, so no filter bug can leak one
-scope's notes — paths, snippets, or scores — into another's results.
+Each private scope and shared channel has a separate index. A query can open
+the caller's private index, the channels it can read and, if policy allows,
+the index for files outside the managed folder. The visibility rules used by
+listing also govern indexing. Snippets use the virtual links shown by reads.
 
-Indexes are seeded from the same visibility walk as `list_memory_notes`, so hidden
-and `.gitignore`/`.obsidianignore`-excluded notes never enter any index and can
-never surface as a recall hit. The index is held entirely in memory; nothing is
-written to disk, so it never appears in the vault, in git, or in a listing.
-
-Snippets use the same virtual link targets as the read path.
+By default indexes live in memory. Protect the [persistent index](search.md#persistent-recall-index)
+like the vault itself. It can contain private text even after you stop the server.
 
 ## Error hygiene
 

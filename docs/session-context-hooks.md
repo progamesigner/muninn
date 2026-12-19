@@ -1,6 +1,6 @@
 # Loading session context at session start
 
-This guide wires the `GET /v1/bootstrap` endpoint (see [Session context](../README.md#session-context)) into the session-start mechanism of common agent clients, so every new session is bootstrapped with the scope's lean rules automatically — no manual tool call.
+This guide wires the `GET /v1/bootstrap` endpoint (see [Session context](session-context.md)) into the session-start mechanism of common agent clients, so every new session is bootstrapped with the scope's lean rules automatically — no manual tool call.
 
 > **HTTP transport only.** `GET /v1/bootstrap` is a plain HTTP route served by the HTTP transport. In stdio mode there is no HTTP listener and these hooks cannot reach it. Start the server with the default `--transport http` (or `MUNINN_TRANSPORT=http`), bound to `127.0.0.1:8000` by default.
 

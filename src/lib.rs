@@ -1,7 +1,7 @@
 //! `muninn` — an MCP server fronting a plain-markdown vault for
 //! multi-tenant agent memory.
 //!
-//! See `openspec/changes/build-muninn-mcp-server/` for the full specification.
+//! See `docs/architecture.md` for the request flow and storage model.
 
 pub mod backlink;
 pub mod channels;
