@@ -167,10 +167,7 @@ fn fingerprint(storage: &Storage) -> String {
         ignore = storage.honor_ignore_files(),
         hidden = storage.include_hidden(),
         globs = storage.include_hidden_glob_patterns().join(","),
-        // The shared index excludes the channels directory and each channel index
-        // covers one folder, so a changed directory or channel set invalidates
-        // every persisted index rather than leaving a stale one holding notes
-        // that now belong to another region.
+        // Channel paths and read grants determine which links are visible.
         channels = resolver.channels().fingerprint_text(),
     );
     format!(

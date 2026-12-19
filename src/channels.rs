@@ -15,14 +15,14 @@ use crate::scheme::Scheme;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ChannelId(pub u16);
 
-/// Where a virtual path sits relative to the channels directory.
+/// Where a virtual path sits relative to the agents folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelClass {
-    /// Not under the channels directory.
+    /// Not under the agents folder.
     None,
     /// Inside a configured channel.
     Channel(ChannelId),
-    /// Under the channels directory but covered by no configured channel.
+    /// Under the agents folder but covered by no configured channel.
     Unconfigured,
 }
 
@@ -122,8 +122,8 @@ impl ChannelSet {
             channels: Vec::new(),
         }
     }
-    /// No channels, and no reserved directory (used when the feature cannot apply,
-    /// e.g. the agents folder is the vault root, and by tests).
+
+    /// A standalone set with no reserved paths.
     pub fn disabled() -> ChannelSet {
         ChannelSet {
             dir: Utf8PathBuf::new(),
@@ -206,7 +206,7 @@ impl ChannelSet {
         self.dir.as_str().is_empty()
     }
 
-    /// The reserved channels directory (empty when disabled).
+    /// The agents folder containing the configured channels.
     pub fn dir(&self) -> &Utf8Path {
         &self.dir
     }
@@ -295,11 +295,9 @@ impl ChannelSet {
         access
     }
 
-    /// A stable description of everything that decides which files a channel index
-    /// or the shared index ingests: the reserved directory and each channel path.
-    /// Link visibility also depends on every channel's readers.
+    /// The parent fingerprint already includes the agents folder.
     pub fn fingerprint_text(&self) -> String {
-        let mut out = format!("channels_dir={}\n", self.dir);
+        let mut out = String::new();
         for channel in &self.channels {
             out.push_str(&format!(
                 "channel={} readers={:?}\n",
@@ -459,6 +457,12 @@ mod tests {
 
     #[test]
     fn fingerprint_tracks_paths_and_readers() {
+        assert!(
+            set(r#"{"channels":[]}"#)
+                .unwrap()
+                .fingerprint_text()
+                .is_empty()
+        );
         let a = set(TWO).unwrap().fingerprint_text();
         let other_acl = set(r#"{"channels":[{"path":"Agents/a-xyz"},{"path":"Agents/open"}]}"#)
             .unwrap()
@@ -467,7 +471,7 @@ mod tests {
         let renamed = set(r#"{"channels":[{"path":"Agents/b"},{"path":"Agents/open"}]}"#)
             .unwrap()
             .fingerprint_text();
-        assert_ne!(a, renamed);
+        assert_ne!(other_acl, renamed);
     }
 
     #[test]

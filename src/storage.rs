@@ -612,8 +612,7 @@ impl Storage {
             if rel.starts_with(&agents_dir) {
                 continue;
             }
-            // The channels directory is its own region: never part of the shared
-            // listing, configured or not, so a channel can never leak through it.
+            // Reject case variants of the managed path on case-insensitive filesystems.
             if self.resolver.channels().region_of(&rel).is_some() {
                 continue;
             }

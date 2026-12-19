@@ -2,7 +2,7 @@
 
 ## Purpose
 Store agent memory in a plain-Markdown vault through root-contained virtual paths,
-mapping each scope to its own directory and filename suffix. Enforce access policy
+mapping each scope to a private channel and each managed note to a stable ID. Enforce access policy
 and visibility across notes, links, and recall results, and preserve file integrity
 with atomic writes and unambiguous edits.
 
@@ -24,31 +24,21 @@ The system SHALL canonicalise every virtual path against the configured vault ro
 - **THEN** the operation proceeds to scheme resolution and policy enforcement
 
 ### Requirement: VFS scheme resolution
-The system SHALL, on every tool call, validate that the supplied scope arguments exactly match the placeholder idents of the configured `MUNINN_VFS_SCHEME`, and SHALL render the scheme into a single string used as both the per-scope directory segment under the agents folder and the dotted suffix appended to the file stem inside the agents folder.
+The system SHALL validate the scope keys against `MUNINN_VFS_SCHEME` and encode each segment before joining the segments with dots. Lowercase ASCII letters, digits, underscores and hyphens remain literal. Each other UTF-8 byte becomes `~` followed by two lowercase hexadecimal digits. The private directory SHALL be named `@<encoded-scope>`.
+
+Managed filenames SHALL have the form `<name>.<id>.md` with a unique 16-character lowercase Crockford Base32 ID. Virtual paths omit the ID. Moving a managed note SHALL preserve its ID.
 
 #### Scenario: Default scheme resolves agent and user
-- **WHEN** scheme is `<agent>.<user>`, scope is `{agent:"jarvis", user:"tony"}`, agents folder is `Agents`, and virtual path is `tasks/plan.md`
-- **THEN** the resolved physical path is `<root>/Agents/jarvis.tony/tasks/plan.jarvis.tony.md`
+- **WHEN** scope `{agent:"jarvis", user:"tony"}` writes `Agents/@/tasks/plan.md`
+- **THEN** the physical path is `<root>/Agents/@jarvis.tony/tasks/plan.<id>.md`
 
-#### Scenario: Single-key scheme
-- **WHEN** scheme is `<agent>`, scope is `{agent:"jarvis"}`, agents folder is `Agents`, and virtual path is `HEARTBEAT-STATE.md`
-- **THEN** the resolved physical path is `<root>/Agents/jarvis/HEARTBEAT-STATE.jarvis.md`
+#### Scenario: Dots inside a scope component
+- **WHEN** `agent` is `jarvis` and `user` is `tony.work`
+- **THEN** the private directory is `Agents/@jarvis.tony~2ework/`
 
-#### Scenario: Multi-key scheme
-- **WHEN** scheme is `<team>.<agent>.<env>.<user>`, scope is `{team:"platform", agent:"jarvis", env:"prod", user:"tony"}`, agents folder is `Agents`, and virtual path is `tasks/plan.md`
-- **THEN** the resolved physical path is `<root>/Agents/platform.jarvis.prod.tony/tasks/plan.platform.jarvis.prod.tony.md`
-
-#### Scenario: Scheme with literal segment
-- **WHEN** scheme is `v1.<agent>.<user>`, scope is `{agent:"jarvis", user:"tony"}`, agents folder is `Agents`, and virtual path is `tasks/plan.md`
-- **THEN** the resolved physical path is `<root>/Agents/v1.jarvis.tony/tasks/plan.v1.jarvis.tony.md`
-
-#### Scenario: Empty scheme applies no suffix
-- **WHEN** scheme is the empty string and virtual path is `notes.md`
-- **THEN** the resolved physical path is `<root>/<agents_dir>/notes.md` with no per-scope directory and no suffix
-
-#### Scenario: Vault root as agents folder
-- **WHEN** `MUNINN_AGENTS_DIR=.`, scheme is `<agent>.<user>`, scope is `{agent:"jarvis", user:"tony"}`, virtual path is `tasks/plan.md`
-- **THEN** the resolved physical path is `<root>/jarvis.tony/tasks/plan.jarvis.tony.md` and the "outside the agents folder" region is empty
+#### Scenario: Custom scheme with literal segment
+- **WHEN** the scheme is `v1.<agent>` and the agent is `jarvis`
+- **THEN** the private directory is `Agents/@v1.jarvis/`
 
 #### Scenario: Missing required scope key
 - **WHEN** scheme is `<agent>.<user>` and a tool is called with `agent` set but `user` missing
@@ -59,10 +49,10 @@ The system SHALL, on every tool call, validate that the supplied scope arguments
 - **THEN** the call is rejected at schema validation because the input schema does NOT include `user` under this scheme
 
 ### Requirement: Region detection
-The system SHALL, for every virtual path that passes vault-root containment, classify it as *inside the agents folder*, *inside a configured channel*, *unconfigured channel space* (under `MUNINN_CHANNELS_DIR` but covered by no channel), or *outside the agents folder but inside the vault root*. The agents folder is determined entirely by `MUNINN_AGENTS_DIR` and the channels folder by `MUNINN_CHANNELS_DIR`; no globs are involved. Channel classification takes precedence and is case-insensitive.
+The system SHALL classify the virtual `@` child of `MUNINN_AGENTS_DIR` as the private channel. Other children SHALL require an exact configured channel path. Unconfigured children and case variants SHALL be denied. Paths outside the agents folder follow the vault policy.
 
 #### Scenario: Path under agents folder
-- **WHEN** `MUNINN_AGENTS_DIR=Agents` and virtual path is `Agents/topics/rust.md`
+- **WHEN** `MUNINN_AGENTS_DIR=Agents` and virtual path is `Agents/@/topics/rust.md`
 - **THEN** the region is `inside-agents-folder`
 
 #### Scenario: Path outside agents folder
@@ -70,26 +60,22 @@ The system SHALL, for every virtual path that passes vault-root containment, cla
 - **THEN** the region is `outside-agents-folder`
 
 #### Scenario: Path in a channel
-- **WHEN** `Channels/team` is a configured channel and virtual path is `Channels/team/plan.md`
+- **WHEN** `Agents/team` is a configured channel and virtual path is `Agents/team/plan.md`
 - **THEN** the region is that channel
 
 #### Scenario: Path in unconfigured channel space
-- **WHEN** no channel covers `Channels/loose` and virtual path is `Channels/loose/draft.md`
+- **WHEN** no channel covers `Agents/loose` and virtual path is `Agents/loose/draft.md`
 - **THEN** the region is `unconfigured-channel` and the path is never readable or writable
 
-#### Scenario: Vault root is agents folder
-- **WHEN** `MUNINN_AGENTS_DIR=.` and virtual path is `anything.md`
-- **THEN** the region is `inside-agents-folder`, the `outside-agents-folder` region is empty, and channels are disabled
-
 ### Requirement: Policy enforcement
-The system SHALL enforce permissions according to `MUNINN_POLICY` and the region classification, as follows:
+The system SHALL apply the following permissions. Shared channels follow their own ACL under every policy except `readonly`, which also prohibits shared channel writes.
 
-| Policy | Inside agents folder | Outside agents folder |
+| Policy | Private channel | Outside agents folder |
 |---|---|---|
-| `scoped` | own-scope read & write (suffix applied) | denied |
-| `namespaced` | own-scope read & write (suffix applied) | read-only (no suffix) |
-| `readonly` | own-scope read-only (suffix applied) | read-only (no suffix) |
-| `readwrite` | own-scope read & write (suffix applied) | read & write (no suffix) |
+| `scoped` | read & write | denied |
+| `namespaced` | read & write | read-only |
+| `readonly` | read-only | read-only |
+| `readwrite` | read & write | read & write |
 
 #### Scenario: scoped denies outside region
 - **WHEN** policy is `scoped` and any tool targets a path outside the agents folder
@@ -112,23 +98,19 @@ The system SHALL enforce permissions according to `MUNINN_POLICY` and the region
 - **THEN** the write succeeds, the file is created or replaced at `<root>/Scratch/team-notes.md` without a suffix, and every other agent can read it at the same virtual path
 
 ### Requirement: Own-scope strictness inside the agents folder
-Inside the agents folder, when the scheme is non-empty, the system SHALL only allow read, write, edit, and list operations on files whose physical path's rendered suffix matches the caller's rendered suffix. Files belonging to other scopes SHALL be invisible (absent from listings) AND inaccessible (any direct attempt to address them resolves to `not_found`).
+The system SHALL resolve `Agents/@/` only within the caller's private directory. Physical scope names SHALL NOT give callers access to private notes.
 
 #### Scenario: Other scope's file is unreachable
-- **WHEN** the resolver is invoked for scope `{agent:"jarvis", user:"tony"}` on virtual path `tasks/plan.md` and the only file on disk in that directory is `plan.jarvis.sam.md`
-- **THEN** the operation is refused with code `not_found` (the resolved file for the caller is `plan.jarvis.tony.md`, which does not exist) and `plan.jarvis.sam.md` is NOT read
+- **WHEN** `jarvis.tony` reads `Agents/@/tasks/plan.md` and only `jarvis.sam` has that note
+- **THEN** the server returns `not_found`
 
-#### Scenario: Crafted virtual path cannot reach other scope
-- **WHEN** an agent in scope `{agent:"jarvis", user:"tony"}` attempts to address another scope's physical file by passing a virtual path that includes the other scope's suffix in the stem (e.g. `tasks/plan.jarvis.sam.md`)
-- **THEN** the resolver applies the caller's own suffix on top, producing `plan.jarvis.sam.md.jarvis.tony.md` which does not exist and is reported as `not_found`; under no input does the resolver ever open another scope's file
+#### Scenario: Crafted virtual path cannot reach another scope
+- **WHEN** a caller supplies `Agents/@jarvis.sam/tasks/plan.md`
+- **THEN** the server returns `path_not_permitted`
 
 #### Scenario: Listing only shows own scope
-- **WHEN** `list_workspace_files` is called for scope `{agent:"jarvis", user:"tony"}` and the disk contains files for `jarvis.tony`, `jarvis.sam`, and `friday.tony` under the agents folder
-- **THEN** only the `jarvis.tony` files appear in the result, with suffixes stripped
-
-#### Scenario: Empty scheme removes own-scope filtering
-- **WHEN** scheme is the empty string, policy is `namespaced`, and `list_workspace_files` is called
-- **THEN** all files inside the agents folder are listed (there are no per-scope subdirectories or suffixes to filter by)
+- **WHEN** `jarvis.tony` lists `Agents/@/`
+- **THEN** the result contains only that scope's visible notes without their physical IDs
 
 ### Requirement: Visibility filters
 The system SHALL, on every list / read / write / edit / delete operation, apply visibility filters that exclude (a) any path whose any segment begins with `.` when `MUNINN_INCLUDE_HIDDEN=false` (the default) AND the path is not exempted by the include-hidden glob list, and (b) any path matched by an applicable `.ignore`, `.gitignore`, or `.obsidianignore` rule inside the vault when `MUNINN_HONOR_IGNORE_FILES=true` (the default). Ignore files SHALL be honoured **per-directory and nested**, exactly as `git` treats `.gitignore`: a file in any subfolder applies to that subtree and composes with files in ancestor directories, with the rules assembled from the vault root down to the target's parent directory. This composition SHALL apply to all three ignore-file kinds on both the listing path and the direct-access path. The walker semantics SHALL match the `ignore` crate's `WalkBuilder` so per-directory ignore files compose as in `ripgrep` and Obsidian's own search. The set of files excluded by direct read/write/edit/delete checks SHALL be identical to the set the walker hides from listings (the visible set and the addressable set agree for all three ignore-file kinds).
@@ -136,23 +118,23 @@ The system SHALL, on every list / read / write / edit / delete operation, apply 
 An include-hidden glob list (configured via `MUNINN_INCLUDE_HIDDEN_GLOBS`) SHALL exempt matching dot-paths from hidden filtering. A path is exempt when the path itself OR any of its parent directories (relative to the vault root) matches an include glob; thus matching a directory un-hides that directory and its entire subtree, including nested dot-segments. The list is empty by default, in which case no exemption applies and all dot-segments are excluded as before. Ignore-file rules continue to apply to exempted paths unless `MUNINN_HONOR_IGNORE_FILES=false`. The agents-folder exemption (below) is independent of and unaffected by this glob list.
 
 #### Scenario: Hidden file excluded from listing
-- **WHEN** defaults are in effect and the vault contains `Agents/<scope>/notes.md` and `Agents/<scope>/.tmp.md`
+- **WHEN** defaults are in effect and the vault contains `Agents/@<scope>/notes.<id>.md` and `Agents/@<scope>/.tmp.<id>.md`
 - **THEN** `list_memory_notes` returns only `notes.md`; `.tmp.md` is absent
 
 #### Scenario: Hidden file inaccessible by direct read
-- **WHEN** defaults are in effect and `read_memory_note` is called with virtual path `Agents/<scope>/.tmp.md`
+- **WHEN** defaults are in effect and `read_memory_note` is called with virtual path `Agents/@/.tmp.md`
 - **THEN** the response is an MCP error with code `path_not_permitted`
 
 #### Scenario: gitignore-matched file excluded
-- **WHEN** `MUNINN_HONOR_IGNORE_FILES=true` and the vault contains a `.gitignore` line `drafts/*.md` plus the file `Agents/<scope>/drafts/wip.md`
+- **WHEN** `MUNINN_HONOR_IGNORE_FILES=true` and the vault contains a `.gitignore` line `drafts/*.md` plus the file `Agents/@<scope>/drafts/wip.<id>.md`
 - **THEN** `list_memory_notes` does not include `drafts/wip.md` and a direct `read_memory_note` for it returns `path_not_permitted`
 
 #### Scenario: generic .ignore file excludes consistently across listing and direct access
-- **WHEN** `MUNINN_HONOR_IGNORE_FILES=true` and the vault contains a `.ignore` line `scratch/*.md` plus the file `Agents/<scope>/scratch/wip.md`, with no matching `.gitignore` or `.obsidianignore` rule
+- **WHEN** `MUNINN_HONOR_IGNORE_FILES=true` and the vault contains a `.ignore` line `scratch/*.md` plus the file `Agents/@<scope>/scratch/wip.<id>.md`, with no matching `.gitignore` or `.obsidianignore` rule
 - **THEN** `list_memory_notes` does not include `scratch/wip.md` AND a direct `read_memory_note`, `write_memory_note`, `edit`, or `delete` targeting it returns `path_not_permitted`
 
 #### Scenario: Nested ignore file in a subfolder is honoured
-- **WHEN** `MUNINN_HONOR_IGNORE_FILES=true` and the vault contains `Agents/<scope>/drafts/.gitignore` with the line `*.tmp.md`, plus the files `Agents/<scope>/drafts/wip.tmp.md` and `Agents/<scope>/keep.tmp.md`
+- **WHEN** `MUNINN_HONOR_IGNORE_FILES=true` and the vault contains `Agents/@<scope>/drafts/.gitignore` with the line `*.tmp.md`, plus the files `Agents/@<scope>/drafts/wip.tmp.<id>.md` and `Agents/@<scope>/keep.tmp.<id>.md`
 - **THEN** `list_memory_notes` excludes `drafts/wip.tmp.md` (the nested rule applies to its own subtree) and a direct access to it returns `path_not_permitted`, while `keep.tmp.md` outside that subtree remains visible and accessible
 - **AND** the same exclusion holds when the nested file is `.ignore` or `.obsidianignore` instead of `.gitignore`
 
@@ -174,7 +156,7 @@ An include-hidden glob list (configured via `MUNINN_INCLUDE_HIDDEN_GLOBS`) SHALL
 
 #### Scenario: Agents folder itself never filtered out
 - **WHEN** `MUNINN_AGENTS_DIR=.agents` (begins with `.`) and `MUNINN_INCLUDE_HIDDEN=false`
-- **THEN** the agents folder is still recognised as the scoped/suffixed region and its contents remain visible to and writable by the owning scope; hidden filtering does NOT exclude the agents folder, independent of any include-hidden glob list
+- **THEN** the agents folder is still recognised as the managed folder and its contents remain visible to and writable by the owning scope; hidden filtering does NOT exclude the agents folder, independent of any include-hidden glob list
 
 ### Requirement: Atomic full-file writes
 The system SHALL implement every full-file write as: create a temp file in the same directory as the target, write contents to the temp file, fsync, then rename the temp file over the target.
@@ -184,7 +166,7 @@ The system SHALL implement every full-file write as: create a temp file in the s
 - **THEN** the target file on disk is unchanged from its prior contents (or absent if it never existed)
 
 #### Scenario: Successful write replaces target atomically
-- **WHEN** `write_workspace_file` succeeds
+- **WHEN** `write_memory_note` succeeds
 - **THEN** the target file at the resolved physical path contains exactly the bytes supplied by the caller and no other file is created in the parent directory
 
 ### Requirement: Edit precondition uniqueness
@@ -206,36 +188,28 @@ The system SHALL refuse an `edit_workspace_file` call whose `search_string` occu
 The system SHALL create any missing parent directories along the physical path during a write inside the agents folder before opening the temp file. For writes outside the agents folder (only possible under `readwrite` policy), parent directories SHALL likewise be auto-created. If a parent directory is removed by a concurrent operation after it was created and before the temp file is opened, the system SHALL recreate it and retry, so the write succeeds; it SHALL give up with an IO error only after a small bounded number of attempts.
 
 #### Scenario: First write into a new scope
-- **WHEN** `write_workspace_file` is called for a virtual path inside the agents folder and no directory for the caller's rendered suffix yet exists on disk
+- **WHEN** `write_memory_note` is called for a virtual path inside the agents folder and no directory for the caller's private channel yet exists on disk
 - **THEN** the server creates the per-scope directory tree and then performs the atomic write
 
 #### Scenario: First write outside the agents folder under readwrite
-- **WHEN** policy is `readwrite` and `write_workspace_file` is called for `Scratch/team/notes.md` where `Scratch/team/` does not yet exist
+- **WHEN** policy is `readwrite` and `write_memory_note` is called for `Scratch/team/notes.md` where `Scratch/team/` does not yet exist
 - **THEN** the server creates the directory tree and then performs the atomic write
 
 #### Scenario: Concurrent folder cleanup does not fail a write
-- **WHEN** a write to `Agents/projects/new.md` creates `projects/` and a concurrent delete removes `projects/` as empty before the temp file is opened
+- **WHEN** a write to `Agents/@/projects/new.md` creates `projects/` and a concurrent delete removes `projects/` as empty before the temp file is opened
 - **THEN** the write recreates `projects/` and succeeds with the caller's exact bytes on disk
 
 ### Requirement: Own-scope strictness extends to link targets in content
 
-The own-scope strictness guarantee SHALL extend from filenames to link targets
-embedded in note content. Inside the agents folder with a non-empty scheme, a
-suffixed link target persisted in a note SHALL carry only the owning scope's
-rendered suffix, and the system SHALL never persist a link bearing another scope's
-suffix in a file readable by a different scope.
+The system SHALL check that all readers of a source note can read the target before writing a managed link.
 
-#### Scenario: Persisted own-scope link carries only the owner's suffix
-- **WHEN** scope `{agent:"jarvis", user:"tony"}` writes an own-scope note linking
-  to its own `rust.md`
-- **THEN** the persisted link target is `rust.jarvis.tony` and contains no other
-  scope's suffix
+#### Scenario: Private note refers to another private note
+- **WHEN** the caller links to its own `rust.md`
+- **THEN** the stored wikilink targets `rust.<id>`
 
-#### Scenario: A scoped suffix is never persisted in a shared file
-- **WHEN** any caller writes a file in the shared region whose content links to a
-  note in that caller's own scope
-- **THEN** the write is refused before any bytes are written, so no scoped suffix
-  is ever persisted in a shared file
+#### Scenario: Shared note refers to a private note
+- **WHEN** a caller tries to link from a shared note to a private note
+- **THEN** the server rejects the write before changing the file
 
 ### Requirement: Link transform respects visibility filters
 
@@ -274,7 +248,7 @@ filtered out, and ignored/hidden notes SHALL never enter any index.
 The system SHALL reject, with code `invalid_argument`, any scope value that contains `/`, `\` or NUL, or that is `.` or `..`, before it resolves any path or renders any session context. The error SHALL name the key and never echo the value. Dots inside a longer value SHALL remain allowed.
 
 #### Scenario: Traversal through a scope value
-- **WHEN** the agents folder is the vault root and a tool is called with `user` set to `q/../../friday.pepper/notes`
+- **WHEN** a tool is called with `user` set to `q/../../friday.pepper/notes`
 - **THEN** the call fails with `invalid_argument` and nothing is written
 
 #### Scenario: Dotted value

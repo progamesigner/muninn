@@ -96,7 +96,7 @@ The system SHALL honour `MUNINN_MEMORY_LAYOUT_TEMPLATE_FILE` as the filesystem p
 - **THEN** the server starts successfully and the renderer falls back to the compiled-in default layout content
 
 ### Requirement: Agents folder configuration
-The system SHALL honour `MUNINN_AGENTS_DIR` as the relative folder name under the vault root that delimits the scoped/suffixed region. The default value SHALL be `Agents`. A value of `.` or the empty string SHALL be interpreted as "the agents folder IS the vault root".
+The system SHALL use `MUNINN_AGENTS_DIR` to locate the common parent of private and shared channels. It SHALL be a non-empty relative path below the vault root and default to `Agents`.
 
 #### Scenario: Default agents folder
 - **WHEN** `MUNINN_AGENTS_DIR` is unset
@@ -104,11 +104,11 @@ The system SHALL honour `MUNINN_AGENTS_DIR` as the relative folder name under th
 
 #### Scenario: Custom subdirectory
 - **WHEN** `MUNINN_AGENTS_DIR=memory`
-- **THEN** the agents folder resolves to `<root>/memory/` and any virtual path under `memory/` is treated as inside the agents region
+- **THEN** the private channel uses `memory/@/` and configured shared channels are direct children of `memory/`
 
-#### Scenario: Vault root is the agents folder
-- **WHEN** `MUNINN_AGENTS_DIR=.` (or empty)
-- **THEN** the agents folder resolves to the vault root itself; every virtual path inside the vault is inside the agents region and the "outside the agents folder" region is empty
+#### Scenario: Vault root rejected
+- **WHEN** `MUNINN_AGENTS_DIR` is `.` or empty
+- **THEN** startup fails
 
 #### Scenario: Path traversal in agents dir is rejected
 - **WHEN** `MUNINN_AGENTS_DIR=../escape`
@@ -125,17 +125,17 @@ The system SHALL honour `MUNINN_VFS_SCHEME` as a dotted scheme string composed o
 - **WHEN** `MUNINN_VFS_SCHEME=<agent>`
 - **THEN** every tool's input schema includes a required string field `agent` and no `user` field
 
-#### Scenario: Empty scheme disables suffixing
-- **WHEN** `MUNINN_VFS_SCHEME=` (empty string)
-- **THEN** tool input schemas include no scope fields, no VFS suffix is applied, and no own-scope filtering is performed inside the agents folder
+#### Scenario: Scope required
+- **WHEN** the scheme is empty or has no placeholder
+- **THEN** startup fails
 
 #### Scenario: Custom multi-key scheme
 - **WHEN** `MUNINN_VFS_SCHEME=<team>.<agent>.<env>.<user>`
-- **THEN** every tool's input schema includes four required string fields `team`, `agent`, `env`, `user`; the rendered suffix for `{team:"platform", agent:"jarvis", env:"prod", user:"tony"}` is `platform.jarvis.prod.tony`
+- **THEN** every tool's input schema includes four required string fields `team`, `agent`, `env`, `user`; the encoded scope for `{team:"platform", agent:"jarvis", env:"prod", user:"tony"}` is `platform.jarvis.prod.tony`
 
 #### Scenario: Literal segments in scheme
 - **WHEN** `MUNINN_VFS_SCHEME=v1.<agent>.<user>`
-- **THEN** the rendered suffix for `{agent:"jarvis", user:"tony"}` is `v1.jarvis.tony` and tool schemas require only `agent` and `user`
+- **THEN** the encoded scope for `{agent:"jarvis", user:"tony"}` is `v1.jarvis.tony` and tool schemas require only `agent` and `user`
 
 #### Scenario: Malformed scheme
 - **WHEN** `MUNINN_VFS_SCHEME=<agent` (unclosed bracket) or contains characters outside the grammar
@@ -150,7 +150,7 @@ The system SHALL honour `MUNINN_POLICY` as exactly one of `scoped`, `namespaced`
 
 #### Scenario: Default policy
 - **WHEN** `MUNINN_POLICY` is unset
-- **THEN** the effective policy is `namespaced`: inside the agents folder, own-scope read/write with suffix; outside the agents folder but inside the vault root, read-only with no suffix; outside the vault root, denied
+- **THEN** `namespaced` grants read/write access to the private channel, applies the ACL to shared channels and allows only reads elsewhere in the vault
 
 #### Scenario: scoped policy denies outside agents folder
 - **WHEN** `MUNINN_POLICY=scoped` and an agent attempts to read a path outside the agents folder but inside the vault root

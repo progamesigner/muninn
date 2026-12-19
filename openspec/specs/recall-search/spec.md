@@ -107,7 +107,7 @@ then path ascending.
   read-path transform, and never exposes another scope's suffix
 
 ### Requirement: Structural per-scope index isolation
-Recall SHALL be backed by per-scope indexes, one index per configured channel, plus a single shared-region index that excludes the channels folder. A recall query SHALL open only the caller's own-scope index, the index of each channel the caller can read, and, when the active policy permits reading the shared region, the shared index. A scope's content SHALL reside only in that scope's index and a channel's content only in that channel's index, so a recall can never return a hit, path, or snippet belonging to another scope or to a channel the caller cannot read — isolation is structural, not a query-time filter.
+Recall SHALL be backed by per-scope indexes, one index per configured channel, plus a single shared-region index that excludes the agents folder. A recall query SHALL open only the caller's own-scope index, the index of each channel the caller can read, and, when the active policy permits reading the shared region, the shared index. A scope's content SHALL reside only in that scope's index and a channel's content only in that channel's index, so a recall can never return a hit, path, or snippet belonging to another scope or to a channel the caller cannot read — isolation is structural, not a query-time filter.
 
 #### Scenario: Other scopes' notes are unreachable
 - **WHEN** the tool is invoked for scope `{agent:"jarvis", user:"tony"}` and the vault
@@ -120,8 +120,8 @@ Recall SHALL be backed by per-scope indexes, one index per configured channel, p
 - **THEN** the query opens only the caller's own-scope index and its readable channels' indexes, and returns no hits from the shared region
 
 #### Scenario: Unreadable channels are never opened
-- **WHEN** the vault holds matching notes in `Channels/ops` and the caller cannot read `Channels/ops`
-- **THEN** no `Channels/ops` hit, path, or snippet appears, because the query never opens that channel's index
+- **WHEN** the vault holds matching notes in `Agents/ops` and the caller cannot read `Agents/ops`
+- **THEN** no `Agents/ops` hit, path, or snippet appears, because the query never opens that channel's index
 
 #### Scenario: Ignored and hidden notes never match
 - **WHEN** a note is excluded by hidden filtering or by an active
@@ -281,7 +281,8 @@ after such a startup SHALL be identical to those after a full rebuild.
 ### Requirement: Index fingerprint invalidation and corruption fallback
 Persisted indexes SHALL live under a fingerprint layer derived from a
 format-version constant and the configuration that shapes ingested content (at
-minimum the VFS scheme, the agents dir, and the visibility filter settings). On
+minimum the VFS scheme, the agents folder, shared channel paths and read grants,
+and the visibility filter settings). On
 open, a fingerprint mismatch, an unopenable or schema-incompatible index, or any
 other persistence error SHALL cause the system to discard the affected persisted
 state and rebuild from the vault — logging a warning, never crashing, and never
@@ -342,5 +343,5 @@ before merging and sorting, and the normalized value SHALL be returned as the hi
 Every recall index (per scope, per channel, and shared) SHALL reconcile on its next use after a filesystem watcher event, regardless of which caller's query runs first. A query SHALL NOT consume the signal for indexes it does not open.
 
 #### Scenario: Another caller queries first
-- **WHEN** a human edits a note of `Channels/ops`, the watcher fires, and a caller that cannot read `Channels/ops` runs recall first
-- **THEN** the next recall by a reader of `Channels/ops` reflects the edit, within the freshness window
+- **WHEN** a human edits a note of `Agents/ops`, the watcher fires, and a caller that cannot read `Agents/ops` runs recall first
+- **THEN** the next recall by a reader of `Agents/ops` reflects the edit, within the freshness window

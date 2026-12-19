@@ -15,7 +15,7 @@ pub enum Region {
     OutsideAgentsFolder,
     /// Inside a configured channel — shared by the scopes its ACL lists.
     Channel(ChannelId),
-    /// Under the channels directory but covered by no configured channel.
+    /// An unconfigured path under the agents folder.
     UnconfiguredChannel,
 }
 

@@ -103,7 +103,7 @@ pub struct PathResolver {
     /// Managed folder relative to the vault.
     agents_dir: Utf8PathBuf,
     scheme: Scheme,
-    /// The channels directory and configured channels (inert when disabled).
+    /// Shared channel paths and grants under the agents folder.
     channels: ChannelSet,
     catalog: Option<std::sync::Arc<std::sync::Mutex<crate::notes::Catalog>>>,
 }
@@ -373,9 +373,7 @@ impl PathResolver {
         VirtualPath::new(&self.channel_path(&self.private_dir().join(tail))?).ok()
     }
 
-    /// Whether `dir` must survive empty-folder cleanup: the vault root, the agents
-    /// folder, the caller's per-scope root, the channels folder, a configured
-    /// channel, or anything not strictly inside the vault.
+    /// Stop pruning at the vault, agents folder, and private or shared channel roots.
     pub fn is_prune_boundary(&self, dir: &std::path::Path, rendered_scope: &str) -> bool {
         let Ok(rel_std) = dir.strip_prefix(&self.vault_root) else {
             return true;

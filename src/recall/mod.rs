@@ -191,8 +191,7 @@ struct FileMeta {
 pub(crate) enum IndexRegion {
     /// A per-scope index inside the agents folder, keyed by its rendered scope.
     Scoped(String),
-    /// The single shared-region index outside the agents folder (and outside the
-    /// channels directory).
+    /// The shared region outside the agents folder.
     Shared,
     /// One configured channel's index. The path identifies it on disk, because
     /// a [`ChannelId`] is only stable within one process.

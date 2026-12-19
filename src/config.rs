@@ -377,12 +377,10 @@ pub struct Config {
     /// Shared lock directory, separate from the vault and recall index.
     pub lock_dir: PathBuf,
     pub lock_stripes: usize,
-    /// Agents folder relative to the root; empty means "the agents folder is the
-    /// vault root".
+    /// Vault-relative folder for private and shared channels.
     pub agents_dir: Utf8PathBuf,
     pub scheme: Scheme,
-    /// The channels directory and configured channels (inert when the agents
-    /// folder is the vault root).
+    /// Shared channels and their access rules.
     pub channels: crate::channels::ChannelSet,
     /// Absolute path to the global session-context (full) template file (may not exist).
     pub session_context_template_file: PathBuf,
@@ -1833,10 +1831,15 @@ mod tests {
     // --- MUNINN_CHANNELS_FILE ---------------------
 
     #[test]
-    fn channels_dir_is_reserved_by_default_even_without_a_file() {
+    fn agents_folder_stays_reserved_without_a_channels_file() {
         let tmp = TempDir::new().unwrap();
         let cfg = build(with_root(&tmp, &[])).unwrap();
-        assert_eq!(cfg.channels.dir().as_str(), DEFAULT_AGENTS_DIR);
+        assert_eq!(cfg.channels.dir(), cfg.agents_dir);
+        assert_eq!(
+            cfg.channels
+                .classify(camino::Utf8Path::new("Agents/unlisted/note.md")),
+            crate::channels::ChannelClass::Unconfigured
+        );
         assert_eq!(cfg.channels.ids().count(), 0);
     }
 
