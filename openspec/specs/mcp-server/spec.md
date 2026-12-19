@@ -19,7 +19,7 @@ The system SHALL ship a single Rust binary `muninn` that, on launch, reads confi
 - **THEN** the process binds a TCP listener on `127.0.0.1:8000`, serves the MCP Streamable HTTP endpoint at `POST /mcp` in stateless JSON-response mode, a liveness route at `GET /healthz`, a readiness route at `GET /readyz`, and runs until receiving `SIGTERM`/`SIGINT`
 
 #### Scenario: Misconfiguration fails fast
-- **WHEN** `MUNINN_ROOT_DIR` or `MUNINN_LOCK_DIR` is missing or invalid, or `MUNINN_VFS_SCHEME`/`MUNINN_POLICY`/`MUNINN_AGENTS_DIR` is set to an invalid value
+- **WHEN** `MUNINN_ROOT_DIR` is missing or invalid, an explicit `MUNINN_LOCK_DIR` is invalid, or `MUNINN_VFS_SCHEME`/`MUNINN_POLICY`/`MUNINN_AGENTS_DIR` is set to an invalid value
 - **THEN** the process writes a single human-readable line to stderr explaining which variable is wrong, exits with a non-zero status code, and does NOT begin accepting MCP requests
 
 ### Requirement: Transport selection

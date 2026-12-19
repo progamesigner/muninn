@@ -99,10 +99,10 @@ docker inspect ghcr.io/progamesigner/muninn:latest -f '{{json .Config.Labels}}'
 
 ```sh
 # HTTP transport (default), loopback, no auth — ideal for local development.
-MUNINN_ROOT_DIR=/path/to/vault MUNINN_LOCK_DIR=/path/to/muninn-locks muninn
+MUNINN_ROOT_DIR=/path/to/vault muninn
 
 # Inspect the effective configuration without starting the server.
-MUNINN_ROOT_DIR=/path/to/vault MUNINN_LOCK_DIR=/path/to/muninn-locks muninn --print-config
+MUNINN_ROOT_DIR=/path/to/vault muninn --print-config
 ```
 
 ## Write locks and upgrades
@@ -116,6 +116,14 @@ order. A rename checks its source and referrer snapshots under that lock set and
 returns `conflict` if another writer changed them during planning. Batch calls
 and rename remain nontransactional across files; a crash can leave a completed
 prefix. Each file still uses temp-file, fsync and atomic rename.
+
+The container image uses `/run/muninn/locks`. Native Linux builds default to
+`$XDG_RUNTIME_DIR/muninn/locks/<id>` when the runtime path is absolute.
+Otherwise Linux and macOS use `muninn-<uid>/locks/<id>` under the system
+temporary directory. Windows uses `muninn/locks/<id>` there. The ID is the
+SHA-256 digest of the canonical vault path. If writers use different accounts,
+runtime directories, containers or mount paths, set `MUNINN_LOCK_DIR` explicitly
+to the same shared storage. Exclude active locks from temporary file cleanup.
 
 The lock directory contains at most one file per stripe, plus `layout` and
 `layout.lock`; initialization can additionally leave one `layout.pending` after
@@ -192,12 +200,12 @@ throughput gain on a vault or shared filesystem.
 
 ## Configuration
 
-Everything is configured through environment variables. Every CLI flag mirrors — and overrides — the matching variable (`--root-dir`, `--policy`, `--http-bind`, …). `MUNINN_ROOT_DIR` and `MUNINN_LOCK_DIR` are required; all others have defaults.
+Everything is configured through environment variables. Every CLI flag mirrors — and overrides — the matching variable (`--root-dir`, `--policy`, `--http-bind`, …). Only `MUNINN_ROOT_DIR` is required.
 
 | Variable | Default | Description |
 |---|---|---|
 | `MUNINN_ROOT_DIR` | *(required)* | Absolute path to the vault root. Must exist, be a directory, and be canonicalisable. |
-| `MUNINN_LOCK_DIR` | *(required; image: `/run/muninn/locks`)* | Absolute directory shared by every writer of the same vault. Must be separate from both the vault and recall index, including ancestor paths and symlink aliases. Missing or invalid values fail startup. |
+| `MUNINN_LOCK_DIR` | [Platform default](#write-locks-and-upgrades) | Absolute directory shared by every writer of the same vault. Must be separate from both the vault and recall index, including ancestor paths and symlink aliases. Invalid overrides fail startup. |
 | `MUNINN_LOCK_STRIPES` | `256` | Integer from 1 to 65536, including non-powers of two. All writers must agree; an existing layout with different rules fails startup. |
 | `MUNINN_AGENTS_DIR` | `Agents` | Agents folder relative to the root. `.` or empty means the vault root itself is the agents folder. Must be relative with no traversal. |
 | `MUNINN_CHANNELS_DIR` | `Channels` | Folder, relative to the root, that holds [channels](#channels). Everything under it that no configured channel covers is denied. Must not overlap the agents folder. Unused when the agents folder is the vault root. |
@@ -449,7 +457,7 @@ Channel paths must sit inside the channels folder, must not nest or repeat (comp
 
 Every MCP client connects over one of the two transports:
 
-- **stdio sidecar** — the client *launches* `muninn` itself, so it owns the process lifecycle. You supply `MUNINN_ROOT_DIR`, `MUNINN_LOCK_DIR` and `MUNINN_TRANSPORT=stdio` through the client's env block. The binary must be on `PATH` (or give an absolute path).
+- **stdio sidecar** — the client *launches* `muninn` itself, so it owns the process lifecycle. You supply `MUNINN_ROOT_DIR` and `MUNINN_TRANSPORT=stdio` through the client's env block. The binary must be on `PATH` (or give an absolute path).
 - **Local HTTP** — you run `muninn` yourself (HTTP is the default transport, on `127.0.0.1:8000`) and point the client at `http://127.0.0.1:8000/mcp`. Start the server *before* the client connects.
 - **Docker sidecar** — a stdio sidecar that needs no local `muninn` binary: the client launches `docker run -i ... ghcr.io/progamesigner/muninn:latest`, which speaks stdio over the container's stdin/stdout. The image already sets `MUNINN_ROOT_DIR=/vault`, so mount your vault there.
 

@@ -20,7 +20,7 @@ The system SHALL be configured exclusively via environment variables. CLI flags 
 - **THEN** the CLI flag wins and the bind address is `0.0.0.0:9000`
 
 ### Requirement: Required configuration variables
-The system SHALL require `MUNINN_ROOT_DIR` and `MUNINN_LOCK_DIR` to be present and valid at startup, and SHALL refuse to start otherwise. All other variables have defaults.
+The system SHALL require `MUNINN_ROOT_DIR` to be present and valid at startup, and SHALL refuse to start otherwise. All other variables have defaults.
 
 #### Scenario: Missing root dir
 - **WHEN** `MUNINN_ROOT_DIR` is unset
@@ -31,14 +31,14 @@ The system SHALL require `MUNINN_ROOT_DIR` and `MUNINN_LOCK_DIR` to be present a
 - **THEN** the process exits non-zero with a stderr message naming the variable and the offending value
 
 #### Scenario: All other variables have defaults
-- **WHEN** `MUNINN_ROOT_DIR` and a separate absolute `MUNINN_LOCK_DIR` are set and every other variable is unset
+- **WHEN** `MUNINN_ROOT_DIR` is set and every other variable is unset
 - **THEN** the server starts successfully with: agents folder `Agents`, scheme `<agent>.<user>`, global session-context template path `<root>/AGENT_SESSION_CONTEXT.md`, global session-bootstrap template path `<root>/AGENT_SESSION_BOOTSTRAP.md`, global memory-layout template path `<root>/AGENT_MEMORY_LAYOUT.md`, policy `namespaced`, transport `http`, bind `127.0.0.1:8000`, timezone `UTC`, ignore files honoured, hidden entries excluded
 
 ### Requirement: Shared striped write locks
-The system SHALL require an absolute `MUNINN_LOCK_DIR` separate from the vault and recall index, rejecting overlapping ancestor paths and symlink aliases. `MUNINN_LOCK_STRIPES` SHALL default to 256 and accept integers from 1 through 65536, including non-powers of two. CLI overrides SHALL be `--lock-dir` and `--lock-stripes`.
+The system SHALL default to a per-vault directory keyed by the canonical path under the Linux XDG runtime directory or system temporary directory. The image SHALL set `MUNINN_LOCK_DIR=/run/muninn/locks`. The system SHALL require an absolute lock directory separate from the vault and recall index, rejecting overlapping ancestor paths and symlink aliases. `MUNINN_LOCK_STRIPES` SHALL default to 256 and accept integers from 1 through 65536, including non-powers of two. CLI overrides SHALL be `--lock-dir` and `--lock-stripes`.
 
-#### Scenario: Missing or invalid lock configuration
-- **WHEN** the lock directory is missing, relative, or overlaps the vault or index, or the stripe count is invalid
+#### Scenario: Invalid lock configuration
+- **WHEN** the lock directory is empty, relative, or overlaps the vault or index, or the stripe count is invalid
 - **THEN** startup fails with a message naming the offending variable
 
 #### Scenario: Inconsistent shared layout

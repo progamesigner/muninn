@@ -2,7 +2,7 @@
 //!
 //! The canonical configuration surface is the environment; CLI flags (parsed by
 //! [`Cli`]) override the matching variable. Every variable except
-//! `MUNINN_ROOT_DIR` and `MUNINN_LOCK_DIR` has a default. Invalid values fail fast
+//! `MUNINN_ROOT_DIR` has a default. Invalid values fail fast
 //! with a human-readable message naming the offending variable.
 
 use std::collections::{BTreeMap, HashMap};
@@ -724,10 +724,11 @@ impl Config {
         // --- recall ---
         let recall = parse_recall(get, &root_dir)?;
 
-        let lock_raw = get(VAR_LOCK_DIR)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| config_err(format!("{VAR_LOCK_DIR} is required but was not set")))?;
-        let lock_dir = parse_lock_dir(&lock_raw, &root_dir, recall.index_dir.as_deref())?;
+        let lock_path = match get(VAR_LOCK_DIR) {
+            Some(path) => PathBuf::from(path),
+            None => default_lock_dir(&root_dir, get("XDG_RUNTIME_DIR"))?,
+        };
+        let lock_dir = parse_lock_dir(lock_path, &root_dir, recall.index_dir.as_deref())?;
         let lock_stripes = match get(VAR_LOCK_STRIPES) {
             None => crate::write_locks::DEFAULT_STRIPES,
             Some(raw) => raw
@@ -1063,12 +1064,59 @@ fn parse_index_dir(raw: &str, root_dir: &std::path::Path) -> Result<PathBuf, Mun
     Ok(resolved)
 }
 
+fn default_lock_dir(
+    root: &std::path::Path,
+    runtime: Option<String>,
+) -> Result<PathBuf, MuninnError> {
+    use sha2::{Digest, Sha256};
+    let id: String = Sha256::digest(root.as_os_str().as_encoded_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    if cfg!(target_os = "linux")
+        && let Some(dir) = runtime.map(PathBuf::from).filter(|p| p.is_absolute())
+    {
+        return Ok(dir.join("muninn/locks").join(id));
+    }
+    let tmp = std::env::temp_dir();
+    #[cfg(unix)]
+    let base = {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        // SAFETY: geteuid takes no arguments and has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let dir = tmp.join(format!("muninn-{uid}"));
+        if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(&dir)
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(config_err(format!(
+                "{VAR_LOCK_DIR}: cannot create {}: {e}",
+                dir.display()
+            )));
+        }
+        let meta = std::fs::symlink_metadata(&dir).map_err(|e| {
+            config_err(format!(
+                "{VAR_LOCK_DIR}: cannot inspect {}: {e}",
+                dir.display()
+            ))
+        })?;
+        if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+            return Err(config_err(format!(
+                "{VAR_LOCK_DIR}: expected private directory {}",
+                dir.display()
+            )));
+        }
+        dir
+    };
+    #[cfg(not(unix))]
+    let base = tmp.join("muninn");
+    Ok(base.join("locks").join(id))
+}
+
 fn parse_lock_dir(
-    raw: &str,
+    path: PathBuf,
     root: &std::path::Path,
     index: Option<&std::path::Path>,
 ) -> Result<PathBuf, MuninnError> {
-    let path = PathBuf::from(raw);
     if !path.is_absolute() {
         return Err(config_err(format!(
             "{VAR_LOCK_DIR} must be an absolute path"
@@ -1183,11 +1231,38 @@ mod tests {
     }
 
     #[test]
-    fn lock_directory_is_required_and_must_be_separate() {
+    fn default_lock_directory_is_stable_and_per_vault() {
+        let tmp = TempDir::new().unwrap();
+        let first = tmp.path().join("one");
+        let second = tmp.path().join("two");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let resolve = |root: &std::path::Path| {
+            Config::from_pairs(&[
+                (VAR_ROOT_DIR, root.to_str().unwrap()),
+                ("XDG_RUNTIME_DIR", tmp.path().to_str().unwrap()),
+            ])
+            .unwrap()
+            .lock_dir
+        };
+        let locks = resolve(&first);
+        assert_eq!(locks, resolve(&first.join(".")));
+        assert_ne!(locks, resolve(&second));
+        #[cfg(target_os = "linux")]
+        assert!(locks.starts_with(tmp.path().canonicalize().unwrap().join("muninn/locks")));
+        let fallback = Config::from_pairs(&[(VAR_ROOT_DIR, first.to_str().unwrap())]).unwrap();
+        assert!(
+            fallback
+                .lock_dir
+                .starts_with(std::env::temp_dir().canonicalize().unwrap())
+        );
+    }
+
+    #[test]
+    fn lock_directory_must_be_separate() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().to_string_lossy().into_owned();
-        let err = Config::from_pairs(&[(VAR_ROOT_DIR, &root)]).unwrap_err();
-        assert!(err.to_string().contains(VAR_LOCK_DIR));
+
         for lock in [
             "relative".to_string(),
             root.clone(),
