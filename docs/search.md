@@ -1,0 +1,72 @@
+# Search and index storage
+
+Use `list_memory_notes` when you know a folder. Use `recall_memory_notes` to
+find text, filter properties or answer questions about recent changes.
+For backlinks to one known path, call `read_memory_note` with `backlinks: true`.
+
+## Recall
+
+The server builds indexes at startup. Its own writes update search immediately.
+After an external edit, the filesystem watcher signals a refresh. Periodic
+metadata checks catch missed events. A direct read can see an edit before search.
+
+A query searches the caller's private index, readable shared channels and,
+if policy permits, notes outside the managed folder. Use `path_prefix` to
+narrow the query. Scores are relative to each index, so a top hit from a
+small channel can rank alongside one from a much larger collection.
+
+Two backends, selected by `MUNINN_RECALL_BACKEND`:
+
+- **`simple`** (default) — case-insensitive substring `query` and `regex`. No ranking beyond match count; frontmatter property `filters` return `unsupported`.
+- **`tantivy`** — BM25-ranked full-text, snippet generation, and frontmatter property `filters` (`eq`, `contains`, `exists`, numeric/lexical comparisons). Requires building with the feature; otherwise the server logs a fallback to `simple`:
+
+  ```sh
+  cargo build --release --features recall-tantivy
+  ```
+
+Scores range from 0 to 1 within each index. A regex-only query reports
+truncation if it reaches the [scan limit](configuration.md#search).
+Wait for [readiness](deployment.md#container-image) after startup.
+
+## Find recent changes
+
+Each hit includes `modified_at` in UTC. The interval includes `modified_after`
+and excludes `modified_before`. Use RFC 3339 timestamps or dates at midnight
+in `MUNINN_TIMEZONE`. For example, use `2026-03-01` and `2026-04-01` to find
+notes modified in March. File restores and sync tools can preserve old times.
+
+With only time bounds, both backends read the index manifest and return
+newest first with score 1 and empty snippets. Add a content condition to
+rank matching notes by score within that interval.
+
+## Persistent recall index
+
+Set `MUNINN_RECALL_INDEX_DIR` (tantivy backend only) to keep the indexes on disk across restarts. Each region's index is memory-mapped under that directory, and every document additionally stores its source file's mtime and size — so opening a persisted index also recovers the reconcile manifest, and startup becomes "open the index, stat-walk the vault, re-index only what changed while the server was down" instead of reading and tokenizing everything. Recall results are identical either way; only the time to `GET /readyz` differs.
+
+Unset is the default and behaves exactly as before: memory only, nothing written to disk. Rolling back is just unsetting the variable — nothing on disk is needed to start in memory-only mode, and a leftover index directory is inert.
+
+The layout is `<index_dir>/<fingerprint>/<region>/`, where the fingerprint covers the index format version plus the configuration that shapes what gets ingested (`MUNINN_VFS_SCHEME`, `MUNINN_AGENTS_DIR`, and the visibility settings). Change any of those, or upgrade to a server with a newer index format, and the old fingerprint directory is deleted and the index rebuilt — a persisted index is never read under a configuration it was not built for. The same fallback covers damage: an index that cannot be opened, or whose schema does not match, is wiped and rebuilt with a `WARN`. The process does not exit, and it never serves results from a foreign or half-read index.
+
+Operational constraints:
+
+- **One writer per directory.** tantivy takes a writer lock per index, so two server processes must not share one index directory. Give each replica its own.
+- **Absolute, and outside the vault root.** The vault watcher watches the root recursively; index writes inside it would mark the engine dirty on every commit. A path inside the vault fails startup with a message naming both variables.
+- **Disk sizing.** Budget roughly the size of the vault's indexable text, plus headroom for segment merges — 2–3× the text size is a safe starting point for a volume. Stale fingerprint directories are pruned at startup, so disk use does not accumulate across upgrades or configuration changes.
+
+In Kubernetes an `emptyDir` is usually the right volume: it survives the container restarts a liveness kill causes (the case where a slow cold build hurts most) and is discarded when the pod is rescheduled, which pays one full rebuild — correct by construction, since a fresh pod may land on a different node.
+
+```yaml
+volumes:
+  - name: recall-index
+    emptyDir:
+      sizeLimit: 2Gi
+containers:
+  - name: muninn
+    env:
+      - { name: MUNINN_RECALL_BACKEND, value: tantivy }
+      - { name: MUNINN_RECALL_INDEX_DIR, value: /var/lib/muninn/index }
+    volumeMounts:
+      - { name: recall-index, mountPath: /var/lib/muninn/index }
+```
+
+Watch the `recall index ready` log line's `elapsed` field to see the payoff: the second start over an unchanged vault should reach ready in a fraction of the cold build's time.

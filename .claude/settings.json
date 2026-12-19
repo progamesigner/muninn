@@ -3,7 +3,6 @@
   "permissions": {
     "allow": [
       "Bash(cargo *)",
-      "Bash(openspec *)",
       "Bash(rustc *)"
     ]
   }
