@@ -23,7 +23,7 @@ use super::IndexRegion;
 /// The persisted index layout/schema version. Bump on any change to the tantivy
 /// schema or to how note content is ingested; the bump invalidates every
 /// previously persisted index.
-pub(crate) const INDEX_FORMAT_VERSION: u32 = 1;
+pub(crate) const INDEX_FORMAT_VERSION: u32 = 2;
 
 /// The file inside a region directory naming the region it belongs to.
 const REGION_ID_FILE: &str = "region.id";
@@ -282,7 +282,7 @@ mod tests {
             base,
             fingerprint(&storage("<agent>.<user>", "Agents", false))
         );
-        assert!(base.starts_with("fp-1-"));
+        assert!(base.starts_with("fp-2-"));
     }
 
     #[test]

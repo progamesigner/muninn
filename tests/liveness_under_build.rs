@@ -54,7 +54,7 @@ fn big_vault() -> TempDir {
     for s in 0..SCOPES {
         let scope = format!("jarvis.user{s}");
         for n in 0..NOTES_PER_SCOPE {
-            tmp.child(format!("Agents/{scope}/topics/note-{n}.{scope}.md"))
+            tmp.child(format!("Agents/@{scope}/topics/note-{n}.{s:08x}{n:08x}.md"))
                 .write_str(&format!("---\nkind: topic\n---\n\n# Note {n}\n\n{body}"))
                 .unwrap();
         }

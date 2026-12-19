@@ -2,8 +2,8 @@
 //! through the [`Toolbox`] the same way the MCP `call_tool` handler drives it.
 //!
 //! Fixture ACL (`<agent>.<user>` scheme):
-//! - `Channels/team`: read `jarvis.tony` and `friday.pepper`; write `jarvis.tony`.
-//! - `Channels/ops`: read and write `friday.pepper`.
+//! - `Agents/team`: read `jarvis.tony` and `friday.pepper`; write `jarvis.tony`.
+//! - `Agents/ops`: read and write `friday.pepper`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,10 +25,10 @@ use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
 
 const ACL: &str = r#"{"channels":[
-    {"path":"Channels/team",
+    {"path":"Agents/team",
      "read":[{"agent":"jarvis","user":"tony"},{"agent":"friday","user":"pepper"}],
      "write":[{"agent":"jarvis","user":"tony"}]},
-    {"path":"Channels/ops",
+    {"path":"Agents/ops",
      "read":[{"agent":"friday","user":"pepper"}],
      "write":[{"agent":"friday","user":"pepper"}]}
 ]}"#;
@@ -39,7 +39,7 @@ const STRANGER: (&str, &str) = ("ultron", "x");
 
 fn resolver(tmp: &TempDir) -> PathResolver {
     let scheme = Scheme::parse("<agent>.<user>").unwrap();
-    let channels = ChannelSet::parse(ACL, "Channels", &scheme, Utf8Path::new("Agents")).unwrap();
+    let channels = ChannelSet::parse(ACL, &scheme, Utf8Path::new("Agents")).unwrap();
     PathResolver::new(
         tmp.path().canonicalize().unwrap(),
         Utf8PathBuf::from("Agents"),
@@ -49,6 +49,10 @@ fn resolver(tmp: &TempDir) -> PathResolver {
 }
 
 fn toolbox(tmp: &TempDir, policy: Policy) -> Toolbox {
+    with_resolver(tmp, policy, resolver)
+}
+
+fn with_resolver(tmp: &TempDir, policy: Policy, resolver: fn(&TempDir) -> PathResolver) -> Toolbox {
     let config = RecallConfig {
         backend: RecallBackendKind::Simple,
         watch_debounce: Duration::ZERO,
@@ -61,11 +65,7 @@ fn toolbox(tmp: &TempDir, policy: Policy) -> Toolbox {
         Arc::new({
             let resolver = resolver(tmp);
             let locks = std::sync::Arc::new(
-                muninn::write_locks::WriteLocks::new(
-                    &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
-                    256,
-                )
-                .unwrap(),
+                muninn::write_locks::WriteLocks::new(&tmp.path().join(".test-locks"), 256).unwrap(),
             );
             Storage::new(resolver, true, false, &[], locks)
         })
@@ -80,11 +80,7 @@ fn toolbox(tmp: &TempDir, policy: Policy) -> Toolbox {
         {
             let resolver = resolver(tmp);
             let locks = std::sync::Arc::new(
-                muninn::write_locks::WriteLocks::new(
-                    &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
-                    256,
-                )
-                .unwrap(),
+                muninn::write_locks::WriteLocks::new(&tmp.path().join(".test-locks"), 256).unwrap(),
             );
             Storage::new(resolver, true, false, &[], locks)
         },
@@ -160,7 +156,13 @@ fn recall(tb: &Toolbox, who: (&str, &str), args: Value) -> Vec<String> {
 }
 
 fn seed(tmp: &TempDir, rel: &str, content: &str) {
-    let path = tmp.path().join(rel);
+    let mut path = tmp.path().join(rel);
+    if rel.starts_with("Agents/") {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        rel.hash(&mut h);
+        path.set_extension(format!("{:016x}.md", h.finish()));
+    }
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, content).unwrap();
 }
@@ -170,29 +172,29 @@ fn acl_gates_reads_and_writes_per_scope() {
     let tmp = TempDir::new().unwrap();
     let tb = toolbox(&tmp, Policy::Namespaced);
 
-    write(&tb, TONY, "Channels/team/plan.md", "ship it").unwrap();
+    write(&tb, TONY, "Agents/team/plan.md", "ship it").unwrap();
     // Stored once, without a scope suffix, so every reader sees the same file.
-    assert!(tmp.path().join("Channels/team/plan.md").is_file());
+    assert!(only_note(&tmp, "Agents/team").is_file());
 
     assert_eq!(
-        read(&tb, PEPPER, "Channels/team/plan.md").unwrap()["content"],
+        read(&tb, PEPPER, "Agents/team/plan.md").unwrap()["content"],
         "ship it"
     );
     assert_eq!(
-        code(write(&tb, PEPPER, "Channels/team/plan.md", "no")),
+        code(write(&tb, PEPPER, "Agents/team/plan.md", "no")),
         "write_denied"
     );
     assert_eq!(
-        code(read(&tb, STRANGER, "Channels/team/plan.md")),
+        code(read(&tb, STRANGER, "Agents/team/plan.md")),
         "path_not_permitted"
     );
     // An unreadable channel answers like a missing path, write included.
     assert_eq!(
-        code(write(&tb, STRANGER, "Channels/team/plan.md", "x")),
+        code(write(&tb, STRANGER, "Agents/team/plan.md", "x")),
         "path_not_permitted"
     );
     assert_eq!(
-        code(write(&tb, TONY, "Channels/ops/x.md", "x")),
+        code(write(&tb, TONY, "Agents/ops/x.md", "x")),
         "path_not_permitted"
     );
 }
@@ -201,55 +203,52 @@ fn acl_gates_reads_and_writes_per_scope() {
 fn unconfigured_channel_space_is_denied_and_hidden() {
     let tmp = TempDir::new().unwrap();
     let tb = toolbox(&tmp, Policy::Readwrite);
-    seed(&tmp, "Channels/loose/draft.md", "unshared");
-    seed(&tmp, "Channels/root.md", "unshared");
+    seed(&tmp, "Agents/loose/draft.md", "unshared");
+    seed(&tmp, "Agents/root.md", "unshared");
 
-    for path in ["Channels/loose/draft.md", "Channels/root.md"] {
+    for path in ["Agents/loose/draft.md", "Agents/root.md"] {
         assert_eq!(code(read(&tb, TONY, path)), "path_not_permitted");
         assert_eq!(code(write(&tb, TONY, path, "x")), "path_not_permitted");
     }
     let items = list(&tb, TONY, json!({}));
     assert!(
-        items.iter().all(|p| !p.starts_with("Channels/loose")),
+        items.iter().all(|p| !p.starts_with("Agents/loose")),
         "{items:?}"
     );
-    assert!(!items.contains(&"Channels/root.md".to_string()));
+    assert!(!items.contains(&"Agents/root.md".to_string()));
 }
 
 #[test]
 fn listing_shows_only_readable_channels_and_takes_a_channel_prefix() {
     let tmp = TempDir::new().unwrap();
     let tb = toolbox(&tmp, Policy::Namespaced);
-    seed(&tmp, "Channels/team/plan.md", "a");
-    seed(&tmp, "Channels/ops/runbook.md", "b");
+    seed(&tmp, "Agents/team/plan.md", "a");
+    seed(&tmp, "Agents/ops/runbook.md", "b");
     seed(&tmp, "Actions/release.md", "c");
 
     let tony = list(&tb, TONY, json!({}));
-    assert!(tony.contains(&"Channels/team/plan.md".to_string()));
+    assert!(tony.contains(&"Agents/team/plan.md".to_string()));
     assert!(tony.contains(&"Actions/release.md".to_string()));
-    assert!(!tony.contains(&"Channels/ops/runbook.md".to_string()));
+    assert!(!tony.contains(&"Agents/ops/runbook.md".to_string()));
 
-    let pepper = list(&tb, PEPPER, json!({"path_prefix": "Channels"}));
-    assert_eq!(
-        pepper,
-        vec!["Channels/ops/runbook.md", "Channels/team/plan.md"]
-    );
+    let pepper = list(&tb, PEPPER, json!({"path_prefix": "Agents"}));
+    assert_eq!(pepper, vec!["Agents/ops/runbook.md", "Agents/team/plan.md"]);
 
-    assert!(list(&tb, STRANGER, json!({"path_prefix": "Channels"})).is_empty());
+    assert!(list(&tb, STRANGER, json!({"path_prefix": "Agents"})).is_empty());
 }
 
 #[test]
 fn readonly_policy_suppresses_channel_writes() {
     let tmp = TempDir::new().unwrap();
     let tb = toolbox(&tmp, Policy::Readonly);
-    seed(&tmp, "Channels/team/plan.md", "a");
+    seed(&tmp, "Agents/team/plan.md", "a");
 
     assert_eq!(
-        read(&tb, TONY, "Channels/team/plan.md").unwrap()["content"],
+        read(&tb, TONY, "Agents/team/plan.md").unwrap()["content"],
         "a"
     );
     assert_eq!(
-        code(write(&tb, TONY, "Channels/team/plan.md", "b")),
+        code(write(&tb, TONY, "Agents/team/plan.md", "b")),
         "write_denied"
     );
 }
@@ -260,9 +259,9 @@ fn scoped_policy_still_opens_granted_channels_but_not_the_shared_region() {
     let tb = toolbox(&tmp, Policy::Scoped);
     seed(&tmp, "Actions/release.md", "shared");
 
-    write(&tb, TONY, "Channels/team/plan.md", "a").unwrap();
+    write(&tb, TONY, "Agents/team/plan.md", "a").unwrap();
     assert_eq!(
-        read(&tb, PEPPER, "Channels/team/plan.md").unwrap()["content"],
+        read(&tb, PEPPER, "Agents/team/plan.md").unwrap()["content"],
         "a"
     );
     assert_eq!(
@@ -270,28 +269,28 @@ fn scoped_policy_still_opens_granted_channels_but_not_the_shared_region() {
         "path_not_permitted"
     );
     let items = list(&tb, TONY, json!({}));
-    assert_eq!(items, vec!["Channels/team/plan.md"]);
+    assert_eq!(items, vec!["Agents/team/plan.md"]);
 }
 
 #[test]
 fn recall_searches_only_readable_channels() {
     let tmp = TempDir::new().unwrap();
     let tb = toolbox(&tmp, Policy::Namespaced);
-    seed(&tmp, "Channels/team/plan.md", "needle in team");
-    seed(&tmp, "Channels/ops/runbook.md", "needle in ops");
-    seed(&tmp, "Channels/loose/draft.md", "needle loose");
+    seed(&tmp, "Agents/team/plan.md", "needle in team");
+    seed(&tmp, "Agents/ops/runbook.md", "needle in ops");
+    seed(&tmp, "Agents/loose/draft.md", "needle loose");
     seed(&tmp, "Actions/release.md", "needle shared");
 
     let mut tony = recall(&tb, TONY, json!({"query": "needle", "filters": []}));
     tony.sort();
-    assert_eq!(tony, vec!["Actions/release.md", "Channels/team/plan.md"]);
+    assert_eq!(tony, vec!["Actions/release.md", "Agents/team/plan.md"]);
 
     let pepper = recall(
         &tb,
         PEPPER,
-        json!({"query": "needle", "filters": [], "path_prefix": "Channels/ops"}),
+        json!({"query": "needle", "filters": [], "path_prefix": "Agents/ops"}),
     );
-    assert_eq!(pepper, vec!["Channels/ops/runbook.md"]);
+    assert_eq!(pepper, vec!["Agents/ops/runbook.md"]);
 
     let stranger = recall(&tb, STRANGER, json!({"query": "needle", "filters": []}));
     assert_eq!(stranger, vec!["Actions/release.md"]);
@@ -301,56 +300,68 @@ fn recall_searches_only_readable_channels() {
 fn recall_sees_a_channel_write_right_away() {
     let tmp = TempDir::new().unwrap();
     let tb = toolbox(&tmp, Policy::Namespaced);
-    write(&tb, TONY, "Channels/team/plan.md", "fresh haystack").unwrap();
+    write(&tb, TONY, "Agents/team/plan.md", "fresh haystack").unwrap();
 
     let pepper = recall(&tb, PEPPER, json!({"query": "haystack", "filters": []}));
-    assert_eq!(pepper, vec!["Channels/team/plan.md"]);
+    assert_eq!(pepper, vec!["Agents/team/plan.md"]);
 }
 
 #[test]
 fn links_may_only_widen_the_reader_set() {
     let tmp = TempDir::new().unwrap();
     let tb = toolbox(&tmp, Policy::Readwrite);
-    write(&tb, TONY, "Agents/notes/secret.md", "private").unwrap();
-    write(&tb, TONY, "Channels/team/plan.md", "plan").unwrap();
-    write(&tb, PEPPER, "Channels/ops/runbook.md", "ops").unwrap();
+    write(&tb, TONY, "Agents/@/notes/secret.md", "private").unwrap();
+    write(&tb, TONY, "Agents/team/plan.md", "plan").unwrap();
+    write(&tb, PEPPER, "Agents/ops/runbook.md", "ops").unwrap();
     write(&tb, TONY, "Actions/release.md", "shared").unwrap();
 
     // Private → channel and channel → shared are fine.
     write(
         &tb,
         TONY,
-        "Agents/notes/todo.md",
-        "see [[Channels/team/plan]]",
+        "Agents/@/notes/todo.md",
+        "see [[Agents/team/plan]]",
     )
     .unwrap();
     write(
         &tb,
         TONY,
-        "Channels/team/notes.md",
-        "see [[Actions/release]]",
+        "Agents/team/notes.md",
+        "see [[/Actions/release]]",
     )
     .unwrap();
     // Channel → private, channel → other channel, shared → channel are refused.
     assert_eq!(
-        code(write(&tb, TONY, "Channels/team/leak.md", "see [[secret]]")),
+        code(write(
+            &tb,
+            TONY,
+            "Agents/team/leak.md",
+            "see [[Agents/@/notes/secret]]"
+        )),
         "write_denied"
     );
+    write(
+        &tb,
+        PEPPER,
+        "Agents/ops/allowed.md",
+        "see [[Agents/team/plan]]",
+    )
+    .unwrap();
     assert_eq!(
         code(write(
             &tb,
-            PEPPER,
-            "Channels/ops/leak.md",
-            "see [[Channels/team/plan]]"
+            TONY,
+            "Agents/team/leak.md",
+            "see [[Agents/ops/runbook]]"
         )),
-        "write_denied"
+        "path_not_permitted"
     );
     assert_eq!(
         code(write(
             &tb,
             TONY,
             "Actions/leak.md",
-            "see [[Channels/team/plan]]"
+            "see [[Agents/team/plan]]"
         )),
         "write_denied"
     );
@@ -360,13 +371,13 @@ fn links_may_only_widen_the_reader_set() {
 fn backlinks_into_a_channel_note_respect_each_readers_view() {
     let tmp = TempDir::new().unwrap();
     let tb = toolbox(&tmp, Policy::Namespaced);
-    write(&tb, TONY, "Channels/team/plan.md", "plan").unwrap();
-    write(&tb, TONY, "Channels/team/notes.md", "see [[plan]]").unwrap();
+    write(&tb, TONY, "Agents/team/plan.md", "plan").unwrap();
+    write(&tb, TONY, "Agents/team/notes.md", "see [[plan]]").unwrap();
     write(
         &tb,
         TONY,
-        "Agents/notes/todo.md",
-        "see [[Channels/team/plan]]",
+        "Agents/@/notes/todo.md",
+        "see [[Agents/team/plan]]",
     )
     .unwrap();
 
@@ -375,53 +386,53 @@ fn backlinks_into_a_channel_note_respect_each_readers_view() {
             &tb,
             who,
             "read_memory_note",
-            json!({"path": "Channels/team/plan.md", "backlinks": true}),
+            json!({"path": "Agents/team/plan.md", "backlinks": true}),
         )
         .unwrap();
         strings(&res.structured_content.unwrap()["backlinks"])
     };
     assert_eq!(
         backlinks(TONY),
-        vec!["Agents/notes/todo.md", "Channels/team/notes.md"]
+        vec!["Agents/@/notes/todo.md", "Agents/team/notes.md"]
     );
     // Pepper reads the channel but never Tony's private note.
-    assert_eq!(backlinks(PEPPER), vec!["Channels/team/notes.md"]);
+    assert_eq!(backlinks(PEPPER), vec!["Agents/team/notes.md"]);
 }
 
 #[test]
 fn rename_keeps_channel_links_inside_the_reader_order() {
     let tmp = TempDir::new().unwrap();
     let tb = toolbox(&tmp, Policy::Namespaced);
-    write(&tb, TONY, "Agents/notes/draft.md", "draft").unwrap();
-    write(&tb, TONY, "Agents/notes/todo.md", "see [[draft]]").unwrap();
+    write(&tb, TONY, "Agents/@/notes/draft.md", "draft").unwrap();
+    write(&tb, TONY, "Agents/@/notes/todo.md", "see [[draft]]").unwrap();
 
     // Publishing a private note into a channel keeps private referrers valid.
     call(
         &tb,
         TONY,
         "rename_memory_note",
-        json!({"path": "Agents/notes/draft.md", "new_path": "Channels/team/draft.md"}),
+        json!({"path": "Agents/@/notes/draft.md", "new_path": "Agents/team/draft.md"}),
     )
     .unwrap();
-    assert!(tmp.path().join("Channels/team/draft.md").is_file());
+    assert!(only_note(&tmp, "Agents/team").is_file());
     let res = call(
         &tb,
         TONY,
         "read_memory_note",
-        json!({"path": "Channels/team/draft.md", "backlinks": true}),
+        json!({"path": "Agents/team/draft.md", "backlinks": true}),
     )
     .unwrap();
     let backlinks = strings(&res.structured_content.unwrap()["backlinks"]);
-    assert_eq!(backlinks, vec!["Agents/notes/todo.md"]);
+    assert_eq!(backlinks, vec!["Agents/@/notes/todo.md"]);
 
     // Pulling it back while a channel note links to it would leak a private path.
-    write(&tb, TONY, "Channels/team/notes.md", "see [[draft]]").unwrap();
+    write(&tb, TONY, "Agents/team/notes.md", "see [[draft]]").unwrap();
     assert_eq!(
         code(call(
             &tb,
             TONY,
             "rename_memory_note",
-            json!({"path": "Channels/team/draft.md", "new_path": "Agents/notes/draft.md"}),
+            json!({"path": "Agents/team/draft.md", "new_path": "Agents/@/notes/draft.md"}),
         )),
         "write_denied"
     );
@@ -432,12 +443,12 @@ fn a_link_resolves_to_a_target_its_note_may_link_to() {
     let tmp = TempDir::new().unwrap();
     let tb = toolbox(&tmp, Policy::Readwrite);
     write(&tb, TONY, "Notes/plan.md", "shared plan").unwrap();
-    write(&tb, TONY, "Channels/team/plan.md", "team plan").unwrap();
-    write(&tb, TONY, "Agents/notes/plan.md", "private plan").unwrap();
+    write(&tb, TONY, "Agents/team/plan.md", "team plan").unwrap();
+    write(&tb, TONY, "Agents/@/notes/plan.md", "private plan").unwrap();
 
     // Shared and channel notes skip candidates they could not link to.
     write(&tb, TONY, "Notes/todo.md", "see [[plan]]").unwrap();
-    write(&tb, TONY, "Channels/team/todo.md", "see [[plan]]").unwrap();
+    write(&tb, TONY, "Agents/team/todo.md", "see [[plan]]").unwrap();
 
     let backlinks = |path: &str| {
         let res = call(
@@ -451,13 +462,18 @@ fn a_link_resolves_to_a_target_its_note_may_link_to() {
     };
     assert_eq!(backlinks("Notes/plan.md"), vec!["Notes/todo.md"]);
     assert_eq!(
-        backlinks("Channels/team/plan.md"),
-        vec!["Channels/team/todo.md"]
+        backlinks("Agents/team/plan.md"),
+        vec!["Agents/team/todo.md"]
     );
     // With only a private candidate the guard still reports the leak.
-    write(&tb, TONY, "Agents/notes/solo.md", "solo").unwrap();
+    write(&tb, TONY, "Agents/@/notes/solo.md", "solo").unwrap();
     assert_eq!(
-        code(write(&tb, TONY, "Notes/x.md", "see [[solo]]")),
+        code(write(
+            &tb,
+            TONY,
+            "Notes/x.md",
+            "see [[Agents/@/notes/solo]]"
+        )),
         "write_denied"
     );
 }
@@ -466,18 +482,18 @@ fn a_link_resolves_to_a_target_its_note_may_link_to() {
 fn removing_the_last_note_keeps_the_channel_folder() {
     let tmp = TempDir::new().unwrap();
     let tb = toolbox(&tmp, Policy::Namespaced);
-    write(&tb, TONY, "Channels/team/sub/plan.md", "plan").unwrap();
+    write(&tb, TONY, "Agents/team/sub/plan.md", "plan").unwrap();
 
     call(
         &tb,
         TONY,
         "delete_memory_note",
-        json!({"path": "Channels/team/sub/plan.md"}),
+        json!({"path": "Agents/team/sub/plan.md"}),
     )
     .unwrap();
     // Empty folders inside the channel go; the channel and its parent stay.
-    assert!(!tmp.path().join("Channels/team/sub").exists());
-    assert!(tmp.path().join("Channels/team").is_dir());
+    assert!(!tmp.path().join("Agents/team/sub").exists());
+    assert!(tmp.path().join("Agents/team").is_dir());
 }
 
 #[test]
@@ -485,7 +501,7 @@ fn rename_needs_write_access_to_every_channel_referrer() {
     let tmp = TempDir::new().unwrap();
     let tb = toolbox(&tmp, Policy::Readwrite);
     write(&tb, PEPPER, "Notes/spec.md", "spec").unwrap();
-    write(&tb, TONY, "Channels/team/plan.md", "see [[Notes/spec]]").unwrap();
+    write(&tb, TONY, "Agents/team/plan.md", "see [[/Notes/spec]]").unwrap();
 
     // Pepper reads the channel but cannot rewrite its link, so the rename stops.
     assert_eq!(
@@ -511,16 +527,330 @@ fn rename_needs_write_access_to_every_channel_referrer() {
 fn a_moved_note_keeps_its_link_to_itself() {
     let tmp = TempDir::new().unwrap();
     let tb = toolbox(&tmp, Policy::Readwrite);
-    write(&tb, TONY, "Agents/notes/plan.md", "see [[plan]]").unwrap();
+    write(&tb, TONY, "Agents/@/notes/plan.md", "see [[plan]]").unwrap();
     write(&tb, TONY, "Notes/plan.md", "an unrelated plan").unwrap();
 
     call(
         &tb,
         TONY,
         "rename_memory_note",
-        json!({"path": "Agents/notes/plan.md", "new_path": "Projects/plan.md"}),
+        json!({"path": "Agents/@/notes/plan.md", "new_path": "Agents/team/plan.md"}),
     )
     .unwrap();
-    let moved = read(&tb, TONY, "Projects/plan.md").unwrap();
-    assert_eq!(moved["content"], "see [[Projects/plan]]");
+    let moved = read(&tb, TONY, "Agents/team/plan.md").unwrap();
+    assert_eq!(moved["content"], "see [[Agents/team/plan|plan]]");
+}
+
+fn unified(tmp: &TempDir) -> Toolbox {
+    toolbox(tmp, Policy::Namespaced)
+}
+#[test]
+fn unified_scope_and_note_identity() {
+    let tmp = TempDir::new().unwrap();
+    let tb = unified(&tmp);
+    let p = "Agents/@/topics/Node.js.md";
+    for (who, body) in [(("a.b", "c"), "first"), (("a", "b.c"), "second")] {
+        write(&tb, who, p, body).unwrap();
+    }
+    assert_eq!(read(&tb, ("a.b", "c"), p).unwrap()["content"], "first");
+    assert_eq!(read(&tb, ("a", "b.c"), p).unwrap()["content"], "second");
+    let dir = tmp.path().join("Agents/@a.b~2ec/topics");
+    let f = std::fs::read_dir(dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let id = f
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .strip_prefix("Node.js.")
+        .unwrap()
+        .strip_suffix(".md")
+        .unwrap();
+    assert_eq!(id.len(), 16);
+    assert!(read(&tb, TONY, "Agents/@a.b~2ec/topics/Node.js.md").is_err());
+}
+
+fn only_note(tmp: &TempDir, dir: &str) -> std::path::PathBuf {
+    let mut files = std::fs::read_dir(tmp.path().join(dir)).unwrap();
+    let path = files.next().unwrap().unwrap().path();
+    assert!(files.next().is_none());
+    path
+}
+
+#[test]
+fn unified_links_moves_and_acl() {
+    let tmp = TempDir::new().unwrap();
+    let tb = unified(&tmp);
+    let private = "Agents/@/topics/Rust.md";
+    let team = "Agents/team/Rust.md";
+    let src = "Agents/@/refs/test.md";
+    std::fs::write(tmp.path().join("Rust.md"), "owner").unwrap();
+    write(&tb, TONY, private, "secret").unwrap();
+    write(&tb, TONY, team, "needle").unwrap();
+    write(
+        &tb,
+        TONY,
+        src,
+        "[[Rust]] ![[Agents/team/Rust#Hello|public]]",
+    )
+    .unwrap();
+    assert_eq!(
+        read(&tb, TONY, src).unwrap()["content"],
+        "[[Agents/@/topics/Rust|Rust]] ![[Agents/team/Rust#Hello|public]]"
+    );
+    assert_eq!(read(&tb, PEPPER, team).unwrap()["content"], "needle");
+    assert!(read(&tb, STRANGER, team).is_err());
+    assert!(write(&tb, TONY, "Agents/team/bad.md", "[[Agents/@/topics/Rust]]").is_err());
+    assert_eq!(
+        recall(&tb, PEPPER, json!({"query":"needle","filters":[]})),
+        vec![team]
+    );
+    let result = call(
+        &tb,
+        TONY,
+        "read_memory_note",
+        json!({"path":team,"backlinks":true}),
+    )
+    .unwrap();
+    assert_eq!(
+        strings(&result.structured_content.unwrap()["backlinks"]),
+        vec![src]
+    );
+    let path = only_note(&tmp, "Agents/team");
+    let new = "Agents/team/sub/Plan.md";
+    call(
+        &tb,
+        TONY,
+        "rename_memory_note",
+        json!({"path":team,"new_path":new}),
+    )
+    .unwrap();
+    let renamed = only_note(&tmp, "Agents/team/sub");
+    assert_eq!(
+        path.file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .strip_prefix("Rust."),
+        renamed
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .strip_prefix("Plan.")
+    );
+    assert!(
+        read(&tb, TONY, src).unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("Agents/team/sub/Plan#Hello|public")
+    );
+    std::fs::rename(
+        &renamed,
+        tmp.path()
+            .join("Agents/@jarvis.tony/topics")
+            .join(renamed.file_name().unwrap()),
+    )
+    .unwrap();
+    assert!(read(&tb, PEPPER, new).is_err());
+    assert!(recall(&tb, PEPPER, json!({"query":"needle","filters":[]})).is_empty());
+    assert!(
+        read(&tb, TONY, src).unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("Agents/@/topics/Plan#Hello|public")
+    );
+}
+
+#[test]
+fn unified_duplicates_fail_closed() {
+    let tmp = TempDir::new().unwrap();
+    let tb = unified(&tmp);
+    let path = "Agents/team/Plan.md";
+    write(&tb, TONY, path, "a").unwrap();
+    let f = only_note(&tmp, "Agents/team");
+    std::fs::copy(&f, f.with_file_name("Plan.0123456789abcdef.md")).unwrap();
+    assert_eq!(code(read(&tb, TONY, path)), "duplicate_virtual_path");
+    std::fs::rename(
+        f.with_file_name("Plan.0123456789abcdef.md"),
+        f.with_file_name(
+            f.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .replace("Plan", "Copy"),
+        ),
+    )
+    .unwrap();
+    assert_eq!(code(read(&tb, TONY, path)), "duplicate_note_id");
+}
+
+#[test]
+fn unified_session_versions_and_duplicates() {
+    let tmp = TempDir::new().unwrap();
+    let tb = unified(&tmp);
+    let who = ("bot", "tony.stark");
+    write(&tb, who, "Agents/@/MEMORY.md", "only mine").unwrap();
+    let session = call(
+        &tb,
+        who,
+        "load_session_context",
+        json!({"include_layout":true}),
+    )
+    .unwrap()
+    .structured_content
+    .unwrap();
+    let text = session["rendered"].as_str().unwrap();
+    assert!(text.contains("only mine") && text.contains("Agents/@/"));
+    let note = "Agents/@/docs/Plan.md";
+    write(&tb, who, note, "same").unwrap();
+    let token = call(
+        &tb,
+        who,
+        "read_memory_note",
+        json!({"path":note,"include_version":true}),
+    )
+    .unwrap()
+    .structured_content
+    .unwrap()["version"]
+        .clone();
+    call(&tb, who, "delete_memory_note", json!({"path":note})).unwrap();
+    write(&tb, who, note, "same").unwrap();
+    assert_eq!(
+        code(call(
+            &tb,
+            who,
+            "write_memory_note",
+            json!({"path":note,"content":"wrong","expected_version":token})
+        )),
+        "conflict"
+    );
+    write(&tb, who, "Agents/@/more/Plan.md", "other").unwrap();
+    assert_eq!(
+        code(write(&tb, who, "Agents/@/docs/test.md", "[[Plan]]")),
+        "ambiguous_link"
+    );
+    assert_eq!(list(&tb, who, json!({"path_prefix":"docs"})), vec![note]);
+}
+
+#[test]
+fn unified_quarantines_shared_referrers_after_manual_move() {
+    let tmp = TempDir::new().unwrap();
+    let tb = unified(&tmp);
+    write(&tb, TONY, "Agents/team/docs/Plan.md", "share").unwrap();
+    write(&tb, TONY, "Agents/team/Todo.md", "needle [[Plan]]").unwrap();
+    assert_eq!(
+        recall(&tb, PEPPER, json!({"query":"needle","filters":[]})),
+        vec!["Agents/team/Todo.md"]
+    );
+    let f = only_note(&tmp, "Agents/team/docs");
+    let dst = tmp.path().join("Agents/@jarvis.tony/topics");
+    std::fs::create_dir_all(&dst).unwrap();
+    std::fs::rename(&f, dst.join(f.file_name().unwrap())).unwrap();
+    assert!(read(&tb, PEPPER, "Agents/team/Todo.md").is_err());
+    assert!(recall(&tb, PEPPER, json!({"query":"needle","filters":[]})).is_empty());
+}
+
+#[test]
+fn unified_forward_links_bind_on_creation_and_self_links_survive_moves() {
+    let tmp = TempDir::new().unwrap();
+    let tb = unified(&tmp);
+    std::fs::write(tmp.path().join("Plan.md"), "personal").unwrap();
+    write(&tb, TONY, "Agents/team/source.md", "[[Plan]] and [[/Plan]]").unwrap();
+    let src = only_note(&tmp, "Agents/team");
+    assert_eq!(
+        std::fs::read_to_string(&src).unwrap(),
+        "[[Agents/team/Plan]] and [[Plan]]"
+    );
+    write(&tb, TONY, "Agents/team/Plan.md", "[[Plan#Intro|go]]").unwrap();
+    let stored = std::fs::read_to_string(&src).unwrap();
+    assert!(
+        stored.starts_with("[[Plan.") && stored.ends_with("|Plan]] and [[Plan]]"),
+        "{stored}"
+    );
+    call(
+        &tb,
+        TONY,
+        "rename_memory_note",
+        json!({"path":"Agents/team/Plan.md","new_path":"Agents/team/Draft.md"}),
+    )
+    .unwrap();
+    assert_eq!(
+        read(&tb, TONY, "Agents/team/Draft.md").unwrap()["content"],
+        "[[Agents/team/Draft#Intro|go]]"
+    );
+    assert_eq!(
+        read(&tb, TONY, "Agents/team/source.md").unwrap()["content"],
+        "[[Agents/team/Draft|Plan]] and [[/Plan]]"
+    );
+}
+
+#[test]
+fn unified_concurrent_creates_have_one_winner() {
+    let tmp = TempDir::new().unwrap();
+    let tb = unified(&tmp);
+    let results = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                s.spawn(|| {
+                    call(
+                        &tb,
+                        TONY,
+                        "write_memory_note",
+                        json!({"path":"Agents/team/one.md","content":"a","expected_absent":true}),
+                    )
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|w| w.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert!(
+        results
+            .into_iter()
+            .filter(Result::is_err)
+            .all(|r| code(r) == "conflict")
+    );
+    only_note(&tmp, "Agents/team");
+}
+
+#[test]
+fn deleting_a_target_does_not_hide_the_referrer_or_rebind_a_namesake() {
+    let tmp = TempDir::new().unwrap();
+    let tb = unified(&tmp);
+    let plan = "Agents/team/Plan.md";
+    let memo = "Agents/team/Todo.md";
+    write(&tb, TONY, plan, "original").unwrap();
+    write(&tb, TONY, memo, "keep this [[Plan]]").unwrap();
+    call(&tb, TONY, "delete_memory_note", json!({"path":plan})).unwrap();
+    write(&tb, TONY, plan, "different note").unwrap();
+    let text = read(&tb, PEPPER, memo).unwrap();
+    let text = text["content"].as_str().unwrap();
+    assert!(text.starts_with("keep this "));
+    assert!(!text.contains("[[Agents/team/Plan"));
+}
+
+#[test]
+fn old_filenames_are_ignored_and_never_imported() {
+    let tmp = TempDir::new().unwrap();
+    for path in [
+        "Agents/jarvis.tony/topics/a.jarvis.tony.md",
+        "Agents/team/plan.md",
+    ] {
+        let file = tmp.path().join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "old content").unwrap();
+    }
+    let tb = unified(&tmp);
+    assert!(list(&tb, TONY, json!({})).is_empty());
+    assert!(read(&tb, TONY, "Agents/team/plan.md").is_err());
+    assert!(read(&tb, TONY, "Agents/@/topics/a.md").is_err());
+    assert!(recall(&tb, TONY, json!({"query":"old","filters":[]})).is_empty());
 }

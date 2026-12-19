@@ -73,10 +73,10 @@ fn the_build_logs_a_start_line_and_a_ready_line_carrying_elapsed() {
         .expect("install the capturing subscriber");
 
     let tmp = TempDir::new().unwrap();
-    tmp.child("Agents/jarvis.tony/topics/rust.jarvis.tony.md")
+    tmp.child("Agents/@jarvis.tony/topics/rust.fb38eb5891dde5f0.md")
         .write_str("The borrow checker enforces ownership.")
         .unwrap();
-    tmp.child("Agents/jarvis.sam/topics/notes.jarvis.sam.md")
+    tmp.child("Agents/@jarvis.sam/topics/notes.d0d6bec94b803d83.md")
         .write_str("Sam's notes live here.")
         .unwrap();
     tmp.child("Actions/release.md")

@@ -4,7 +4,7 @@ expression: "schemas_for(\"<agent>\")"
 ---
 {
   "append_diary_entry": {
-    "description": "Append a timestamped entry to today's `diary/<YYYY-MM-DD>.md` using the server timezone.",
+    "description": "Append a timestamped entry to today's `diary/<YYYY-MM-DD>.md` using the server timezone. Use Agents/@/ for private notes or Agents/<channel>/ for shared notes. Reuse listed paths without IDs.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
@@ -34,7 +34,7 @@ expression: "schemas_for(\"<agent>\")"
     }
   },
   "delete_memory_note": {
-    "description": "Delete one note and prune empty parent directories. Core root files cannot be deleted.",
+    "description": "Delete one note and prune empty parent directories. Core root files cannot be deleted. Use Agents/@/ for private notes or Agents/<channel>/ for shared notes. Reuse listed paths without IDs.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
@@ -56,7 +56,7 @@ expression: "schemas_for(\"<agent>\")"
     }
   },
   "edit_memory_note": {
-    "description": "Atomically replace the unique occurrence of `search_string` in a note. Supports optional `expected_version` CAS (required for `AGENTS.md`).",
+    "description": "Atomically replace the unique occurrence of `search_string` in a note. Supports optional `expected_version` CAS (required for `AGENTS.md`). Use Agents/@/ for private notes or Agents/<channel>/ for shared notes. Reuse listed paths without IDs.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
@@ -96,7 +96,7 @@ expression: "schemas_for(\"<agent>\")"
     }
   },
   "list_memory_notes": {
-    "description": "List visible note paths (`view`: `files` or `dirs`), with `path_prefix`, `glob`, `order`, and pagination.",
+    "description": "List visible note paths (`view`: `files` or `dirs`), with `path_prefix`, `glob`, `order`, and pagination. Use Agents/@/ for private notes or Agents/<channel>/ for shared notes. Reuse listed paths without IDs.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
@@ -167,7 +167,7 @@ expression: "schemas_for(\"<agent>\")"
     }
   },
   "load_session_context": {
-    "description": "Render the full session context (`{ rendered, missing }`). Set `include_layout: true` to append vault layout rules.",
+    "description": "Render the full session context (`{ rendered, missing }`). Set `include_layout: true` to append vault layout rules. Use Agents/@/ for private notes or Agents/<channel>/ for shared notes. Reuse listed paths without IDs.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
@@ -192,7 +192,7 @@ expression: "schemas_for(\"<agent>\")"
     }
   },
   "read_memory_note": {
-    "description": "Read a note by vault-root path. Supports `offset`/`limit` line slicing, `backlinks`, and `include_version` for CAS writes.",
+    "description": "Read a note by vault-root path. Supports `offset`/`limit` line slicing, `backlinks`, and `include_version` for CAS writes. Use Agents/@/ for private notes or Agents/<channel>/ for shared notes. Reuse listed paths without IDs.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
@@ -246,7 +246,7 @@ expression: "schemas_for(\"<agent>\")"
     }
   },
   "read_memory_notes": {
-    "description": "Read 1 to 20 notes in one call (`paths`: path string or `{ path, offset?, limit? }`). Per-path errors do not fail the call.",
+    "description": "Read 1 to 20 notes in one call (`paths`: path string or `{ path, offset?, limit? }`). Per-path errors do not fail the call. Use Agents/@/ for private notes or Agents/<channel>/ for shared notes. Reuse listed paths without IDs.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
@@ -306,7 +306,7 @@ expression: "schemas_for(\"<agent>\")"
     }
   },
   "read_note_properties": {
-    "description": "Read a note's YAML frontmatter as `{ properties }` (empty object if absent).",
+    "description": "Read a note's YAML frontmatter as `{ properties }` (empty object if absent). Use Agents/@/ for private notes or Agents/<channel>/ for shared notes. Reuse listed paths without IDs.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
@@ -328,7 +328,7 @@ expression: "schemas_for(\"<agent>\")"
     }
   },
   "rename_memory_note": {
-    "description": "Move one note to `new_path` and rewrite all visible incoming links. Core root files cannot be moved.",
+    "description": "Move one note to `new_path` and rewrite all visible incoming links. Core root files cannot be moved. Use Agents/@/ for private notes or Agents/<channel>/ for shared notes. Reuse listed paths without IDs.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
@@ -355,7 +355,7 @@ expression: "schemas_for(\"<agent>\")"
     }
   },
   "update_note_properties": {
-    "description": "Merge a JSON object string (`properties_json`) into frontmatter; `null` deletes a key and the body stays untouched. Supports optional `expected_version` (required for `AGENTS.md`).",
+    "description": "Merge a JSON object string (`properties_json`) into frontmatter; `null` deletes a key and the body stays untouched. Supports optional `expected_version` (required for `AGENTS.md`). Use Agents/@/ for private notes or Agents/<channel>/ for shared notes. Reuse listed paths without IDs.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
@@ -390,7 +390,7 @@ expression: "schemas_for(\"<agent>\")"
     }
   },
   "write_memory_note": {
-    "description": "Atomically write or append (`append: true`) a note. Supports optional `expected_version` or `expected_absent: true` CAS (required for `AGENTS.md`).",
+    "description": "Atomically write or append (`append: true`) a note. Supports optional `expected_version` or `expected_absent: true` CAS (required for `AGENTS.md`). Use Agents/@/ for private notes or Agents/<channel>/ for shared notes. Reuse listed paths without IDs.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
@@ -441,7 +441,7 @@ expression: "schemas_for(\"<agent>\")"
     }
   },
   "write_memory_notes": {
-    "description": "Write 1 to 20 notes in one call, validated all-or-nothing before writes; supports cross-links within the batch. Cannot target `AGENTS.md`.",
+    "description": "Write 1 to 20 notes in one call, validated all-or-nothing before writes; supports cross-links within the batch. Cannot target `AGENTS.md`. Use Agents/@/ for private notes or Agents/<channel>/ for shared notes. Reuse listed paths without IDs.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {

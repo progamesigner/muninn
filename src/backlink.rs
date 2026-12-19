@@ -48,7 +48,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+#[cfg(any(test, feature = "recall-tantivy"))]
+use std::time::Duration;
+use std::time::{Instant, SystemTime};
 
 use crate::config::RecallConfig;
 use crate::error::MuninnError;
@@ -136,6 +138,7 @@ struct ScopeBacklinks {
     forward: LinkIndex,
     /// physical path → last-processed stat, for the stat-diff reconcile.
     manifest: BTreeMap<PathBuf, FileMeta>,
+    catalog_revision: Option<[u8; 32]>,
     last_reconcile: Option<Instant>,
     /// The watcher generation this index last reconciled at.
     seen_generation: u64,
@@ -152,6 +155,7 @@ impl ScopeBacklinks {
             by_basename: HashMap::new(),
             forward: LinkIndex::default(),
             manifest: BTreeMap::new(),
+            catalog_revision: None,
             last_reconcile: None,
             seen_generation: 0,
             last_access: Instant::now(),
@@ -274,7 +278,7 @@ pub struct BacklinkEngine {
     /// Reused from the recall configuration: the resident-scope bound and the
     /// reconcile freshness window.
     max_resident_scopes: usize,
-    freshness: Duration,
+    freshness: std::time::Duration,
     state: Mutex<EngineState>,
     /// Set true once the eager build has completed.
     ready: AtomicBool,
@@ -534,11 +538,17 @@ impl BacklinkEngine {
 
     /// Reconcile if the index is stale or the watcher fired since its last one.
     fn refresh(&self, sb: &mut ScopeBacklinks) {
-        let stale = match sb.last_reconcile {
-            None => true,
-            Some(t) => t.elapsed() >= self.freshness,
-        };
-        if stale || sb.seen_generation < self.generation.load(Ordering::Acquire) {
+        if sb
+            .last_reconcile
+            .is_none_or(|t| t.elapsed() >= self.freshness)
+            || sb.seen_generation < self.generation.load(Ordering::Acquire)
+            || self
+                .storage
+                .scan_snapshot()
+                .ok()
+                .and_then(|s| s.resolver().catalog_revision())
+                != sb.catalog_revision
+        {
             self.reconcile_scope(sb);
             #[cfg(feature = "recall-tantivy")]
             self.persist_scope(sb);
@@ -580,11 +590,17 @@ impl BacklinkEngine {
     fn reconcile_scope(&self, sb: &mut ScopeBacklinks) {
         // Read first: an event during the reconcile must trigger another one.
         sb.seen_generation = self.generation.load(Ordering::Acquire);
-        let resolver = self.storage.resolver();
-        let current = self
-            .storage
-            .list_visible(&sb.scope, &sb.regions)
+        let snapshot = self.storage.scan_snapshot();
+        let current = snapshot
+            .as_ref()
+            .ok()
+            .and_then(|s| s.list_visible(&sb.scope, &sb.regions).ok())
             .unwrap_or_default();
+        let storage = snapshot.as_ref().unwrap_or(&self.storage);
+        let revision = storage.resolver().catalog_revision();
+        let moved = revision != sb.catalog_revision;
+        sb.catalog_revision = revision;
+        let resolver = storage.resolver();
 
         // The current visible set as the scope's fresh forward index (paths
         // only — no content reads).
@@ -635,10 +651,10 @@ impl BacklinkEngine {
                 .manifest
                 .get(&key)
                 .is_some_and(|prev| prev.mtime == mtime && prev.size == size);
-            if unchanged {
+            if unchanged && !moved {
                 continue;
             }
-            if let Ok(body) = self.storage.read(physical) {
+            if let Ok(body) = storage.read(physical) {
                 self.ingested.fetch_add(1, Ordering::AcqRel);
                 let from = referrer_region(resolver, vpath);
                 let edges = compute_link_edges(&body, &sb.scope, from, resolver, &sb.forward);
@@ -652,8 +668,10 @@ impl BacklinkEngine {
                     },
                 );
                 processed.insert(vpath.clone());
+            } else {
+                seen.remove(&key);
             }
-            // A read failure keeps any previous edges, mirroring recall's
+            // A legacy read failure keeps any previous edges, mirroring recall's
             // retention of the last good ingestion.
         }
 
@@ -665,7 +683,9 @@ impl BacklinkEngine {
             .cloned()
             .collect();
         for key in removed {
-            if let Some(meta) = sb.manifest.remove(&key) {
+            if let Some(meta) = sb.manifest.remove(&key)
+                && !processed.contains(&meta.vpath)
+            {
                 sb.apply_referrer(&meta.vpath, None);
             }
         }
@@ -726,7 +746,13 @@ impl BacklinkEngine {
             Region::InsideAgentsFolder => resolver
                 .strip_suffix(physical.as_path(), &sb.scope)
                 .map(|v| v.as_str().to_string()),
-            Region::OutsideAgentsFolder | Region::Channel(_) => physical
+            Region::Channel(_) => physical
+                .as_path()
+                .strip_prefix(resolver.vault_root())
+                .ok()
+                .and_then(camino::Utf8Path::from_path)
+                .and_then(|p| resolver.channel_path(p)),
+            Region::OutsideAgentsFolder => physical
                 .as_path()
                 .strip_prefix(resolver.vault_root())
                 .ok()
@@ -796,7 +822,7 @@ impl BacklinkEngine {
 /// layout or to how stored edges are resolved; snapshots carrying another version
 /// are discarded and rebuilt.
 #[cfg(feature = "recall-tantivy")]
-const SNAPSHOT_VERSION: u32 = 3;
+const SNAPSHOT_VERSION: u32 = 4;
 
 /// The snapshot file inside a scope's persisted directory.
 #[cfg(feature = "recall-tantivy")]
@@ -808,6 +834,7 @@ const SNAPSHOT_FILE: &str = "index.json";
 #[cfg(feature = "recall-tantivy")]
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ScopeSnapshot {
+    catalog_revision: Option<[u8; 32]>,
     version: u32,
     scope: String,
     /// The regions the snapshot was built over, by stable name (a channel by its
@@ -920,7 +947,9 @@ impl BacklinkEngine {
                 let _ = crate::recall::persist::wipe_region_index(&dir);
             }
             Ok(snap) if snap.version == SNAPSHOT_VERSION && snap.scope == sb.scope => {
-                let resolver = self.storage.resolver();
+                let snapshot = self.storage.scan_snapshot();
+                let resolver = snapshot.as_ref().unwrap_or(&self.storage).resolver();
+                sb.catalog_revision = snap.catalog_revision;
                 for rec in snap.notes {
                     let Ok(vpath) = VirtualPath::new(&rec.vpath) else {
                         continue;
@@ -991,6 +1020,7 @@ impl BacklinkEngine {
             });
         }
         let snap = ScopeSnapshot {
+            catalog_revision: sb.catalog_revision,
             version: SNAPSHOT_VERSION,
             scope: sb.scope.clone(),
             regions: self.region_names(&sb.regions),
@@ -1061,22 +1091,22 @@ mod tests {
     /// shared referrers, ambiguous basenames, markdown forms, and dangles.
     fn fixture_vault() -> TempDir {
         let tmp = TempDir::new().unwrap();
-        tmp.child("Agents/jarvis.tony/topics/rust.jarvis.tony.md")
+        tmp.child("Agents/@jarvis.tony/topics/rust.fb38eb5891dde5f0.md")
             .write_str("The Rust note.")
             .unwrap();
-        tmp.child("Agents/jarvis.tony/notes/memo.jarvis.tony.md")
-            .write_str("see [[rust.jarvis.tony]] and [[Lang/rust]]")
+        tmp.child("Agents/@jarvis.tony/notes/memo.8dcec29384d554a8.md")
+            .write_str("see [[rust.fb38eb5891dde5f0]] and [[Lang/rust]]")
             .unwrap();
-        tmp.child("Agents/jarvis.tony/notes/md.jarvis.tony.md")
-            .write_str("[doc](Agents/jarvis.tony/topics/rust.jarvis.tony.md)")
+        tmp.child("Agents/@jarvis.tony/notes/md.4627206139274686.md")
+            .write_str("[doc](Agents/@jarvis.tony/topics/rust.fb38eb5891dde5f0.md)")
             .unwrap();
-        tmp.child("Agents/jarvis.tony/notes/dangle.jarvis.tony.md")
+        tmp.child("Agents/@jarvis.tony/notes/dangle.f7ab0b9bea9c6639.md")
             .write_str("[[ghost]]")
             .unwrap();
-        tmp.child("Agents/jarvis.tony/notes/plain.jarvis.tony.md")
+        tmp.child("Agents/@jarvis.tony/notes/plain.c40ab8fd4093e52e.md")
             .write_str("unrelated")
             .unwrap();
-        tmp.child("Agents/jarvis.sam/notes/smemo.jarvis.sam.md")
+        tmp.child("Agents/@jarvis.sam/notes/smemo.da1aa2222b987e45.md")
             .write_str("[[rust]]")
             .unwrap();
         tmp.child("Lang/rust.md")
@@ -1107,29 +1137,32 @@ mod tests {
     #[test]
     fn backlink_index_edge_insert_remove_lookup() {
         let mut idx = BacklinkIndex::default();
-        assert!(idx.referrers_of("Agents/topics/rust").is_empty());
+        assert!(idx.referrers_of("Agents/@/topics/rust").is_empty());
 
-        idx.add_edge("Agents/topics/rust", "Agents/notes/memo.md");
-        idx.add_edge("Agents/topics/rust", "Actions/release.md");
+        idx.add_edge("Agents/@/topics/rust", "Agents/@/notes/memo.md");
+        idx.add_edge("Agents/@/topics/rust", "Actions/release.md");
         // A duplicate insert is idempotent (a referrer lists once).
-        idx.add_edge("Agents/topics/rust", "Agents/notes/memo.md");
-        idx.add_edge("Lang/rust", "Agents/notes/memo.md");
+        idx.add_edge("Agents/@/topics/rust", "Agents/@/notes/memo.md");
+        idx.add_edge("Lang/rust", "Agents/@/notes/memo.md");
         assert_eq!(
-            idx.referrers_of("Agents/topics/rust"),
-            vec!["Actions/release.md", "Agents/notes/memo.md"]
+            idx.referrers_of("Agents/@/topics/rust"),
+            vec!["Actions/release.md", "Agents/@/notes/memo.md"]
         );
 
-        idx.remove_edge("Agents/topics/rust", "Actions/release.md");
+        idx.remove_edge("Agents/@/topics/rust", "Actions/release.md");
         assert_eq!(
-            idx.referrers_of("Agents/topics/rust"),
-            vec!["Agents/notes/memo.md"]
+            idx.referrers_of("Agents/@/topics/rust"),
+            vec!["Agents/@/notes/memo.md"]
         );
         // Removing the last referrer drops the target entry entirely.
-        idx.remove_edge("Agents/topics/rust", "Agents/notes/memo.md");
-        assert!(idx.referrers_of("Agents/topics/rust").is_empty());
+        idx.remove_edge("Agents/@/topics/rust", "Agents/@/notes/memo.md");
+        assert!(idx.referrers_of("Agents/@/topics/rust").is_empty());
         // Removing an unknown edge is a no-op.
-        idx.remove_edge("Agents/topics/rust", "Agents/notes/memo.md");
-        assert_eq!(idx.referrers_of("Lang/rust"), vec!["Agents/notes/memo.md"]);
+        idx.remove_edge("Agents/@/topics/rust", "Agents/@/notes/memo.md");
+        assert_eq!(
+            idx.referrers_of("Lang/rust"),
+            vec!["Agents/@/notes/memo.md"]
+        );
     }
 
     #[test]
@@ -1140,38 +1173,38 @@ mod tests {
         };
         let mut sb = ScopeBacklinks::new("jarvis.tony", BOTH);
         sb.apply_referrer(
-            "Agents/notes/memo.md",
-            Some(edges(&["Agents/topics/rust"], &["rust"])),
+            "Agents/@/notes/memo.md",
+            Some(edges(&["Agents/@/topics/rust"], &["rust"])),
         );
         sb.apply_referrer(
             "Actions/release.md",
-            Some(edges(&["Agents/topics/rust"], &["rust"])),
+            Some(edges(&["Agents/@/topics/rust"], &["rust"])),
         );
         assert_eq!(
-            sb.reverse.referrers_of("Agents/topics/rust"),
-            vec!["Actions/release.md", "Agents/notes/memo.md"]
+            sb.reverse.referrers_of("Agents/@/topics/rust"),
+            vec!["Actions/release.md", "Agents/@/notes/memo.md"]
         );
         assert_eq!(
             sb.by_basename["rust"].iter().cloned().collect::<Vec<_>>(),
-            vec!["Actions/release.md", "Agents/notes/memo.md"]
+            vec!["Actions/release.md", "Agents/@/notes/memo.md"]
         );
 
         // Replacement drops the old target and keeps the basename inversion.
         sb.apply_referrer(
-            "Agents/notes/memo.md",
+            "Agents/@/notes/memo.md",
             Some(edges(&["Lang/rust"], &["rust"])),
         );
         assert_eq!(
-            sb.reverse.referrers_of("Agents/topics/rust"),
+            sb.reverse.referrers_of("Agents/@/topics/rust"),
             vec!["Actions/release.md"]
         );
         assert_eq!(
             sb.reverse.referrers_of("Lang/rust"),
-            vec!["Agents/notes/memo.md"]
+            vec!["Agents/@/notes/memo.md"]
         );
 
         // Removal cleans up both maps; emptied basename entries disappear.
-        sb.apply_referrer("Agents/notes/memo.md", None);
+        sb.apply_referrer("Agents/@/notes/memo.md", None);
         assert!(sb.reverse.referrers_of("Lang/rust").is_empty());
         assert_eq!(
             sb.by_basename["rust"].iter().cloned().collect::<Vec<_>>(),
@@ -1212,65 +1245,63 @@ mod tests {
 
     #[test]
     fn compute_out_edges_matches_references_to_on_every_link_form() {
-        let tmp = TempDir::new().unwrap();
+        let tmp = fixture_vault();
         let r = test_resolver(tmp.path());
         let idx = bare_index(&[
-            ("Agents/topics/rust.md", Region::InsideAgentsFolder),
+            ("Agents/@/topics/rust.md", Region::InsideAgentsFolder),
             ("Actions/release.md", Region::OutsideAgentsFolder),
         ]);
         let candidates = [
-            "Agents/topics/rust",
+            "Agents/@/topics/rust",
             "Actions/release",
             "Lang/rust",
-            "Agents/topics/other",
+            "Agents/@/topics/other",
         ];
         for content in [
-            "see [[rust.jarvis.tony]]",
+            "see [[rust.fb38eb5891dde5f0]]",
             "see [[rust]]",
-            "see [[rust.jarvis.tony|the Rust note]] and [[rust.jarvis.tony#install]]",
-            "embed ![[rust.jarvis.tony]]",
-            "[doc](Agents/jarvis.tony/topics/rust.jarvis.tony.md)",
+            "see [[rust.fb38eb5891dde5f0|the Rust note]] and [[rust.fb38eb5891dde5f0#install]]",
+            "embed ![[rust.fb38eb5891dde5f0]]",
+            "[doc](Agents/@jarvis.tony/topics/rust.fb38eb5891dde5f0.md)",
             "shared markdown [r](Actions/release.md)",
             "[[rust.md]] and ![[rust.md#install]] and [[rust.md|alias]]",
             // A frontmatter-style property line: the byte scan finds links
             // anywhere in the file, properties included.
-            "---\nrelated: \"[[rust.jarvis.tony]]\"\n---\nno body links",
+            "---\nrelated: \"[[rust.fb38eb5891dde5f0]]\"\n---\nno body links",
             "no links here",
             "[[ghost]] and [g](ghost.md)",
         ] {
             assert_edges_match(content, &idx, &r, "jarvis.tony", &candidates);
         }
         assert!(
-            compute_out_edges("see [[rust.jarvis.tony]]", "jarvis.tony", &r, &idx)
-                .contains("Agents/topics/rust")
+            compute_out_edges("see [[rust.fb38eb5891dde5f0]]", "jarvis.tony", &r, &idx)
+                .contains("Agents/@/topics/rust")
         );
         assert!(compute_out_edges("no links here", "jarvis.tony", &r, &idx).is_empty());
     }
 
     #[test]
-    fn compute_out_edges_follows_forward_tie_break() {
+    fn stored_bare_names_stay_in_the_personal_vault() {
         let tmp = TempDir::new().unwrap();
         let r = test_resolver(tmp.path());
         let idx = bare_index(&[
-            ("Agents/topics/rust.md", Region::InsideAgentsFolder),
+            ("Agents/@/topics/rust.md", Region::InsideAgentsFolder),
             ("Lang/rust.md", Region::OutsideAgentsFolder),
         ]);
-        // `[[rust]]` forward-resolves own-scope; it is an out-edge only for
-        // that entry.
         let edges = compute_out_edges("[[rust]]", "jarvis.tony", &r, &idx);
-        assert!(edges.contains("Agents/topics/rust"));
-        assert!(!edges.contains("Lang/rust"));
+        assert!(!edges.contains("Agents/@/topics/rust"));
+        assert!(edges.contains("Lang/rust"));
         // A qualified link selects the shared entry.
         let edges = compute_out_edges("[[Lang/rust]]", "jarvis.tony", &r, &idx);
         assert!(edges.contains("Lang/rust"));
-        assert!(!edges.contains("Agents/topics/rust"));
+        assert!(!edges.contains("Agents/@/topics/rust"));
     }
 
     #[test]
     fn compute_out_edges_dangling_produces_nothing_but_keys_the_basename() {
         let tmp = TempDir::new().unwrap();
         let r = test_resolver(tmp.path());
-        let idx = bare_index(&[("Agents/topics/rust.md", Region::InsideAgentsFolder)]);
+        let idx = bare_index(&[("Agents/@/topics/rust.md", Region::InsideAgentsFolder)]);
         assert!(
             compute_out_edges("[[ghost]] and [g](ghost.md)", "jarvis.tony", &r, &idx).is_empty()
         );
@@ -1339,7 +1370,7 @@ mod tests {
                         .to_string()
                 })
                 .collect();
-            targets.push("Agents/topics/missing".to_string());
+            targets.push("Agents/@/topics/missing".to_string());
             for target in targets {
                 assert_eq!(
                     engine.backlinks(scope, &target),
@@ -1351,23 +1382,19 @@ mod tests {
 
         // The spec scenarios, explicitly.
         assert_eq!(
-            engine.backlinks("jarvis.tony", "Agents/topics/rust"),
-            vec![
-                "Actions/release.md",
-                "Agents/notes/md.md",
-                "Agents/notes/memo.md"
-            ]
+            engine.backlinks("jarvis.tony", "Agents/@/topics/rust"),
+            vec!["Agents/@/notes/md.md", "Agents/@/notes/memo.md"]
         );
         // Under sam (no own-scope rust) the shared referrer resolves to
         // Lang/rust instead.
         assert_eq!(
             engine.backlinks("jarvis.sam", "Lang/rust"),
-            vec!["Actions/release.md", "Agents/notes/smemo.md"]
+            vec!["Actions/release.md", "Agents/@/notes/smemo.md"]
         );
         // Dangling links contribute nothing.
         assert!(
             engine
-                .backlinks("jarvis.tony", "Agents/notes/ghost")
+                .backlinks("jarvis.tony", "Agents/@/notes/ghost")
                 .is_empty()
         );
     }
@@ -1386,8 +1413,10 @@ mod tests {
         // The first backlink query is served from the index: no note content
         // is read again, and the result is the full referrer set.
         assert_eq!(
-            engine.backlinks("jarvis.tony", "Agents/topics/rust").len(),
-            3
+            engine
+                .backlinks("jarvis.tony", "Agents/@/topics/rust")
+                .len(),
+            2
         );
         assert_eq!(engine.ingested_count(), 10);
         assert_eq!(engine.backlinks("jarvis.sam", "Lang/rust").len(), 2);
@@ -1399,18 +1428,18 @@ mod tests {
     }
 
     #[test]
-    fn single_tenant_build_serves_empty_scope_queries() {
+    fn one_scope_build_serves_private_queries() {
         let tmp = TempDir::new().unwrap();
-        tmp.child("Agents/topics/rust.md")
+        tmp.child("Agents/@bot/topics/rust.fb38eb5891dde5f0.md")
             .write_str("the rust note")
             .unwrap();
-        tmp.child("Agents/notes/memo.md")
-            .write_str("see [[rust]]")
+        tmp.child("Agents/@bot/notes/memo.1234567890abcdef.md")
+            .write_str("see [[rust.fb38eb5891dde5f0]]")
             .unwrap();
         let resolver = PathResolver::new(
             tmp.path().canonicalize().unwrap(),
             camino::Utf8PathBuf::from("Agents"),
-            Scheme::parse("").unwrap(),
+            Scheme::parse("<agent>").unwrap(),
         );
         let storage = Arc::new({
             let locks = std::sync::Arc::new(
@@ -1433,8 +1462,8 @@ mod tests {
         let engine = BacklinkEngine::new(storage, BOTH.to_vec(), &config);
         engine.warm();
         assert_eq!(
-            engine.backlinks("", "Agents/topics/rust"),
-            vec!["Agents/notes/memo.md"]
+            engine.backlinks("bot", "Agents/@/topics/rust"),
+            vec!["Agents/@/notes/memo.md"]
         );
     }
 
@@ -1449,23 +1478,20 @@ mod tests {
 
         // A new own-scope note linking the existing target, notified
         // synchronously (as the toolbox does on every write path).
-        tmp.child("Agents/jarvis.tony/notes/fresh.jarvis.tony.md")
-            .write_str("see [[rust.jarvis.tony]]")
+        tmp.child("Agents/@jarvis.tony/notes/fresh.8aafa9abafc050c2.md")
+            .write_str("see [[rust.fb38eb5891dde5f0]]")
             .unwrap();
         let resolver = test_resolver(tmp.path());
-        let vpath = VirtualPath::new("Agents/notes/fresh.md").unwrap();
+        let vpath = VirtualPath::new("Agents/@/notes/fresh.md").unwrap();
         let physical = resolver.resolve("jarvis.tony", &vpath).unwrap();
         engine.on_write("jarvis.tony", Region::InsideAgentsFolder, &physical);
 
-        let backlinks = engine.backlinks("jarvis.tony", "Agents/topics/rust");
-        assert!(backlinks.contains(&"Agents/notes/fresh.md".to_string()));
-        // Only the one new note was read; no reconcile ran (frozen freshness).
         assert_eq!(engine.ingested_count(), after_build + 1);
+        let backlinks = engine.backlinks("jarvis.tony", "Agents/@/topics/rust");
+        assert!(backlinks.contains(&"Agents/@/notes/fresh.md".to_string()));
     }
 
-    /// The shift-aware maintenance: creating or deleting a note re-points other
-    /// notes' existing links (own-scope-preferred tie-break and dangling-link
-    /// activation), without any reconcile.
+    /// Only a qualified pending link follows a managed note when it appears.
     #[test]
     fn membership_shift_repoints_existing_links() {
         let tmp = TempDir::new().unwrap();
@@ -1473,50 +1499,46 @@ mod tests {
             .write_str("tracks [[rust]]")
             .unwrap();
         tmp.child("Lang/rust.md").write_str("shared rust").unwrap();
-        tmp.child("Agents/jarvis.tony/notes/memo.jarvis.tony.md")
-            .write_str("see [[rust]]")
+        tmp.child("Agents/@jarvis.tony/notes/memo.8dcec29384d554a8.md")
+            .write_str("see [[Agents/@/topics/rust]]")
             .unwrap();
         let engine = engine_over(&tmp, Duration::from_secs(3600), 256);
         engine.warm();
-        // With no own-scope rust, both `[[rust]]` links resolve to the shared
-        // note.
+
         assert_eq!(
             engine.backlinks("jarvis.tony", "Lang/rust"),
-            vec!["Actions/release.md", "Agents/notes/memo.md"]
+            vec!["Actions/release.md"]
         );
 
-        // Creating the own-scope rust re-points the scoped memo (own-scope
-        // preferred); the shared referrer may not link into a scope, so it stays.
-        tmp.child("Agents/jarvis.tony/topics/rust.jarvis.tony.md")
+        tmp.child("Agents/@jarvis.tony/topics/rust.fb38eb5891dde5f0.md")
             .write_str("own rust")
             .unwrap();
         let resolver = test_resolver(tmp.path());
         let physical = resolver
             .resolve(
                 "jarvis.tony",
-                &VirtualPath::new("Agents/topics/rust.md").unwrap(),
+                &VirtualPath::new("Agents/@/topics/rust.md").unwrap(),
             )
             .unwrap();
         engine.on_write("jarvis.tony", Region::InsideAgentsFolder, &physical);
         assert_eq!(
-            engine.backlinks("jarvis.tony", "Agents/topics/rust"),
-            vec!["Agents/notes/memo.md"]
+            engine.backlinks("jarvis.tony", "Agents/@/topics/rust"),
+            vec!["Agents/@/notes/memo.md"]
         );
         assert_eq!(
             engine.backlinks("jarvis.tony", "Lang/rust"),
             vec!["Actions/release.md"]
         );
 
-        // Deleting it shifts resolution back to the shared note.
         std::fs::remove_file(physical.as_path()).unwrap();
         engine.on_delete("jarvis.tony", Region::InsideAgentsFolder, &physical);
         assert_eq!(
             engine.backlinks("jarvis.tony", "Lang/rust"),
-            vec!["Actions/release.md", "Agents/notes/memo.md"]
+            vec!["Actions/release.md"]
         );
         assert!(
             engine
-                .backlinks("jarvis.tony", "Agents/topics/rust")
+                .backlinks("jarvis.tony", "Agents/@/topics/rust")
                 .is_empty()
         );
     }
@@ -1530,7 +1552,7 @@ mod tests {
         engine.warm();
         // Rewrite the shared note to link sam's own note and Lang/rust.
         tmp.child("Actions/release.md")
-            .write_str("tracks [[smemo.jarvis.sam]] and [[Lang/rust]]")
+            .write_str("tracks [[smemo.da1aa2222b987e45]] and [[Lang/rust]]")
             .unwrap();
         let resolver = test_resolver(tmp.path());
         let physical = resolver
@@ -1538,20 +1560,21 @@ mod tests {
             .unwrap();
         engine.on_write("jarvis.sam", Region::OutsideAgentsFolder, &physical);
 
-        assert_eq!(
-            engine.backlinks("jarvis.sam", "Agents/notes/smemo"),
-            vec!["Actions/release.md"]
+        assert!(
+            engine
+                .backlinks("jarvis.sam", "Agents/@/notes/smemo")
+                .is_empty()
         );
         // Under sam, Lang/rust keeps its existing own referrer too.
         assert_eq!(
             engine.backlinks("jarvis.sam", "Lang/rust"),
-            vec!["Actions/release.md", "Agents/notes/smemo.md"]
+            vec!["Actions/release.md", "Agents/@/notes/smemo.md"]
         );
-        // Under tony, `[[smemo.jarvis.sam]]` is not sam's note: it dangles (the
+        // Under tony, `[[smemo.da1aa2222b987e45]]` is not sam's note: it dangles (the
         // suffix does not match tony's scope), so only the Lang/rust edge lands.
         assert_eq!(
             engine.backlinks("jarvis.tony", "Lang/rust"),
-            vec!["Actions/release.md", "Agents/notes/memo.md"]
+            vec!["Actions/release.md", "Agents/@/notes/memo.md"]
         );
     }
 
@@ -1564,13 +1587,13 @@ mod tests {
         assert!(
             !engine
                 .backlinks("jarvis.tony", "Lang/rust")
-                .contains(&"Agents/notes/plain.md".to_string())
+                .contains(&"Agents/@/notes/plain.md".to_string())
         );
 
         // An external edit adds a link (as Obsidian would).
         let edited = tmp
             .path()
-            .join("Agents/jarvis.tony/notes/plain.jarvis.tony.md");
+            .join("Agents/@jarvis.tony/notes/plain.c40ab8fd4093e52e.md");
         std::fs::write(&edited, "now links [[Lang/rust]]").unwrap();
         set_mtime(&edited, 9_000);
 
@@ -1580,8 +1603,8 @@ mod tests {
             engine.backlinks("jarvis.tony", "Lang/rust"),
             vec![
                 "Actions/release.md",
-                "Agents/notes/memo.md",
-                "Agents/notes/plain.md"
+                "Agents/@/notes/memo.md",
+                "Agents/@/notes/plain.md"
             ]
         );
     }
@@ -1592,18 +1615,20 @@ mod tests {
         let engine = engine_over(&tmp, Duration::ZERO, 256);
         engine.warm();
         assert_eq!(
-            engine.backlinks("jarvis.tony", "Agents/topics/rust").len(),
-            3
+            engine
+                .backlinks("jarvis.tony", "Agents/@/topics/rust")
+                .len(),
+            2
         );
 
         std::fs::remove_file(
             tmp.path()
-                .join("Agents/jarvis.tony/notes/memo.jarvis.tony.md"),
+                .join("Agents/@jarvis.tony/notes/memo.8dcec29384d554a8.md"),
         )
         .unwrap();
         assert_eq!(
-            engine.backlinks("jarvis.tony", "Agents/topics/rust"),
-            vec!["Actions/release.md", "Agents/notes/md.md"]
+            engine.backlinks("jarvis.tony", "Agents/@/topics/rust"),
+            vec!["Agents/@/notes/md.md"]
         );
         // And the memo's edge to Lang/rust is gone too.
         assert_eq!(
@@ -1615,9 +1640,9 @@ mod tests {
     /// An external membership change shifts resolution the same way a
     /// server-side one does, within the reconcile window.
     #[test]
-    fn external_membership_change_shifts_resolution_on_reconcile() {
+    fn external_creation_does_not_capture_personal_links() {
         let tmp = TempDir::new().unwrap();
-        tmp.child("Agents/jarvis.tony/notes/memo.jarvis.tony.md")
+        tmp.child("Agents/@jarvis.tony/notes/memo.8dcec29384d554a8.md")
             .write_str("tracks [[rust]]")
             .unwrap();
         tmp.child("Lang/rust.md").write_str("shared rust").unwrap();
@@ -1625,19 +1650,21 @@ mod tests {
         engine.warm();
         assert_eq!(
             engine.backlinks("jarvis.tony", "Lang/rust"),
-            vec!["Agents/notes/memo.md"]
+            vec!["Agents/@/notes/memo.md"]
         );
 
-        // Obsidian creates the own-scope note: the scoped referrer's link
-        // re-points to it on the next query's reconcile.
-        tmp.child("Agents/jarvis.tony/topics/rust.jarvis.tony.md")
+        tmp.child("Agents/@jarvis.tony/topics/rust.fb38eb5891dde5f0.md")
             .write_str("own rust")
             .unwrap();
-        assert_eq!(
-            engine.backlinks("jarvis.tony", "Agents/topics/rust"),
-            vec!["Agents/notes/memo.md"]
+        assert!(
+            engine
+                .backlinks("jarvis.tony", "Agents/@/topics/rust")
+                .is_empty()
         );
-        assert!(engine.backlinks("jarvis.tony", "Lang/rust").is_empty());
+        assert_eq!(
+            engine.backlinks("jarvis.tony", "Lang/rust"),
+            vec!["Agents/@/notes/memo.md"]
+        );
     }
 
     /// A watcher event must reach every scope index, not just the one the next
@@ -1649,27 +1676,29 @@ mod tests {
         engine.warm();
         assert!(
             engine
-                .backlinks("jarvis.sam", "Agents/notes/smemo")
+                .backlinks("jarvis.sam", "Agents/@/notes/smemo")
                 .is_empty()
         );
 
-        let note = tmp.path().join("Agents/jarvis.sam/notes/new.jarvis.sam.md");
-        std::fs::write(&note, "see [[smemo]]").unwrap();
+        let note = tmp
+            .path()
+            .join("Agents/@jarvis.sam/notes/new.dc89e6e0d3578386.md");
+        std::fs::write(&note, "see [[smemo.da1aa2222b987e45]]").unwrap();
         engine.mark_dirty();
-        engine.backlinks("jarvis.tony", "Agents/topics/rust");
+        engine.backlinks("jarvis.tony", "Agents/@/topics/rust");
         assert_eq!(
-            engine.backlinks("jarvis.sam", "Agents/notes/smemo"),
-            vec!["Agents/notes/new.md"]
+            engine.backlinks("jarvis.sam", "Agents/@/notes/smemo"),
+            vec!["Agents/@/notes/new.md"]
         );
     }
 
     #[test]
     fn watcher_marks_the_engine_dirty_for_the_next_query() {
         let tmp = TempDir::new().unwrap();
-        tmp.child("Agents/jarvis.tony/topics/rust.jarvis.tony.md")
+        tmp.child("Agents/@jarvis.tony/topics/rust.fb38eb5891dde5f0.md")
             .write_str("rust")
             .unwrap();
-        tmp.child("Agents/jarvis.tony/notes/watcher.jarvis.tony.md")
+        tmp.child("Agents/@jarvis.tony/notes/watcher.33c96b2ae7d41910.md")
             .write_str("no links yet")
             .unwrap();
         // Long freshness: only the watcher's dirty flag can force a reconcile.
@@ -1678,23 +1707,23 @@ mod tests {
         engine.warm();
         assert!(
             engine
-                .backlinks("jarvis.tony", "Agents/topics/rust")
+                .backlinks("jarvis.tony", "Agents/@/topics/rust")
                 .is_empty()
         );
 
         // An external edit (as Obsidian would) adds a link.
         std::fs::write(
             tmp.path()
-                .join("Agents/jarvis.tony/notes/watcher.jarvis.tony.md"),
-            "now links [[rust.jarvis.tony]]",
+                .join("Agents/@jarvis.tony/notes/watcher.33c96b2ae7d41910.md"),
+            "now links [[rust.fb38eb5891dde5f0]]",
         )
         .unwrap();
 
         // The watcher fires asynchronously; poll within the reconcile window.
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let got = engine.backlinks("jarvis.tony", "Agents/topics/rust");
-            if got == vec!["Agents/notes/watcher.md".to_string()] {
+            let got = engine.backlinks("jarvis.tony", "Agents/@/topics/rust");
+            if got == vec!["Agents/@/notes/watcher.md".to_string()] {
                 break;
             }
             assert!(
@@ -1714,11 +1743,11 @@ mod tests {
         const MAX_RESIDENT: usize = 2;
         for s in 0..SCOPES {
             let scope = format!("jarvis.user{s}");
-            tmp.child(format!("Agents/{scope}/topics/target.{scope}.md"))
+            tmp.child(format!("Agents/@{scope}/topics/target.0{s:015x}.md"))
                 .write_str("the target")
                 .unwrap();
-            tmp.child(format!("Agents/{scope}/notes/ref.{scope}.md"))
-                .write_str(&format!("links [[target.{scope}]]"))
+            tmp.child(format!("Agents/@{scope}/notes/ref.1{s:015x}.md"))
+                .write_str(&format!("links [[target.0{s:015x}]]"))
                 .unwrap();
         }
         let engine = engine_over(&tmp, Duration::from_secs(3600), MAX_RESIDENT);
@@ -1727,8 +1756,8 @@ mod tests {
         for s in 0..SCOPES {
             let scope = format!("jarvis.user{s}");
             assert_eq!(
-                engine.backlinks(&scope, "Agents/topics/target"),
-                vec!["Agents/notes/ref.md".to_string()],
+                engine.backlinks(&scope, "Agents/@/topics/target"),
+                vec!["Agents/@/notes/ref.md".to_string()],
                 "scope {scope} must see exactly its own referrer"
             );
             assert!(
@@ -1823,7 +1852,7 @@ mod tests {
         let cold = persisted_engine(vault.path(), Some(index.path()), 256, "<agent>.<user>");
         cold.warm();
         assert_eq!(cold.ingested_count(), 10, "the cold build reads every note");
-        let before = cold.backlinks("jarvis.tony", "Agents/topics/rust");
+        let before = cold.backlinks("jarvis.tony", "Agents/@/topics/rust");
         drop(cold);
 
         let warm = persisted_engine(vault.path(), Some(index.path()), 256, "<agent>.<user>");
@@ -1833,12 +1862,12 @@ mod tests {
             0,
             "a restart over an unchanged vault must not re-read any note"
         );
-        let after = warm.backlinks("jarvis.tony", "Agents/topics/rust");
+        let after = warm.backlinks("jarvis.tony", "Agents/@/topics/rust");
         assert_eq!(before, after);
-        assert_eq!(after.len(), 3);
+        assert_eq!(after.len(), 2);
         // Cross-scope isolation survives persistence.
         assert!(
-            warm.backlinks("jarvis.tony", "Agents/notes/smemo")
+            warm.backlinks("jarvis.tony", "Agents/@/notes/smemo")
                 .is_empty()
         );
     }
@@ -1851,16 +1880,14 @@ mod tests {
     fn restart_reuses_a_snapshot_that_includes_channels() {
         let vault = fixture_vault();
         vault
-            .child("Channels/team/plan.md")
+            .child("Agents/team/plan.0123456789abcdef.md")
             .write_str("see [[Lang/rust]]")
             .unwrap();
         let index = TempDir::new().unwrap();
         let engine = || {
             let scheme = Scheme::parse("<agent>.<user>").unwrap();
             let channels = crate::channels::ChannelSet::parse(
-                r#"{"channels":[{"path":"Channels/team","read":[{"agent":"jarvis","user":"tony"}]}]}"#,
-                "Channels",
-                &scheme,
+                r#"{"channels":[{"path":"Agents/team","read":[{"agent":"jarvis","user":"tony"}]}]}"#, &scheme,
                 camino::Utf8Path::new("Agents"),
             )
             .unwrap();
@@ -1900,7 +1927,7 @@ mod tests {
         let cold = engine();
         cold.warm();
         let before = cold.backlinks_in("jarvis.tony", &tony, "Lang/rust");
-        assert!(before.contains(&"Channels/team/plan.md".to_string()));
+        assert!(before.contains(&"Agents/team/plan.md".to_string()));
         drop(cold);
 
         let warm = engine();
@@ -1918,33 +1945,33 @@ mod tests {
     /// next start, and only that.
     #[cfg(feature = "recall-tantivy")]
     #[test]
-    fn changes_made_while_down_are_reconciled_and_nothing_else_is_reread() {
+    fn membership_changes_while_down_revalidate_links() {
         let vault = fixture_vault();
         let index = TempDir::new().unwrap();
 
         let cold = persisted_engine(vault.path(), Some(index.path()), 256, "<agent>.<user>");
         cold.warm();
         assert!(
-            cold.backlinks("jarvis.tony", "Agents/notes/memo")
+            cold.backlinks("jarvis.tony", "Agents/@/notes/memo")
                 .is_empty()
         );
         drop(cold);
 
         // While "down": one note added (linking memo), one edited, one deleted.
         vault
-            .child("Agents/jarvis.tony/topics/traits.jarvis.tony.md")
-            .write_str("Traits describe shared behaviour, see [[memo.jarvis.tony]].")
+            .child("Agents/@jarvis.tony/topics/traits.383d24a2011d14ac.md")
+            .write_str("Traits describe shared behaviour, see [[memo.8dcec29384d554a8]].")
             .unwrap();
         let edited = vault
             .path()
-            .join("Agents/jarvis.tony/topics/rust.jarvis.tony.md");
+            .join("Agents/@jarvis.tony/topics/rust.fb38eb5891dde5f0.md");
         std::fs::write(&edited, "The borrow checker now also mentions lifetimes.").unwrap();
         // An explicit mtime so the change is visible even on a coarse clock.
         set_mtime(&edited, 9_000);
         std::fs::remove_file(
             vault
                 .path()
-                .join("Agents/jarvis.tony/notes/md.jarvis.tony.md"),
+                .join("Agents/@jarvis.tony/notes/md.4627206139274686.md"),
         )
         .unwrap();
 
@@ -1952,19 +1979,19 @@ mod tests {
         warm.warm();
         assert_eq!(
             warm.ingested_count(),
-            2,
-            "only the added and the edited note should be read"
+            10,
+            "a changed ID map requires rechecking stored links"
         );
 
         // The addition is visible...
         assert_eq!(
-            warm.backlinks("jarvis.tony", "Agents/notes/memo"),
-            vec!["Agents/topics/traits.md"]
+            warm.backlinks("jarvis.tony", "Agents/@/notes/memo"),
+            vec!["Agents/@/topics/traits.md"]
         );
         // ...and the deleted referrer is gone.
-        let rust = warm.backlinks("jarvis.tony", "Agents/topics/rust");
-        assert!(!rust.contains(&"Agents/notes/md.md".to_string()));
-        assert_eq!(rust, vec!["Actions/release.md", "Agents/notes/memo.md"]);
+        let rust = warm.backlinks("jarvis.tony", "Agents/@/topics/rust");
+        assert!(!rust.contains(&"Agents/@/notes/md.md".to_string()));
+        assert_eq!(rust, vec!["Agents/@/notes/memo.md"]);
     }
 
     /// A damaged snapshot is discarded rather than trusted or fatal.
@@ -1976,7 +2003,7 @@ mod tests {
 
         let cold = persisted_engine(vault.path(), Some(index.path()), 256, "<agent>.<user>");
         cold.warm();
-        let before = cold.backlinks("jarvis.tony", "Agents/topics/rust");
+        let before = cold.backlinks("jarvis.tony", "Agents/@/topics/rust");
         drop(cold);
 
         // Overwrite every snapshot with garbage.
@@ -1996,7 +2023,10 @@ mod tests {
             10,
             "a corrupted index must be rebuilt from the vault in full"
         );
-        assert_eq!(warm.backlinks("jarvis.tony", "Agents/topics/rust"), before);
+        assert_eq!(
+            warm.backlinks("jarvis.tony", "Agents/@/topics/rust"),
+            before
+        );
         // Every rebuilt directory is still claimed by its own scope.
         let markers = walk_files(index.path())
             .into_iter()
@@ -2022,7 +2052,7 @@ mod tests {
 
         // A different scheme shapes the indexed view, so the fingerprint
         // changes and the stale directory is pruned.
-        let second = persisted_engine(vault.path(), Some(index.path()), 256, "<agent>");
+        let second = persisted_engine(vault.path(), Some(index.path()), 256, "<agent>.<person>");
         second.warm();
         let after = fingerprint_dirs(index.path());
         assert_eq!(
@@ -2037,8 +2067,8 @@ mod tests {
         );
         assert!(
             second
-                .backlinks("jarvis.tony", "Agents/topics/rust")
-                .contains(&"Agents/notes/memo.md".to_string()),
+                .backlinks("jarvis.tony", "Agents/@/topics/rust")
+                .contains(&"Agents/@/notes/memo.md".to_string()),
             "results must be correct under the new fingerprint"
         );
     }
@@ -2057,8 +2087,8 @@ mod tests {
         assert_eq!(after_build, 10);
 
         for _ in 0..3 {
-            let tony = engine.backlinks("jarvis.tony", "Agents/topics/rust");
-            assert_eq!(tony.len(), 3, "tony's edges survive the round trip");
+            let tony = engine.backlinks("jarvis.tony", "Agents/@/topics/rust");
+            assert_eq!(tony.len(), 2, "tony's edges survive the round trip");
             let sam = engine.backlinks("jarvis.sam", "Lang/rust");
             assert_eq!(sam.len(), 2, "sam's edges survive the round trip");
             assert!(engine.resident_scope_count() <= 1);
@@ -2081,8 +2111,10 @@ mod tests {
         let engine = engine_over(&vault, Duration::from_secs(3600), 256);
         engine.warm();
         assert_eq!(
-            engine.backlinks("jarvis.tony", "Agents/topics/rust").len(),
-            3
+            engine
+                .backlinks("jarvis.tony", "Agents/@/topics/rust")
+                .len(),
+            2
         );
         assert!(
             walk_files(scratch.path()).is_empty(),

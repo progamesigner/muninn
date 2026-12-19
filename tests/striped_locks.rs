@@ -37,7 +37,7 @@ fn storage(base: &Path, stripes: usize) -> Storage {
     std::fs::create_dir_all(&root).unwrap();
     let resolver = PathResolver::new(
         root,
-        Utf8PathBuf::from("Agents"),
+        Utf8PathBuf::from("Managed"),
         Scheme::parse("").unwrap(),
     );
     let locks = Arc::new(WriteLocks::new(&base.join("locks"), stripes).unwrap());
@@ -447,7 +447,7 @@ fn directory_aliases_and_rendered_scopes_use_the_actual_vault_relative_key() {
     let locks = Arc::new(WriteLocks::new(&tmp.path().join("locks"), 257).unwrap());
     let resolver = PathResolver::new(
         root.clone(),
-        Utf8PathBuf::from("Agents"),
+        Utf8PathBuf::from("Managed"),
         Scheme::parse("").unwrap(),
     );
     let storage = Storage::new(resolver, true, false, &[], locks.clone());
@@ -472,11 +472,23 @@ fn directory_aliases_and_rendered_scopes_use_the_actual_vault_relative_key() {
         Utf8PathBuf::from("Agents"),
         Scheme::parse("<agent>.<user>").unwrap(),
     );
-    let storage = Storage::new(resolver, true, false, &[], locks);
+    let storage = Storage::new(resolver, true, false, &[], locks.clone());
     let target = storage
         .resolver()
-        .resolve("jarvis.tony", &VirtualPath::new("Agents/n.md").unwrap())
+        .resolve("jarvis.tony", &VirtualPath::new("Agents/@/n.md").unwrap())
         .unwrap();
     storage.write_atomic(&target, "scoped").unwrap();
-    assert!(tmp.path().join("locks/stripe-00157.lock").exists());
+    let id = locks.stripe(
+        target
+            .as_path()
+            .strip_prefix(tmp.path().join("vault"))
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    );
+    assert!(
+        tmp.path()
+            .join(format!("locks/stripe-{id:05}.lock"))
+            .exists()
+    );
 }

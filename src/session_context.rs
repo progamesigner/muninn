@@ -40,8 +40,7 @@ pub const FOUNDATIONAL: &[(&str, &str)] = &[
     ("memory", "MEMORY.md"),
 ];
 
-/// The per-scope full-context template filename, resolved through the scope
-/// suffix mechanism inside the agents folder.
+/// Full-context template inside the private channel.
 const PER_SCOPE_CONTEXT_FILE: &str = "AGENT_SESSION_CONTEXT.md";
 /// The per-scope lean-bootstrap template filename.
 const PER_SCOPE_BOOTSTRAP_FILE: &str = "AGENT_SESSION_BOOTSTRAP.md";
@@ -102,7 +101,7 @@ const DEFAULT_BOOTSTRAP: &str = "\
 const DEFAULT_LAYOUT: &str = "\
 # Memory Layout
 
-Paths in generic tools start from the vault root: use `{{agents_prefix}}...` for your own notes (e.g. `{{agents_prefix}}topics/rust.md`); paths outside `{{agents_dir}}` are shared and usually read-only. `path_prefix` accepts either form.
+Paths in generic tools start from the vault root: use `{{agents_prefix}}...` for your own notes (e.g. `{{agents_prefix}}topics/rust.md`); use the listed paths for shared channels. `path_prefix` accepts either form.
 
 ## Root files (fixed whitelist; no other root files allowed)
 
@@ -121,9 +120,9 @@ Root core files support `read_memory_note`, `write_memory_note`, `edit_memory_no
 ## Subfolders and links
 
 - Place all other notes in subfolders under `{{agents_dir}}`. Only `{{agents_prefix}}diary/<YYYY-MM-DD>.md` is server-managed: use `append_diary_entry` to add timestamped entries.
-- Link notes with the shortest unambiguous `[[name]]` (or `[[dir/name]]` on collision), matching names returned by reads.
+- Link notes with the shortest unambiguous `[[name]]` (or `[[dir/name]]` on collision), within a channel. Use full virtual paths across channels and prefix personal vault paths with /.
 - Use `rename_memory_note` to move notes so incoming links are rewritten automatically.
-- A link may only point at a note that every reader of the linking note can read: shared notes outside `{{agents_dir}}` link only to shared notes, and channel notes link only within their channel or to shared notes.
+- A link may only point at a note that every reader of the linking note can read: shared notes outside `{{agents_dir}}` link only to shared notes, and cross-channel links require every source reader to have target access.
 {{channels}}";
 
 /// The rendered session-context plus the foundational files that were absent.
@@ -148,8 +147,7 @@ pub fn render_session_context(
     let resolver = storage.resolver();
     let rendered_scope =
         resolver
-            .scheme()
-            .render(scope)
+            .render_scope(scope)
             .map_err(|e| MuninnError::InvalidArgument {
                 message: e.to_string(),
             })?;
@@ -163,13 +161,7 @@ pub fn render_session_context(
         let key = format!("files.{leaf}");
         match storage.read(&physical) {
             Ok(content) => {
-                // Strip the caller's own suffix from any `[[wikilinks]]` so the
-                // rendered core files (e.g. a MEMORY.md index) show clean names.
-                let content = if resolver.scheme().is_empty() {
-                    content
-                } else {
-                    crate::wikilink::strip_links(&content, &rendered_scope, resolver)
-                };
+                let content = crate::wikilink::strip_links(&content, &rendered_scope, resolver);
                 context.insert(key, content);
             }
             Err(MuninnError::NotFound { .. }) => {
@@ -242,8 +234,7 @@ pub fn render_layout(
     let resolver = storage.resolver();
     let rendered_scope =
         resolver
-            .scheme()
-            .render(scope)
+            .render_scope(scope)
             .map_err(|e| MuninnError::InvalidArgument {
                 message: e.to_string(),
             })?;
@@ -296,7 +287,7 @@ fn resolve_template_source(
     global_template_file: &Path,
     default_template: &str,
 ) -> Result<String, MuninnError> {
-    // (1) per-scope file, via the scope suffix mechanism inside the agents folder.
+    // (1) per-scope file, inside the private channel.
     let vpath = agents_vpath(storage, per_scope_file)?;
     let physical = storage.resolver().resolve(rendered_scope, &vpath)?;
     match storage.read(&physical) {
@@ -316,17 +307,8 @@ fn resolve_template_source(
     Ok(default_template.to_string())
 }
 
-/// The clean virtual path of a conventional file relative to the agents folder
-/// (e.g. `Agents/PERSONA.md`, or `PERSONA.md` when the agents folder is the
-/// vault root).
 fn agents_vpath(storage: &Storage, relative: &str) -> Result<VirtualPath, MuninnError> {
-    let agents = storage.resolver().agents_dir();
-    let full = if agents.as_str().is_empty() {
-        relative.to_string()
-    } else {
-        format!("{agents}/{relative}")
-    };
-    VirtualPath::new(&full)
+    VirtualPath::new(storage.resolver().private_dir().join(relative).as_str())
 }
 
 /// Join the active scope into a deterministic `key=value, …` string, or `None`
@@ -345,15 +327,9 @@ fn scope_keys_csv(scope: &BTreeMap<String, String>) -> Option<String> {
     )
 }
 
-/// Build `(agents_dir, agents_prefix)` template values: `("Agents", "Agents/")`
-/// for a subfolder or `(".", "")` when the vault root is the agents folder.
 fn agents_dir_vars(storage: &Storage) -> (String, String) {
-    let raw = storage.resolver().agents_dir().as_str();
-    if raw.is_empty() {
-        (".".to_string(), String::new())
-    } else {
-        (raw.to_string(), format!("{raw}/"))
-    }
+    let dir = storage.resolver().private_dir();
+    (dir.to_string(), format!("{dir}/"))
 }
 
 /// The `{{channels}}` layout section: the channels the scope can read, each marked
@@ -485,8 +461,12 @@ mod tests {
     fn substitutes_present_files_and_sentinels_absent() {
         let tmp = TempDir::new().unwrap();
         let storage = storage_for(&tmp, "<agent>.<user>");
-        write(&tmp, "Agents/c.a/PERSONA.c.a.md", "PERSONA-BODY");
-        write(&tmp, "Agents/c.a/RULES.c.a.md", "RULES-BODY");
+        write(
+            &tmp,
+            "Agents/@c.a/PERSONA.fe2a55f5d0b8d22f.md",
+            "PERSONA-BODY",
+        );
+        write(&tmp, "Agents/@c.a/RULES.5b67496369b1ca2d.md", "RULES-BODY");
         let global = tmp.path().join("AGENT_SESSION_CONTEXT.md");
         let sc = render_session_context(
             &storage,
@@ -548,9 +528,9 @@ mod tests {
         let s = scope(&[("agent", "c"), ("user", "a")]);
 
         // All five present → no onboarding directive, empty `missing`.
-        for (_, filename) in FOUNDATIONAL {
+        for (i, (_, filename)) in FOUNDATIONAL.iter().enumerate() {
             let stem = filename.strip_suffix(".md").unwrap();
-            write(&tmp, &format!("Agents/c.a/{stem}.c.a.md"), "BODY");
+            write(&tmp, &format!("Agents/@c.a/{stem}.{i:016x}.md"), "BODY");
         }
         for kind in [RenderKind::Context, RenderKind::Bootstrap] {
             let sc = render_session_context(&storage, &global, &s, kind).unwrap();
@@ -559,7 +539,7 @@ mod tests {
         }
 
         // Remove PERSONA → onboarding directive names it, in both kinds.
-        std::fs::remove_file(tmp.path().join("Agents/c.a/PERSONA.c.a.md")).unwrap();
+        std::fs::remove_file(tmp.path().join("Agents/@c.a/PERSONA.0000000000000000.md")).unwrap();
         for kind in [RenderKind::Context, RenderKind::Bootstrap] {
             let sc = render_session_context(&storage, &global, &s, kind).unwrap();
             assert!(sc.rendered.contains("Onboarding needed"));
@@ -576,12 +556,12 @@ mod tests {
         let storage = storage_for(&tmp, "<agent>.<user>");
         write(
             &tmp,
-            "Agents/jarvis.tony/PERSONA.jarvis.tony.md",
+            "Agents/@jarvis.tony/PERSONA.dc6384f1da920719.md",
             "PERSONA-BODY",
         );
         write(
             &tmp,
-            "Agents/jarvis.tony/RULES.jarvis.tony.md",
+            "Agents/@jarvis.tony/RULES.7fc158e595d7ab8a.md",
             "RULES-BODY",
         );
         let global = tmp.path().join("AGENT_SESSION_BOOTSTRAP.md");
@@ -685,11 +665,15 @@ mod tests {
     fn file_and_scope_namespaces_are_distinct() {
         let tmp = TempDir::new().unwrap();
         let storage = storage_for(&tmp, "<agent>.<user>");
-        write(&tmp, "Agents/c.tony/USER.c.tony.md", "USER-FILE-BODY");
+        write(
+            &tmp,
+            "Agents/@c.tony/USER.c3244da3017368aa.md",
+            "USER-FILE-BODY",
+        );
         let global = tmp.path().join("missing.md");
         write(
             &tmp,
-            "Agents/c.tony/AGENT_SESSION_CONTEXT.c.tony.md",
+            "Agents/@c.tony/AGENT_SESSION_CONTEXT.12cf45c0a73c7640.md",
             "file={{files.user}} scope={{scope.user}}",
         );
         let sc = render_session_context(
@@ -720,7 +704,7 @@ mod tests {
 
         write(
             &tmp,
-            "Agents/c.a/AGENT_SESSION_CONTEXT.c.a.md",
+            "Agents/@c.a/AGENT_SESSION_CONTEXT.45a1346dffa79ffa.md",
             "PER-SCOPE-CONTEXT",
         );
         let sc = render_session_context(&storage, &global, &s, RenderKind::Context).unwrap();
@@ -742,7 +726,7 @@ mod tests {
 
         write(
             &tmp,
-            "Agents/c.a/AGENT_SESSION_BOOTSTRAP.c.a.md",
+            "Agents/@c.a/AGENT_SESSION_BOOTSTRAP.841df882539d7ed1.md",
             "PER-SCOPE-BOOTSTRAP",
         );
         let sc = render_session_context(&storage, &global, &s, RenderKind::Bootstrap).unwrap();
@@ -766,13 +750,13 @@ mod tests {
         .unwrap();
         assert!(rendered.contains("# Memory Layout"));
         assert!(rendered.contains("fixed whitelist"));
-        assert!(rendered.contains("`Agents/USER.md`"));
+        assert!(rendered.contains("`Agents/@/USER.md`"));
         assert!(rendered.contains("<= 100 lines"));
-        assert!(rendered.contains("`Agents/MEMORY.md`"));
+        assert!(rendered.contains("`Agents/@/MEMORY.md`"));
         assert!(rendered.contains("<= 200 lines"));
-        assert!(rendered.contains("`Agents/AGENTS.md`"));
+        assert!(rendered.contains("`Agents/@/AGENTS.md`"));
         assert!(rendered.contains("rename_memory_note"));
-        assert!(rendered.contains("`Agents/topics/rust.md`"));
+        assert!(rendered.contains("`Agents/@/topics/rust.md`"));
         assert!(!rendered.contains("{{agents_dir}}"));
         assert!(!rendered.contains("{{agents_prefix}}"));
         // The internal suffix mechanism is not exposed.
@@ -789,10 +773,9 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let scheme = Scheme::parse("<agent>.<user>").unwrap();
         let channels = crate::channels::ChannelSet::parse(
-            r#"{"channels":[{"path":"Channels/team",
+            r#"{"channels":[{"path":"Agents/team",
                 "read":[{"agent":"c","user":"a"},{"agent":"d","user":"*"}],
                 "write":[{"agent":"c","user":"a"}]}]}"#,
-            "Channels",
             &scheme,
             camino::Utf8Path::new("Agents"),
         )
@@ -827,13 +810,10 @@ mod tests {
 
         let owner = layout("c", "a", true);
         assert!(owner.contains("## Channels"), "{owner}");
-        assert!(owner.contains("- `Channels/team/` (read/write)"), "{owner}");
+        assert!(owner.contains("- `Agents/team/` (read/write)"), "{owner}");
         let reader = layout("d", "x", true);
-        assert!(
-            reader.contains("- `Channels/team/` (read-only)"),
-            "{reader}"
-        );
-        assert!(layout("c", "a", false).contains("- `Channels/team/` (read-only)"));
+        assert!(reader.contains("- `Agents/team/` (read-only)"), "{reader}");
+        assert!(layout("c", "a", false).contains("- `Agents/team/` (read-only)"));
         let stranger = layout("e", "x", true);
         assert!(!stranger.contains("Channels"), "{stranger}");
         assert!(!stranger.contains("{{channels}}"));
@@ -842,7 +822,7 @@ mod tests {
     /// Custom `MUNINN_AGENTS_DIR` (including empty / vault root) substitutes into
     /// `{{agents_dir}}` and `{{agents_prefix}}` in both layout and onboarding.
     #[test]
-    fn agents_dir_placeholders_substitute_for_custom_and_root() {
+    fn agents_dir_placeholders_use_private_root() {
         let tmp = TempDir::new().unwrap();
         let global = tmp.path().join("missing.md");
         let s = scope(&[("agent", "c"), ("user", "a")]);
@@ -865,32 +845,11 @@ mod tests {
         };
         let custom_layout =
             render_layout(&custom_storage, &global, &no_conv(&tmp), &s, true).unwrap();
-        assert!(custom_layout.contains("`Memory/PERSONA.md`"));
-        assert!(custom_layout.contains("`Memory/topics/rust.md`"));
+        assert!(custom_layout.contains("`Memory/@/PERSONA.md`"));
+        assert!(custom_layout.contains("`Memory/@/topics/rust.md`"));
         let custom_ctx =
             render_session_context(&custom_storage, &global, &s, RenderKind::Context).unwrap();
-        assert!(custom_ctx.rendered.contains("`Memory/<FILE>`"));
-
-        let root_resolver = PathResolver::new(
-            tmp.path().canonicalize().unwrap(),
-            Utf8PathBuf::from(""),
-            Scheme::parse("<agent>.<user>").unwrap(),
-        );
-        let root_storage = {
-            let resolver = root_resolver;
-            let locks = std::sync::Arc::new(
-                crate::write_locks::WriteLocks::new(
-                    &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
-                    256,
-                )
-                .unwrap(),
-            );
-            Storage::new(resolver, true, false, &[], locks)
-        };
-        let root_layout = render_layout(&root_storage, &global, &no_conv(&tmp), &s, true).unwrap();
-        assert!(root_layout.contains("`PERSONA.md`"));
-        assert!(root_layout.contains("`topics/rust.md`"));
-        assert!(root_layout.contains("under `.`"));
+        assert!(custom_ctx.rendered.contains("`Memory/@/<FILE>`"));
     }
 
     /// Layout resolution: per-scope `AGENT_MEMORY_LAYOUT.md` wins over global,
@@ -911,7 +870,7 @@ mod tests {
 
         write(
             &tmp,
-            "Agents/c.a/AGENT_MEMORY_LAYOUT.c.a.md",
+            "Agents/@c.a/AGENT_MEMORY_LAYOUT.93e1e8b7a117b195.md",
             "layout for {{scope.agent}}",
         );
         let rendered = render_layout(&storage, &global, &no_conv(&tmp), &s, true).unwrap();
@@ -944,7 +903,11 @@ mod tests {
         assert!(rendered.starts_with("# Memory Layout"));
         assert!(rendered.ends_with("\n\n# Vault conventions\nfor a\n"));
 
-        write(&tmp, "Agents/c.a/AGENT_MEMORY_CONVENTIONS.c.a.md", "SCOPED");
+        write(
+            &tmp,
+            "Agents/@c.a/AGENT_MEMORY_CONVENTIONS.0401ed6985d37bd2.md",
+            "SCOPED",
+        );
         let rendered = render_layout(&storage, &layout, &conventions, &s, true).unwrap();
         assert!(rendered.ends_with("\n\nSCOPED"));
         assert!(!rendered.contains("Vault conventions"));

@@ -170,6 +170,7 @@ pub(crate) fn compile_include_globs(
 }
 
 /// The on-disk storage layer.
+#[derive(Clone)]
 pub struct Storage {
     resolver: PathResolver,
     honor_ignore_files: bool,
@@ -187,6 +188,31 @@ pub struct Storage {
 }
 
 impl Storage {
+    pub(crate) fn scan_snapshot(&self) -> Result<Self, MuninnError> {
+        let mut copy = self.clone();
+        copy.resolver.snapshot()?;
+        Ok(copy)
+    }
+
+    pub(crate) fn snapshot(&mut self, read: bool) -> Result<std::fs::File, MuninnError> {
+        let lock = self.locks.catalog_lock(read)?;
+        self.resolver.snapshot()?;
+        Ok(lock)
+    }
+    pub(crate) fn version(&self, p: &PhysicalPath, bytes: &[u8]) -> String {
+        if p.as_path()
+            .starts_with(self.resolver.vault_root().join(self.resolver.agents_dir()))
+            && let Some((_, id)) = p
+                .as_path()
+                .file_name()
+                .and_then(|v| v.to_str())
+                .and_then(crate::notes::split)
+        {
+            return content_version(&[id.as_bytes(), bytes].concat());
+        }
+        content_version(bytes)
+    }
+
     pub fn new(
         resolver: PathResolver,
         honor_ignore_files: bool,
@@ -239,7 +265,7 @@ impl Storage {
 
     /// Read a file's UTF-8 contents.
     pub fn read(&self, physical: &PhysicalPath) -> Result<String, MuninnError> {
-        match std::fs::read(physical.as_path()) {
+        let body = match std::fs::read(physical.as_path()) {
             Ok(bytes) => String::from_utf8(bytes).map_err(|_| MuninnError::Io {
                 kind: std::io::ErrorKind::InvalidData,
                 context: "reading note (not valid UTF-8)",
@@ -248,7 +274,9 @@ impl Storage {
                 virtual_path: self.display_path(physical),
             }),
             Err(e) => Err(MuninnError::io("reading note", &e)),
-        }
+        }?;
+        self.resolver.validate_links(physical, &body)?;
+        Ok(body)
     }
 
     /// Atomically compare and replace a note across Storage instances and
@@ -282,7 +310,9 @@ impl Storage {
             };
             let matches = match (expected, current.as_deref()) {
                 (ExpectedState::Absent, None) => true,
-                (ExpectedState::Version(version), Some(bytes)) => content_version(bytes) == version,
+                (ExpectedState::Version(version), Some(bytes)) => {
+                    self.version(physical, bytes) == version
+                }
                 _ => false,
             };
             if !matches {
@@ -296,7 +326,7 @@ impl Storage {
                 None => None,
             };
             let next = f(current_text)?;
-            let version = content_version(next.as_bytes());
+            let version = self.version(physical, next.as_bytes());
             let written = self.write_atomic_locked(physical, &next)?;
             Ok((written, version))
         })
@@ -366,6 +396,7 @@ impl Storage {
     ) -> Result<(), MuninnError> {
         const MAX_THREADS: usize = 16;
         let prepare = |(physical, content): &(&PhysicalPath, &str)| {
+            self.resolver.validate_links(physical, content)?;
             let mut temp = self.open_temp_for(physical, &|_| {})?;
             temp.write_all(content.as_bytes())
                 .map_err(|e| MuninnError::io("writing temp file", &e))?;
@@ -397,6 +428,7 @@ impl Storage {
         physical: &PhysicalPath,
         content: &str,
     ) -> Result<usize, MuninnError> {
+        self.resolver.validate_links(physical, content)?;
         let mut temp = self.open_temp_for(physical, &|_| {})?;
         temp.write_all(content.as_bytes())
             .map_err(|e| MuninnError::io("writing temp file", &e))?;
@@ -550,7 +582,13 @@ impl Storage {
         &self,
         rendered_scope: &str,
     ) -> Result<Vec<VirtualPath>, MuninnError> {
-        let agents_root = self.agents_root();
+        if rendered_scope.is_empty() || rendered_scope.contains(['/', '\\']) {
+            return Ok(Vec::new());
+        }
+        let agents_root = self.agents_root().join(format!("@{rendered_scope}"));
+        if agents_root.is_symlink() {
+            return Ok(Vec::new());
+        }
         let mut out = Vec::new();
         for (physical, _rel) in self.walk_files(&agents_root) {
             if let Some(clean) = self.resolver.strip_suffix(&physical, rendered_scope) {
@@ -600,7 +638,9 @@ impl Storage {
             if self.resolver.channels().region_of(&rel) != Some(Region::Channel(id)) {
                 continue;
             }
-            out.push(VirtualPath::new(rel.as_str())?);
+            if let Some(path) = self.resolver.channel_path(&rel) {
+                out.push(VirtualPath::new(&path)?);
+            }
         }
         Ok(out)
     }
@@ -676,8 +716,10 @@ impl Storage {
         for entry in entries.flatten() {
             if entry.file_type().is_ok_and(|t| t.is_dir())
                 && let Some(name) = entry.file_name().to_str()
+                && let Some(scope) = name.strip_prefix('@')
+                && self.resolver.scheme().decode_scope(scope).is_some()
             {
-                out.push(name.to_string());
+                out.push(scope.to_string());
             }
         }
         out.sort();
@@ -878,6 +920,12 @@ impl Storage {
     }
 
     fn display_path(&self, physical: &PhysicalPath) -> String {
+        if physical
+            .as_path()
+            .starts_with(self.resolver.vault_root().join(self.resolver.agents_dir()))
+        {
+            return "<note>".into();
+        }
         physical
             .as_path()
             .strip_prefix(self.resolver.vault_root())
@@ -1020,7 +1068,7 @@ mod tests {
         let s = storage(&tmp, "Agents", "<agent>.<user>", true, false);
         let physical = s
             .resolver
-            .resolve("jarvis.tony", &vp("Agents/PERSONA.md"))
+            .resolve("jarvis.tony", &vp("Agents/@/PERSONA.md"))
             .unwrap();
         let n = s.write_atomic(&physical, "hello").unwrap();
         assert_eq!(n, 5);
@@ -1033,7 +1081,7 @@ mod tests {
         let s = storage(&tmp, "Agents", "<agent>.<user>", true, false);
         let physical = s
             .resolver
-            .resolve("jarvis.tony", &vp("Agents/missing.md"))
+            .resolve("jarvis.tony", &vp("Agents/@/missing.md"))
             .unwrap();
         assert!(matches!(
             s.read(&physical),
@@ -1047,7 +1095,7 @@ mod tests {
         let s = storage(&tmp, "Agents", "<agent>.<user>", true, false);
         let physical = s
             .resolver
-            .resolve("jarvis.tony", &vp("Agents/deep/nested/note.md"))
+            .resolve("jarvis.tony", &vp("Agents/@/deep/nested/note.md"))
             .unwrap();
         s.write_atomic(&physical, "x").unwrap();
         assert!(physical.as_path().exists());
@@ -1059,7 +1107,7 @@ mod tests {
         let s = storage(&tmp, "Agents", "<agent>.<user>", true, false);
         let physical = s
             .resolver
-            .resolve("jarvis.tony", &vp("Agents/n.md"))
+            .resolve("jarvis.tony", &vp("Agents/@/n.md"))
             .unwrap();
 
         s.write_atomic(&physical, "alpha beta gamma").unwrap();
@@ -1084,7 +1132,7 @@ mod tests {
         let s = storage(&tmp, "Agents", "<agent>.<user>", true, false);
         let physical = s
             .resolver
-            .resolve("jarvis.tony", &vp("Agents/d.md"))
+            .resolve("jarvis.tony", &vp("Agents/@/d.md"))
             .unwrap();
         s.write_atomic(&physical, "x").unwrap();
         s.delete(&physical).unwrap();
@@ -1105,37 +1153,37 @@ mod tests {
     fn prune_removes_emptied_parents_up_to_scope_root() {
         let tmp = TempDir::new().unwrap();
         let s = storage(&tmp, "Agents", "<agent>.<user>", true, false);
-        let note = write_note(&s, "jarvis.tony", "Agents/projects/old/notes.md");
+        let note = write_note(&s, "jarvis.tony", "Agents/@/projects/old/notes.md");
         s.delete(&note).unwrap();
         let removed = s.prune_empty_parents(&note, "jarvis.tony");
         let root = s.resolver.vault_root().to_path_buf();
         assert_eq!(
             removed,
             vec![
-                root.join("Agents/jarvis.tony/projects/old"),
-                root.join("Agents/jarvis.tony/projects"),
+                root.join("Agents/@jarvis.tony/projects/old"),
+                root.join("Agents/@jarvis.tony/projects"),
             ]
         );
-        assert!(root.join("Agents/jarvis.tony").is_dir());
+        assert!(root.join("Agents/@jarvis.tony").is_dir());
     }
 
     #[test]
     fn prune_stops_at_non_empty_ancestor() {
         let tmp = TempDir::new().unwrap();
         let s = storage(&tmp, "Agents", "<agent>.<user>", true, false);
-        let note = write_note(&s, "jarvis.tony", "Agents/projects/old/notes.md");
-        write_note(&s, "jarvis.tony", "Agents/projects/todo.md");
+        let note = write_note(&s, "jarvis.tony", "Agents/@/projects/old/notes.md");
+        write_note(&s, "jarvis.tony", "Agents/@/projects/todo.md");
         s.delete(&note).unwrap();
         let removed = s.prune_empty_parents(&note, "jarvis.tony");
         let root = s.resolver.vault_root().to_path_buf();
-        assert_eq!(removed, vec![root.join("Agents/jarvis.tony/projects/old")]);
+        assert_eq!(removed, vec![root.join("Agents/@jarvis.tony/projects/old")]);
     }
 
     #[test]
     fn prune_keeps_folder_with_hidden_leftover() {
         let tmp = TempDir::new().unwrap();
         let s = storage(&tmp, "Agents", "<agent>.<user>", true, false);
-        let note = write_note(&s, "jarvis.tony", "Agents/projects/notes.md");
+        let note = write_note(&s, "jarvis.tony", "Agents/@/projects/notes.md");
         let dir = note.as_path().parent().unwrap().to_path_buf();
         std::fs::write(dir.join(".DS_Store"), b"").unwrap();
         s.delete(&note).unwrap();
@@ -1159,7 +1207,7 @@ mod tests {
     fn prune_disabled_keeps_folders() {
         let tmp = TempDir::new().unwrap();
         let s = storage(&tmp, "Agents", "<agent>.<user>", true, false).with_prune_empty_dirs(false);
-        let note = write_note(&s, "jarvis.tony", "Agents/projects/notes.md");
+        let note = write_note(&s, "jarvis.tony", "Agents/@/projects/notes.md");
         s.delete(&note).unwrap();
         assert!(s.prune_empty_parents(&note, "jarvis.tony").is_empty());
         assert!(note.as_path().parent().unwrap().is_dir());
@@ -1171,7 +1219,7 @@ mod tests {
         let s = storage(&tmp, "Agents", "<agent>.<user>", true, false);
         let physical = s
             .resolver
-            .resolve("jarvis.tony", &vp("Agents/projects/new.md"))
+            .resolve("jarvis.tony", &vp("Agents/@/projects/new.md"))
             .unwrap();
         let parent = physical.as_path().parent().unwrap().to_path_buf();
         let temp = s
@@ -1190,7 +1238,7 @@ mod tests {
         let s = storage(&tmp, "Agents", "<agent>.<user>", true, false);
         let physical = s
             .resolver
-            .resolve("jarvis.tony", &vp("Agents/projects/new.md"))
+            .resolve("jarvis.tony", &vp("Agents/@/projects/new.md"))
             .unwrap();
         let parent = physical.as_path().parent().unwrap().to_path_buf();
         let err = s
@@ -1210,16 +1258,16 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let s = storage(&tmp, "Agents", "<agent>.<user>", true, false);
         for (scope, name) in [
-            ("jarvis.tony", "Agents/notes.md"),
-            ("jarvis.sam", "Agents/notes.md"),
-            ("friday.tony", "Agents/notes.md"),
+            ("jarvis.tony", "Agents/@/notes.md"),
+            ("jarvis.sam", "Agents/@/notes.md"),
+            ("friday.tony", "Agents/@/notes.md"),
         ] {
             let p = s.resolver.resolve(scope, &vp(name)).unwrap();
             s.write_atomic(&p, "x").unwrap();
         }
         let listed = s.list_inside_agents_folder("jarvis.tony").unwrap();
         let strs: Vec<_> = listed.iter().map(|p| p.as_str().to_string()).collect();
-        assert_eq!(strs, vec!["Agents/notes.md"]);
+        assert_eq!(strs, vec!["Agents/@/notes.md"]);
     }
 
     #[test]
@@ -1227,14 +1275,14 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         // agents folder begins with '.': must stay visible.
         let s = storage(&tmp, ".agents", "", true, false);
-        let visible = s.resolver.resolve("", &vp(".agents/notes.md")).unwrap();
-        let hidden = s.resolver.resolve("", &vp(".agents/.tmp.md")).unwrap();
+        let visible = s.resolver.resolve("s", &vp(".agents/@/notes.md")).unwrap();
+        let hidden = s.resolver.resolve("s", &vp(".agents/@/.tmp.md")).unwrap();
         s.write_atomic(&visible, "x").unwrap();
         s.write_atomic(&hidden, "x").unwrap();
 
-        let listed = s.list_inside_agents_folder("").unwrap();
+        let listed = s.list_inside_agents_folder("s").unwrap();
         let strs: Vec<_> = listed.iter().map(|p| p.as_str().to_string()).collect();
-        assert!(strs.contains(&".agents/notes.md".to_string()));
+        assert!(strs.contains(&".agents/@/notes.md".to_string()));
         assert!(!strs.iter().any(|s| s.contains(".tmp.md")));
 
         assert!(s.is_visible(&visible));
@@ -1244,17 +1292,20 @@ mod tests {
     #[test]
     fn gitignore_excludes_matched_files() {
         let tmp = TempDir::new().unwrap();
-        tmp.child(".gitignore").write_str("*.wip.md\n").unwrap();
+        tmp.child(".gitignore").write_str("*.wip.*.md\n").unwrap();
         let s = storage(&tmp, "Agents", "", true, false);
 
-        let kept = s.resolver.resolve("", &vp("Agents/keep.md")).unwrap();
-        let ignored = s.resolver.resolve("", &vp("Agents/draft.wip.md")).unwrap();
+        let kept = s.resolver.resolve("s", &vp("Agents/@/keep.md")).unwrap();
+        let ignored = s
+            .resolver
+            .resolve("s", &vp("Agents/@/draft.wip.md"))
+            .unwrap();
         s.write_atomic(&kept, "x").unwrap();
         s.write_atomic(&ignored, "x").unwrap();
 
-        let listed = s.list_inside_agents_folder("").unwrap();
+        let listed = s.list_inside_agents_folder("s").unwrap();
         let strs: Vec<_> = listed.iter().map(|p| p.as_str().to_string()).collect();
-        assert!(strs.contains(&"Agents/keep.md".to_string()));
+        assert!(strs.contains(&"Agents/@/keep.md".to_string()));
         assert!(!strs.iter().any(|s| s.contains("draft.wip.md")));
         assert!(!s.is_visible(&ignored));
         assert!(s.is_visible(&kept));
@@ -1263,7 +1314,7 @@ mod tests {
     /// All virtual paths visible across both regions, as strings.
     fn visible_strs(s: &Storage) -> Vec<String> {
         s.list_visible(
-            "",
+            "s",
             &[Region::InsideAgentsFolder, Region::OutsideAgentsFolder],
         )
         .unwrap()
@@ -1277,22 +1328,22 @@ mod tests {
     #[test]
     fn dot_ignore_file_excludes_consistently() {
         let tmp = TempDir::new().unwrap();
-        tmp.child("Agents/scratch/.ignore")
+        tmp.child("Agents/@s/scratch/.ignore")
             .write_str("*.md\n")
             .unwrap();
         let s = storage(&tmp, "Agents", "", true, false);
 
         let ignored = s
             .resolver
-            .resolve("", &vp("Agents/scratch/wip.md"))
+            .resolve("s", &vp("Agents/@/scratch/wip.md"))
             .unwrap();
-        let kept = s.resolver.resolve("", &vp("Agents/keep.md")).unwrap();
+        let kept = s.resolver.resolve("s", &vp("Agents/@/keep.md")).unwrap();
         s.write_atomic(&ignored, "x").unwrap();
         s.write_atomic(&kept, "x").unwrap();
 
         let listed = visible_strs(&s);
         assert!(!listed.iter().any(|p| p.contains("scratch/wip.md")));
-        assert!(listed.contains(&"Agents/keep.md".to_string()));
+        assert!(listed.contains(&"Agents/@/keep.md".to_string()));
         assert!(!s.is_visible(&ignored));
         assert!(s.is_visible(&kept));
     }
@@ -1301,10 +1352,13 @@ mod tests {
     #[test]
     fn dot_ignore_disabled_when_not_honoring() {
         let tmp = TempDir::new().unwrap();
-        tmp.child(".ignore").write_str("*.wip.md\n").unwrap();
+        tmp.child(".ignore").write_str("*.wip.*.md\n").unwrap();
         let s = storage(&tmp, "Agents", "", false, false);
 
-        let was_ignored = s.resolver.resolve("", &vp("Agents/draft.wip.md")).unwrap();
+        let was_ignored = s
+            .resolver
+            .resolve("s", &vp("Agents/@/draft.wip.md"))
+            .unwrap();
         s.write_atomic(&was_ignored, "x").unwrap();
         assert!(s.is_visible(&was_ignored));
     }
@@ -1316,16 +1370,19 @@ mod tests {
     fn nested_ignore_files_compose_per_directory() {
         for filename in [".ignore", ".gitignore", ".obsidianignore"] {
             let tmp = TempDir::new().unwrap();
-            tmp.child(format!("Agents/drafts/{filename}"))
-                .write_str("*.tmp.md\n")
+            tmp.child(format!("Agents/@s/drafts/{filename}"))
+                .write_str("*.tmp.*.md\n")
                 .unwrap();
             let s = storage(&tmp, "Agents", "", true, false);
 
             let nested = s
                 .resolver
-                .resolve("", &vp("Agents/drafts/wip.tmp.md"))
+                .resolve("s", &vp("Agents/@/drafts/wip.tmp.md"))
                 .unwrap();
-            let outside = s.resolver.resolve("", &vp("Agents/keep.tmp.md")).unwrap();
+            let outside = s
+                .resolver
+                .resolve("s", &vp("Agents/@/keep.tmp.md"))
+                .unwrap();
             s.write_atomic(&nested, "x").unwrap();
             s.write_atomic(&outside, "x").unwrap();
 
@@ -1335,7 +1392,7 @@ mod tests {
                 "{filename}: nested rule should hide drafts/wip.tmp.md"
             );
             assert!(
-                listed.contains(&"Agents/keep.tmp.md".to_string()),
+                listed.contains(&"Agents/@/keep.tmp.md".to_string()),
                 "{filename}: rule must not leak outside its subtree"
             );
             assert!(!s.is_visible(&nested), "{filename}: direct access agrees");
@@ -1357,12 +1414,12 @@ mod tests {
             &[".obsidian/**".to_string()],
         );
 
-        let app = s.resolver.resolve("", &vp(".obsidian/app.json")).unwrap();
+        let app = s.resolver.resolve("s", &vp(".obsidian/app.json")).unwrap();
         let plugin = s
             .resolver
-            .resolve("", &vp(".obsidian/plugins/x/data.json"))
+            .resolve("s", &vp(".obsidian/plugins/x/data.json"))
             .unwrap();
-        let other = s.resolver.resolve("", &vp(".cache/tmp.md")).unwrap();
+        let other = s.resolver.resolve("s", &vp(".cache/tmp.md")).unwrap();
         s.write_atomic(&app, "x").unwrap();
         s.write_atomic(&plugin, "x").unwrap();
         s.write_atomic(&other, "x").unwrap();
@@ -1382,7 +1439,7 @@ mod tests {
     fn empty_include_glob_list_excludes_all_dot_paths() {
         let tmp = TempDir::new().unwrap();
         let s = storage(&tmp, "Agents", "", true, false);
-        let hidden = s.resolver.resolve("", &vp(".obsidian/app.json")).unwrap();
+        let hidden = s.resolver.resolve("s", &vp(".obsidian/app.json")).unwrap();
         s.write_atomic(&hidden, "x").unwrap();
         assert!(!s.is_visible(&hidden));
     }
@@ -1399,8 +1456,8 @@ mod tests {
             true,
             &[".obsidian/**".to_string()],
         );
-        let app = s.resolver.resolve("", &vp(".obsidian/app.json")).unwrap();
-        let other = s.resolver.resolve("", &vp(".cache/tmp.md")).unwrap();
+        let app = s.resolver.resolve("s", &vp(".obsidian/app.json")).unwrap();
+        let other = s.resolver.resolve("s", &vp(".cache/tmp.md")).unwrap();
         s.write_atomic(&app, "x").unwrap();
         s.write_atomic(&other, "x").unwrap();
         assert!(s.is_visible(&app));
@@ -1418,10 +1475,10 @@ mod tests {
         let globs = [".obsidian/**".to_string()];
 
         let s = storage_with_globs(&tmp, "Agents", "", true, false, &globs);
-        let app = s.resolver.resolve("", &vp(".obsidian/app.json")).unwrap();
+        let app = s.resolver.resolve("s", &vp(".obsidian/app.json")).unwrap();
         let secret = s
             .resolver
-            .resolve("", &vp(".obsidian/secret.json"))
+            .resolve("s", &vp(".obsidian/secret.json"))
             .unwrap();
         s.write_atomic(&app, "x").unwrap();
         s.write_atomic(&secret, "x").unwrap();
@@ -1449,7 +1506,7 @@ mod tests {
             false,
             &[".obsidian/**".to_string()],
         );
-        let note = s.resolver.resolve("", &vp(".agents/notes.md")).unwrap();
+        let note = s.resolver.resolve("s", &vp(".agents/@/notes.md")).unwrap();
         s.write_atomic(&note, "x").unwrap();
         assert!(s.is_visible(&note));
     }
@@ -1462,13 +1519,13 @@ mod tests {
         let s = storage(&tmp, "Agents", "<agent>.<user>", true, false);
         // Own scope, another scope, and a shared note.
         for (scope, name) in [
-            ("jarvis.tony", "Agents/topics/rust.md"),
-            ("jarvis.sam", "Agents/topics/rust.md"),
+            ("jarvis.tony", "Agents/@/topics/rust.md"),
+            ("jarvis.sam", "Agents/@/topics/rust.md"),
         ] {
             let p = s.resolver.resolve(scope, &vp(name)).unwrap();
             s.write_atomic(&p, "x").unwrap();
         }
-        let shared = s.resolver.resolve("", &vp("Actions/release.md")).unwrap();
+        let shared = s.resolver.resolve("s", &vp("Actions/release.md")).unwrap();
         s.write_atomic(&shared, "x").unwrap();
 
         let index = s
@@ -1481,7 +1538,7 @@ mod tests {
         // Own-scope `rust` is present and tagged inside; sam's is not a candidate.
         let rust = index.entries_for_basename("rust");
         assert_eq!(rust.len(), 1, "only the caller's own rust.md is indexed");
-        assert_eq!(rust[0].clean_path, "Agents/topics/rust");
+        assert_eq!(rust[0].clean_path, "Agents/@/topics/rust");
         assert_eq!(rust[0].region, Region::InsideAgentsFolder);
 
         // Shared note is present and tagged outside.
@@ -1495,15 +1552,18 @@ mod tests {
     #[test]
     fn link_index_excludes_ignored_notes() {
         let tmp = TempDir::new().unwrap();
-        tmp.child(".gitignore").write_str("*.wip.md\n").unwrap();
+        tmp.child(".gitignore").write_str("*.wip.*.md\n").unwrap();
         let s = storage(&tmp, "Agents", "", true, false);
-        let kept = s.resolver.resolve("", &vp("Agents/keep.md")).unwrap();
-        let ignored = s.resolver.resolve("", &vp("Agents/draft.wip.md")).unwrap();
+        let kept = s.resolver.resolve("s", &vp("Agents/@/keep.md")).unwrap();
+        let ignored = s
+            .resolver
+            .resolve("s", &vp("Agents/@/draft.wip.md"))
+            .unwrap();
         s.write_atomic(&kept, "x").unwrap();
         s.write_atomic(&ignored, "x").unwrap();
 
         let index = s
-            .build_link_index("", &[Region::InsideAgentsFolder])
+            .build_link_index("s", &[Region::InsideAgentsFolder])
             .unwrap();
         assert_eq!(index.entries_for_basename("keep").len(), 1);
         assert!(index.entries_for_basename("draft.wip").is_empty());
@@ -1517,7 +1577,7 @@ mod tests {
         let s = Arc::new(storage(&tmp, "Agents", "<agent>.<user>", true, false));
         let physical = Arc::new(
             s.resolver
-                .resolve("jarvis.tony", &vp("Agents/diary/d.md"))
+                .resolve("jarvis.tony", &vp("Agents/@/diary/d.md"))
                 .unwrap(),
         );
 

@@ -8,7 +8,7 @@ An MCP server fronting a plain-markdown vault for durable, multi-tenant agent me
 
 - Exposes a small, generic tool surface (thirteen tools — see [Tools](#tools)).
 - Speaks the official MCP protocol over both **HTTP** (default, `127.0.0.1:8000`) and **stdio** via the [`rmcp`](https://crates.io/crates/rmcp) SDK.
-- Namespaces each agent's files with a configurable VFS suffix scheme and enforces a single server-wide policy across two regions (inside / outside the agents folder).
+- Keeps private and shared channels under one managed folder. Each managed note has a stable ID.
 - Writes atomically (temp-file + fsync + rename), prevents path traversal, honours `.ignore`/`.gitignore`/`.obsidianignore` (nested, per-directory) and hidden-file filters, and keeps all logs on stderr.
 
 See [`docs/security.md`](docs/security.md) for the trust model.
@@ -107,7 +107,13 @@ MUNINN_ROOT_DIR=/path/to/vault muninn --print-config
 
 ## Write locks and upgrades
 
-Every mutation uses a process-local mutex and an OS advisory file lock for the
+MCP calls take a shared lock on `notes.lock` for reads and an exclusive lock for
+mutations. This keeps path lookup and ID allocation consistent across processes.
+Each call scans managed filenames to detect moves made in Obsidian. Changing the
+set of managed paths invalidates indexed link targets, so the next reconciliation
+rechecks note bodies. Unchanged vaults can reuse persisted indexes after restart.
+
+Each file mutation also uses a process-local mutex and an OS advisory file lock for the
 same stripe: CAS, full writes, append, edit, properties, delete, rename and batch
 writes. The stripe is FNV-1a 64-bit over the UTF-8 **actual vault-relative path**
 (including rendered scope, with `/` separators), modulo `MUNINN_LOCK_STRIPES`. Different paths may
@@ -125,9 +131,9 @@ SHA-256 digest of the canonical vault path. If writers use different accounts,
 runtime directories, containers or mount paths, set `MUNINN_LOCK_DIR` explicitly
 to the same shared storage. Exclude active locks from temporary file cleanup.
 
-The lock directory contains at most one file per stripe, plus `layout` and
-`layout.lock`; initialization can additionally leave one `layout.pending` after
-a crash, which the next initializer replaces. The default is at most 258 steady
+The lock directory contains at most one file per stripe, plus `layout`,
+`layout.lock` and `notes.lock`. Initialization can additionally leave one `layout.pending` after
+a crash, which the next initializer replaces. The default is at most 259 steady
 files, regardless of note count. Each lock manager has exactly 256 mutexes by
 default and at most one open stripe descriptor per mutex; descriptors close when
 the operation returns, errors or unwinds. Initialization holds at most three
@@ -191,7 +197,7 @@ still replace earlier content in lock acquisition order; read-modify-write calls
 preserve concurrent updates. Memory-backed locks avoid persistent lock I/O but
 note temp files and fsync still use the vault filesystem.
 
-A local Linux lock-only comparison over 32,768 distinct paths reduced retained
+A previous Linux comparison of stripe locks alone over 32,768 distinct paths reduced retained
 lock files from 32,768 to 258 (about 127× fewer) and mutexes from 32,768 to 256.
 Cold acquisition took 4,103 ms with per-target files versus 363 ms with stripes;
 warm acquisition took 359 ms versus 323 ms. These are single-machine synthetic
@@ -207,10 +213,10 @@ Everything is configured through environment variables. Every CLI flag mirrors �
 | `MUNINN_ROOT_DIR` | *(required)* | Absolute path to the vault root. Must exist, be a directory, and be canonicalisable. |
 | `MUNINN_LOCK_DIR` | [Platform default](#write-locks-and-upgrades) | Absolute directory shared by every writer of the same vault. Must be separate from both the vault and recall index, including ancestor paths and symlink aliases. Invalid overrides fail startup. |
 | `MUNINN_LOCK_STRIPES` | `256` | Integer from 1 to 65536, including non-powers of two. All writers must agree; an existing layout with different rules fails startup. |
-| `MUNINN_AGENTS_DIR` | `Agents` | Agents folder relative to the root. `.` or empty means the vault root itself is the agents folder. Must be relative with no traversal. |
-| `MUNINN_CHANNELS_DIR` | `Channels` | Folder, relative to the root, that holds [channels](#channels). Everything under it that no configured channel covers is denied. Must not overlap the agents folder. Unused when the agents folder is the vault root. |
-| `MUNINN_CHANNELS_FILE` | *(unset)* | Path to a JSON file declaring channels and their scope ACLs: `{ "channels": [ { "path": "Channels/team", "read": [ { "agent": "jarvis", "user": "*" } ], "write": [ … ] } ] }` (see [Channels](#channels)). Read once at startup; an invalid file fails startup. Unset means no channels, but `MUNINN_CHANNELS_DIR` stays reserved. |
-| `MUNINN_VFS_SCHEME` | `<agent>.<user>` | VFS suffix scheme. Each `<ident>` becomes a required scope parameter on every tool call. Empty string disables suffixing. |
+| `MUNINN_AGENTS_DIR` | `Agents` | Relative path to the folder containing all channels. The vault root is invalid. |
+| `MUNINN_CHANNELS_FILE` | *(unset)* | JSON file declaring [shared channels](#channels) and their access rules. Read once at startup. Unset leaves only private channels. |
+| `MUNINN_VFS_SCHEME` | `<agent>.<user>` | Each placeholder becomes a required scope parameter on every tool call. At least one placeholder is required. |
+
 | `MUNINN_SESSION_CONTEXT_TEMPLATE_FILE` | `<root>/AGENT_SESSION_CONTEXT.md` | Path to the global full session-context template (see [Session context](#session-context)). Relative paths resolve against the vault root. Need not exist — falls back to the compiled-in default. |
 | `MUNINN_SESSION_BOOTSTRAP_TEMPLATE_FILE` | `<root>/AGENT_SESSION_BOOTSTRAP.md` | Path to the global lean session-bootstrap template (see [Session context](#session-context)). Relative paths resolve against the vault root. Need not exist — falls back to the compiled-in default. |
 | `MUNINN_MEMORY_LAYOUT_TEMPLATE_FILE` | `<root>/AGENT_MEMORY_LAYOUT.md` | Path to the global memory-layout template (see [Session context](#session-context)). Relative paths resolve against the vault root. Need not exist — falls back to the compiled-in default. |
@@ -236,30 +242,54 @@ Everything is configured through environment variables. Every CLI flag mirrors �
 
 ### VFS scheme
 
-The scheme defines how scope keys are spelled into directory segments and filename stems. With the default `<agent>.<user>` scheme and caller `{agent: "jarvis", user: "tony"}`, the virtual path `Agents/tasks/plan.md` resolves to:
+With the default scheme and scope `{agent: "jarvis", user: "tony.work"}`, the caller sees the following paths. The first folder under `Agents/` selects the channel, so tools need no separate channel argument.
 
+| MCP path | File in the vault |
+|---|---|
+| `Agents/@/PERSONA.md` | `Agents/@jarvis.tony~2ework/PERSONA.01abcd2345ef6789.md` |
+| `Agents/@/topics/plan.md` | `Agents/@jarvis.tony~2ework/topics/plan.1234567890abcdef.md` |
+| `Agents/team/plan.md` | `Agents/team/plan.234567890abcdefg.md` |
+| `Actions/plan.md` | `Actions/plan.md` |
+
+Pass raw scope values to MCP. Muninn encodes each component separately before joining them with dots. Lowercase ASCII letters, digits, `_` and `-` stay unchanged. Each other UTF-8 byte becomes `~` and two lowercase hex digits. A dot becomes `~2e`, a literal tilde becomes `~7e`, and uppercase letters remain distinct on case-insensitive disks. Values containing slashes, backslashes or NUL and the values `.` and `..` are invalid.
+
+### Upgrading from v1.7.0
+
+Stop all writers, including sync clients, and back up the vault. **Files left in
+the old `Channels/` directory fall under the outside policy and may become
+readable by other scopes.** Keep the old server stopped until you either finish
+the cutover or restore both source trees.
+
+Run the offline commands with the same VFS scheme as the server. The first
+command previews the conversion without creating any files. The other commands
+require fresh output paths. Keep the output and the report outside the live vault.
+
+```sh
+muninn migrate --root-dir /vault --channels-file /config/channels.json
+muninn migrate --root-dir /vault --channels-file /config/channels.json --output /staging/new
+muninn migrate-acl --input /config/channels.json --output /staging/channels.json
 ```
-<root>/Agents/jarvis.tony/tasks/plan.jarvis.tony.md
-```
 
-The scope appears both as the per-scope directory and as a suffix on the file stem, so a human opening the vault in any editor can immediately see whose file is whose, and another scope's file is structurally unaddressable. A scope value must stay one path segment: values containing `/`, `\` or NUL, or equal to `.` or `..`, are rejected with `invalid_argument`.
+The converter reads Markdown under `Agents/` and `Channels/`, allocates an ID
+for each note, then rewrites links and verifies the staged files. It checks
+personal filenames for collisions without changing personal notes. Symlinks,
+unsupported files, ambiguous scope folders and duplicate destinations stop
+the conversion. For an old folder such as `jarvis.tony.work`, supply
+`--scope-map '{"jarvis.tony.work":{"agent":"jarvis","user":"tony.work"}}'`.
+An explicit mapping accepts unsuffixed Markdown and can include a `prefix`
+such as `legacy/import` under the selected private channel.
 
-### Worked layouts
+Review `migration.json` in the staging directory. It maps old paths to new
+paths and lists unresolved references by source. Ambiguous, missing or
+inaccessible managed targets stay unchanged. Use the deployed ACL for the
+access checks. The ACL converter preserves grants and updates channel paths.
+Protect both outputs as private information.
 
-**Default config** (`MUNINN_AGENTS_DIR=Agents`, `MUNINN_VFS_SCHEME=<agent>.<user>`):
-
-```
-vault/
-├── Agents/                       ← agent-owned region (scoped, suffixed)
-│   └── jarvis.tony/
-│       ├── PERSONA.jarvis.tony.md
-│       ├── MEMORY.jarvis.tony.md
-│       ├── HEARTBEAT.jarvis.tony.md
-│       └── diary/2026-05-25.jarvis.tony.md
-└── Actions/release.md            ← human-owned region (shared, no suffix)
-```
-
-**Vault root as agents folder** (`MUNINN_AGENTS_DIR=.`): the whole vault is the agents folder, there is no "outside" region, and core root files resolve to `PERSONA.jarvis.tony.md` at the vault root.
+Verify the file counts, IDs, links and permissions. Move the original trees
+outside the vault, install the staged `Agents/` tree and the updated ACL,
+then start v1.8.0. Keep the report and backup outside the vault. To roll back
+before accepting writes, stop the server and restore the original trees, ACL
+and binary together. The server has no compatibility mode.
 
 ## Tools
 
@@ -344,11 +374,11 @@ Watch the `recall index ready` log line's `elapsed` field to see the payoff: the
 
 ### Cross-note links
 
-Notes may reference each other with Obsidian `[[wikilink]]` syntax and relative markdown links `[text](path.md)`. Write the **shortest unambiguous note name** (`[[rust]]`, or `[[topics/rust]]` when a bare basename is shared by two visible notes) — the server resolves it against your visible set (your own scope plus the shared region) exactly as Obsidian resolves by basename.
+A short link such as `[[plan]]` searches the source channel. Use `[[topics/plan]]` to disambiguate within that channel. Use `[[Agents/team/plan]]` to select another channel or `[[/Actions/plan]]` for a vault note outside the managed folder. A missing local target stays local.
 
-Links round-trip transparently. On read you only ever see clean shortest names; on write a link to your own scoped note is rewritten to its on-disk suffixed form so a human browsing the vault in Obsidian can follow it, and a link to a shared note is left clean. Aliases (`[[t|alias]]`), headings (`[[t#h]]`), and embeds (`![[t]]`) are preserved. A link that does not resolve is left verbatim as a dangling link. `edit_memory_note` matches against the clean view too, so a search string may start or end inside a link; only the edited range is rewritten on disk.
+For the private example above, Muninn stores `[[plan.1234567890abcdef|plan]]` and returns `[[Agents/@/topics/plan|plan]]` to MCP. It preserves aliases, headings and embeds. Markdown links use paths with the `.md` extension. Edits match the MCP view.
 
-A note may only link to a note that all of its own readers can read too, so a link never reveals a note to someone who could not open it. A scoped note may link anywhere it can see. A [channel](#channels) note may link to notes in the same channel and to shared notes. A shared note may link only to shared notes. A link that breaks this rule is rejected with `write_denied`, both on write and when a rename would retarget an existing link that way. When a name matches several visible notes, the notes the linking note may link to win, so `[[plan]]` in a shared note picks a shared `plan` over one in your scope; the error appears only when every match is off limits.
+Every reader of the source must be able to read the target. Muninn checks this when writing and renaming notes. After an external move, it checks stored IDs against the current channel permissions before returning content.
 
 ## Session context
 
@@ -356,7 +386,7 @@ A **session-context template** weaves the five foundational files (`PERSONA`/`PR
 
 - `{{files.persona}}`, `{{files.prompt}}`, `{{files.rules}}`, `{{files.user}}`, `{{files.memory}}` — the foundational file contents (a missing file renders a sentinel)
 - `{{scope.<key>}}` — a scope value (e.g. `{{scope.agent}}`); `<key>` is any scheme placeholder
-- `{{agents_dir}}` and `{{agents_prefix}}` — the configured agents folder name (`.` when the vault root is the agents folder) and its slash-terminated prefix (`Agents/` or empty)
+- `{{agents_dir}}` and `{{agents_prefix}}` — the private channel path (`Agents/@`) and its slash-terminated prefix
 - `{{channels}}` (layout only) — a `## Channels` section listing the [channels](#channels) the scope can read, each marked read/write or read-only; empty when there are none
 - `{{scope_directive}}` — the server-generated banner naming the active scope keys
 - `{{onboarding_directive}}` — empty unless foundational files are missing, then a directive to interview the user and commit them via `write_memory_notes`
@@ -372,7 +402,7 @@ A vault that only wants to add its own rules puts them in `AGENT_MEMORY_CONVENTI
 
 Each template is resolved per request, first hit wins (the bootstrap and layout follow the same layering with their own filenames and env vars):
 
-1. a per-scope file inside the agents folder (suffix-resolved like any scoped file)
+1. a file in the caller's private channel
 2. the global file at `MUNINN_SESSION_CONTEXT_TEMPLATE_FILE` / `MUNINN_SESSION_BOOTSTRAP_TEMPLATE_FILE` / `MUNINN_MEMORY_LAYOUT_TEMPLATE_FILE`
 3. a compiled-in default
 
@@ -411,9 +441,9 @@ To bootstrap this context automatically at the start of every session — via a 
 
 ## Policies
 
-There are two regions per server: **inside** the agents folder (scoped, suffix-applied) and **outside** it (shared, no suffix). One server-wide policy governs both:
+The server policy controls private channels and notes outside the managed folder.
 
-| Policy | Inside agents folder | Outside agents folder |
+| Policy | Private channel | Outside agents folder |
 |---|---|---|
 | `scoped` | own-scope read/write | **denied** |
 | `namespaced` *(default)* | own-scope read/write | read-only |
@@ -422,17 +452,17 @@ There are two regions per server: **inside** the agents folder (scoped, suffix-a
 
 Anything resolving outside the vault root is always denied.
 
-[Channels](#channels) are a third region with their own per-scope ACL. The policy is only a ceiling on them: `readonly` removes every channel write, and the other policies leave each channel to its ACL. `scoped` therefore still opens the channels a scope is granted while keeping the rest of the shared region closed.
+Shared [channels](#channels) use their own ACLs. The `readonly` policy disables writes everywhere. The other policies leave shared channel access to the ACL.
 
 ## Channels
 
-A channel is a folder that several scopes read and write together, for example a hand-off area where one agent writes a plan and another reads it. Channels live under `MUNINN_CHANNELS_DIR` (default `Channels`) and are declared in `MUNINN_CHANNELS_FILE`:
+Every scope has a private channel with exactly one member. The virtual name `@` always selects the caller's channel. Names starting with `@` are reserved. Declare shared channels as direct children of the managed folder in `MUNINN_CHANNELS_FILE`.
 
 ```json
 {
   "channels": [
     {
-      "path": "Channels/team",
+      "path": "Agents/team",
       "read":  [{ "agent": "jarvis", "user": "tony" }, { "agent": "friday", "user": "*" }],
       "write": [{ "agent": "jarvis", "user": "tony" }]
     }
@@ -442,10 +472,10 @@ A channel is a folder that several scopes read and write together, for example a
 
 - **ACL entries name every scope placeholder.** Each value is an exact string or `*`. The ACL is matched against the caller's scope parameters, not the HTTP token, so it works the same under `stdio` and with any bearer that may act as that scope.
 - **Write needs read.** A scope listed only under `write` gets no access.
-- **Notes carry no scope suffix.** Every reader sees the same file at the same path, such as `Channels/team/plan.md`.
+- **Readers share a path.** Every member sees the same note at `Agents/team/plan.md`.
 - **Unconfigured folders are denied.** A path under the channels folder that no channel covers is hidden from listings and answers `path_not_permitted`. A folder created before its ACL is written is never exposed.
 - **Errors do not reveal channels.** A scope that cannot read a channel gets `path_not_permitted` for any path in it, the same as for a missing path. A scope that can read but not write gets `write_denied`.
-- **Search is isolated.** Each channel has its own recall index, and a query opens only the channels the caller can read. `path_prefix` accepts a channel path such as `Channels/team`, spelled exactly; any other spelling (`channels/…`) means a folder of your own.
+- **Search is isolated.** Each channel has its own recall index. Use `path_prefix` to narrow a query to `Agents/team`.
 - **Backlinks follow the reader.** A reader of a channel note sees backlinks from the same channel, from the shared region, and from its own scoped notes, never from another scope's notes.
 - **Session files stay private.** Core files, the diary and the heartbeat stay inside the agents folder. The default layout lists the channels the scope can read, so an agent learns where it may share notes.
 - **Renames repair every visible link.** Renaming a note rewrites links to it in every channel you can read, so it needs write access to each of those channels; otherwise it fails with `write_denied` and nothing changes.
@@ -698,7 +728,7 @@ When `MUNINN_HTTP_BEARER` is set, add `-H "Authorization: Bearer <token>"`.
 
 ## Human-in-the-loop editing
 
-Because the on-disk layout is plain markdown, a human can open the vault in any editor — Obsidian is a convenient choice — and hand-edit any `Agents/<scope>/...` file directly. The agent will see the human's edits as if it had written them itself — this is the supported channel for curating or correcting an agent's memory. Creating `plan.jarvis.tony.md` by hand makes it appear to the `jarvis.tony` scope as the virtual note `plan.md`.
+In Obsidian, keep the final `.<id>.md` when moving or renaming a managed note. The ID consists of 16 random lowercase Crockford Base32 characters. The destination folder determines who can read the note. Keep Obsidian's link updates enabled when changing the basename. To make a copy, create a new note through MCP so it receives a fresh ID. Duplicate IDs and duplicate virtual paths cause errors. Files without IDs are invisible inside the managed folder.
 
 ## Development
 

@@ -1,6 +1,6 @@
 [package]
 name = "muninn"
-version = "1.7.0"
+version = "1.8.0"
 edition = "2024"
 description = "An MCP server fronting a plain-markdown vault for multi-tenant agent memory."
 authors = ["Yang Sheng Han <progamesigner@gmail.com>"]
@@ -45,8 +45,9 @@ chrono-tz = "0.10.4"
 ignore = "0.4.26"
 base64 = "0.23.1"
 libc = "0.2"
-camino = "1.2"
+camino = { version = "1.2", features = ["serde1"] }
 regex = "1.11.1"
+getrandom = "0.4"
 globset = "0.4.18"
 notify = "9.0.0"
 axum = { version = "0.8.9", optional = true }

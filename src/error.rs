@@ -22,6 +22,9 @@ pub enum ErrorCode {
     MissingScope,
     ScopeDenied,
     NotFound,
+    DuplicateNoteId,
+    DuplicateVirtualPath,
+    AmbiguousLink,
     DestinationExists,
     Conflict,
     EditSearchNotFound,
@@ -42,6 +45,9 @@ impl ErrorCode {
             ErrorCode::MissingScope => "missing_scope",
             ErrorCode::ScopeDenied => "scope_denied",
             ErrorCode::NotFound => "not_found",
+            ErrorCode::DuplicateNoteId => "duplicate_note_id",
+            ErrorCode::DuplicateVirtualPath => "duplicate_virtual_path",
+            ErrorCode::AmbiguousLink => "ambiguous_link",
             ErrorCode::DestinationExists => "destination_exists",
             ErrorCode::Conflict => "conflict",
             ErrorCode::EditSearchNotFound => "edit_search_not_found",
@@ -117,6 +123,12 @@ pub enum MuninnError {
     )]
     ScopeDenied { key: String },
 
+    #[error("duplicate_note_id")]
+    DuplicateNoteId,
+    #[error("duplicate_virtual_path")]
+    DuplicateVirtualPath,
+    #[error("ambiguous_link")]
+    AmbiguousLink,
     #[error("not found: '{virtual_path}'")]
     NotFound { virtual_path: String },
 
@@ -175,6 +187,9 @@ impl MuninnError {
             MuninnError::MissingScope { .. } => ErrorCode::MissingScope,
             MuninnError::ScopeDenied { .. } => ErrorCode::ScopeDenied,
             MuninnError::NotFound { .. } => ErrorCode::NotFound,
+            MuninnError::DuplicateNoteId => ErrorCode::DuplicateNoteId,
+            MuninnError::DuplicateVirtualPath => ErrorCode::DuplicateVirtualPath,
+            MuninnError::AmbiguousLink => ErrorCode::AmbiguousLink,
             MuninnError::DestinationExists { .. } => ErrorCode::DestinationExists,
             MuninnError::Conflict => ErrorCode::Conflict,
             MuninnError::EditSearchNotFound => ErrorCode::EditSearchNotFound,

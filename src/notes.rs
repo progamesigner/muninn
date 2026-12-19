@@ -1,0 +1,126 @@
+//! Rebuildable note identity map. Keys are vault-relative, with the real channel directory.
+use crate::MuninnError;
+use camino::{Utf8Path, Utf8PathBuf};
+use std::collections::{HashMap, HashSet};
+
+const ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+
+pub(crate) fn link_id(target: &str) -> Option<&str> {
+    let stem = target.strip_suffix(".md").unwrap_or(target);
+    let (_, id) = stem.rsplit_once('.')?;
+    valid_id(id).then_some(id)
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 16 && id.bytes().all(|b| ALPHABET.contains(&b))
+}
+
+pub(crate) fn split(name: &str) -> Option<(&str, &str)> {
+    let (stem, id) = name.strip_suffix(".md")?.rsplit_once('.')?;
+    (!stem.is_empty() && valid_id(id)).then_some((stem, id))
+}
+
+pub(crate) fn generate() -> Result<String, MuninnError> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|_| MuninnError::Io {
+        kind: std::io::ErrorKind::Other,
+        context: "generating note ID",
+    })?;
+    Ok(bytes
+        .iter()
+        .map(|b| ALPHABET[(b & 31) as usize] as char)
+        .collect())
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Catalog {
+    pub revision: [u8; 32],
+    paths: HashMap<Utf8PathBuf, String>,
+    ids: HashMap<String, Utf8PathBuf>,
+    duplicate_ids: HashSet<String>,
+    duplicate_paths: HashSet<Utf8PathBuf>,
+}
+
+impl Catalog {
+    pub fn scan(root: &std::path::Path, agents: &Utf8Path) -> Result<Self, MuninnError> {
+        let mut result = Self::default();
+        let start = root.join(agents);
+        if !start
+            .try_exists()
+            .map_err(|e| MuninnError::io("checking agents directory", &e))?
+        {
+            return Ok(result);
+        }
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        for entry in ignore::WalkBuilder::new(&start)
+            .sort_by_file_name(|a, b| a.cmp(b))
+            .standard_filters(false)
+            .follow_links(false)
+            .build()
+        {
+            let entry = entry.map_err(|_| MuninnError::Io {
+                kind: std::io::ErrorKind::Other,
+                context: "scanning note IDs",
+            })?;
+            if !entry.file_type().is_some_and(|t| t.is_file()) {
+                continue;
+            }
+            let Some(path) = Utf8Path::from_path(entry.path()) else {
+                continue;
+            };
+            let Some((stem, id)) = path.file_name().and_then(split) else {
+                continue;
+            };
+            hash.update(path.as_str().as_bytes());
+            hash.update([0]);
+            let key = path.as_std_path().strip_prefix(root).unwrap();
+            let key = Utf8Path::from_path(key)
+                .unwrap()
+                .with_file_name(format!("{stem}.md"));
+            if result.ids.insert(id.into(), key.clone()).is_some() {
+                result.duplicate_ids.insert(id.into());
+            }
+            if result.paths.insert(key.clone(), id.into()).is_some() {
+                result.duplicate_paths.insert(key);
+            }
+        }
+        result.revision = hash.finalize().into();
+        Ok(result)
+    }
+
+    pub fn contains_id(&self, id: &str) -> bool {
+        self.ids.contains_key(id)
+    }
+
+    pub fn path(&self, id: &str) -> Option<&Utf8Path> {
+        let key = self.ids.get(id)?;
+        (!self.duplicate_ids.contains(id) && !self.duplicate_paths.contains(key)).then_some(key)
+    }
+
+    pub fn resolve(&mut self, key: &Utf8Path) -> Result<Utf8PathBuf, MuninnError> {
+        if self.duplicate_paths.contains(key) {
+            return Err(MuninnError::DuplicateVirtualPath);
+        }
+        let id = if let Some(id) = self.paths.get(key) {
+            if self.duplicate_ids.contains(id) {
+                return Err(MuninnError::DuplicateNoteId);
+            }
+            id.clone()
+        } else {
+            let mut id = generate()?;
+            while self.ids.contains_key(&id) {
+                id = generate()?;
+            }
+            self.paths.insert(key.to_owned(), id.clone());
+            self.ids.insert(id.clone(), key.to_owned());
+            id
+        };
+        Ok(key.with_extension(format!("{id}.md")))
+    }
+
+    pub fn move_to(&mut self, src: &Utf8Path, dest: &Utf8Path) {
+        let id = self.paths[src].clone();
+        self.paths.insert(dest.to_owned(), id);
+    }
+}

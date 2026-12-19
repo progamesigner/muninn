@@ -61,7 +61,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CapturedMessages {
 /// A vault with one scoped note and one shared note.
 fn vault_fixture() -> TempDir {
     let tmp = TempDir::new().unwrap();
-    tmp.child("Agents/jarvis.tony/topics/rust.jarvis.tony.md")
+    tmp.child("Agents/@jarvis.tony/topics/rust.fb38eb5891dde5f0.md")
         .write_str("The borrow checker enforces ownership.")
         .unwrap();
     tmp.child("Actions/release.md")

@@ -30,7 +30,7 @@ use crate::path::{PhysicalPath, VirtualPath};
 use crate::policy::{Policy, PolicyError, Region};
 use crate::recall::{FilterOp, PropertyFilter, RecallEngine, RecallQuery, Touched};
 use crate::scheme::Scheme;
-use crate::storage::{Cursor, ExpectedState, LinkEntry, Storage, content_version};
+use crate::storage::{Cursor, ExpectedState, LinkEntry, Storage};
 
 /// The default page size for `list_memory_notes`.
 const DEFAULT_LIMIT: u64 = 200;
@@ -359,6 +359,7 @@ impl std::ops::Deref for Caller {
 
 /// The agent-facing toolbox: holds the storage layer, the active policy, and the
 /// configured timezone, and answers `tools/list` and `tools/call`.
+#[derive(Clone)]
 pub struct Toolbox {
     storage: Storage,
     policy: Policy,
@@ -400,7 +401,17 @@ impl Toolbox {
         backlinks: Arc<BacklinkEngine>,
     ) -> Toolbox {
         let scheme = storage.resolver().scheme().clone();
-        let tools = build_tools(&scheme, recall.is_some());
+        let mut tools = build_tools(&scheme, recall.is_some());
+        {
+            let root = storage.resolver().agents_dir();
+            for tool in &mut tools {
+                let desc = tool.description.as_deref().unwrap_or_default();
+                tool.description = Some(format!(
+                    "{desc} Use {root}/@/ for private notes or {root}/<channel>/ for shared notes. \
+                     Reuse listed paths without IDs."
+                ).into());
+            }
+        }
         Toolbox {
             storage,
             policy,
@@ -461,7 +472,23 @@ impl Toolbox {
         if let Err(err) = self.check_grant(args, grant) {
             return Some(Err(err));
         }
-        Some(handler(self, args))
+        {
+            let mut request = self.clone();
+            let read = matches!(
+                name,
+                "list_memory_notes"
+                    | "read_memory_note"
+                    | "read_memory_notes"
+                    | "read_note_properties"
+                    | "load_session_context"
+                    | "recall_memory_notes"
+            );
+            let _lock = match request.storage.snapshot(read) {
+                Ok(lock) => lock,
+                Err(e) => return Some(Err(e)),
+            };
+            Some(handler(&request, args))
+        }
     }
 
     /// Check the scope keys present in `args` against the per-request grant.
@@ -596,19 +623,18 @@ impl Toolbox {
         Ok(scope)
     }
 
-    /// Extract, validate, and render the scope suffix from the arguments.
+    /// Extract, validate, and render the scope from the arguments.
     fn resolve_scope(
         &self,
         args: &JsonObject,
         tool_fields: &[&str],
     ) -> Result<Caller, MuninnError> {
         let map = self.scope_map(args, tool_fields)?;
-        let scope = self
-            .scheme()
-            .render(&map)
-            .map_err(|e| MuninnError::InvalidArgument {
+        let scope = self.storage.resolver().render_scope(&map).map_err(|e| {
+            MuninnError::InvalidArgument {
                 message: e.to_string(),
-            })?;
+            }
+        })?;
         let access = self.storage.resolver().channels().access(&map);
         Ok(Caller { scope, access })
     }
@@ -616,8 +642,8 @@ impl Toolbox {
     /// The regions the caller can see: the policy's regions plus every channel its
     /// ACL lets it read. Every listing, link index, recall and backlink query goes
     /// through this, so a channel outside the set is never even opened.
-    fn visible_regions(&self, caller: &Caller, scheme_is_empty: bool) -> Vec<Region> {
-        let mut regions = self.policy.list_visible_regions(scheme_is_empty);
+    fn visible_regions(&self, caller: &Caller) -> Vec<Region> {
+        let mut regions = self.policy.list_visible_regions(false);
         regions.extend(caller.access.read_regions());
         regions
     }
@@ -764,17 +790,14 @@ impl Toolbox {
         Ok(())
     }
 
-    /// The clean virtual path of a conventional file relative to the agents
-    /// folder (e.g. `Agents/PERSONA.md`, or `PERSONA.md` when the agents folder is
-    /// the vault root).
     fn agents_vpath(&self, relative: &str) -> Result<VirtualPath, MuninnError> {
-        let agents = self.storage.resolver().agents_dir();
-        let full = if agents.as_str().is_empty() {
-            relative.to_string()
-        } else {
-            format!("{agents}/{relative}")
-        };
-        VirtualPath::new(&full)
+        VirtualPath::new(
+            self.storage
+                .resolver()
+                .private_dir()
+                .join(relative)
+                .as_str(),
+        )
     }
 
     /// Classify a write/edit/delete/rename target against the agents-folder root
@@ -862,59 +885,45 @@ impl Toolbox {
     }
 
     /// Apply the write-side link transform to `content` for a note at `vpath`.
-    /// A no-op when the scheme is empty (no scopes, hence no suffix and no
-    /// cross-scope leak). May return a leak-guard `WriteDenied` when a shared
-    /// note links into the caller's own scope.
     fn expand_links_for(
         &self,
         scope: &Caller,
         vpath: &VirtualPath,
         content: &str,
     ) -> Result<String, MuninnError> {
-        if self.scheme().is_empty() {
-            return Ok(content.to_string());
-        }
         let resolver = self.storage.resolver();
         let region = resolver.detect_region(vpath);
-        let regions = self.visible_regions(scope, false);
-        let index = self.storage.build_link_index(scope, &regions)?;
+        let regions = self.visible_regions(scope);
+        let mut index = self.storage.build_link_index(scope, &regions)?;
+        if !index.contains(vpath.as_str().strip_suffix(".md").unwrap_or(vpath.as_str())) {
+            index.insert(vpath.as_str(), region)
+        }
         crate::wikilink::expand_links(content, scope, region, resolver, &index)
     }
 
-    /// Strip the caller's own scope suffix from link targets in `content`. A
-    /// no-op when the scheme is empty.
     fn strip_links_for(&self, scope: &str, content: &str) -> String {
-        if self.scheme().is_empty() {
-            return content.to_string();
-        }
         crate::wikilink::strip_links(content, scope, self.storage.resolver())
     }
 
     /// [`Self::expand_links_for`] over every string leaf of a property value
     /// tree destined for the note at `vpath`, recursing into arrays and nested
-    /// objects. A no-op when the scheme is empty.
+    /// objects.
     fn expand_value_links_for(
         &self,
         scope: &Caller,
         vpath: &VirtualPath,
         value: &Value,
     ) -> Result<Value, MuninnError> {
-        if self.scheme().is_empty() {
-            return Ok(value.clone());
-        }
         let resolver = self.storage.resolver();
         let region = resolver.detect_region(vpath);
-        let regions = self.visible_regions(scope, false);
+        let regions = self.visible_regions(scope);
         let index = self.storage.build_link_index(scope, &regions)?;
         crate::wikilink::expand_value_links(value, scope, region, resolver, &index)
     }
 
     /// [`Self::strip_links_for`] over every string leaf of a property value
-    /// tree. A no-op when the scheme is empty.
+    /// tree.
     fn strip_value_links_for(&self, scope: &str, value: &Value) -> Value {
-        if self.scheme().is_empty() {
-            return value.clone();
-        }
         crate::wikilink::strip_value_links(value, scope, self.storage.resolver())
     }
 
@@ -926,7 +935,8 @@ impl Toolbox {
             },
             PolicyError::WriteDenied => {
                 let resolver = self.storage.resolver();
-                let agents_dir = resolver.agents_dir().as_str();
+                let dir = resolver.private_dir();
+                let agents_dir = dir.as_str();
                 if resolver.detect_region(vpath) == Region::OutsideAgentsFolder
                     && self.policy.gate_write(Region::InsideAgentsFolder).is_ok()
                     && !agents_dir.is_empty()
@@ -997,7 +1007,7 @@ impl Toolbox {
             None => 0,
         };
 
-        let regions = self.visible_regions(&scope, self.scheme().is_empty());
+        let regions = self.visible_regions(&scope);
         let mut items: Vec<String> = self
             .storage
             .list_visible(&scope, &regions)?
@@ -1055,7 +1065,7 @@ impl Toolbox {
     }
 
     /// Gate and read one note's stored bytes for `scope`: policy gate by region,
-    /// suffix resolution, visibility check, read — no link transform. Shared by
+    /// ID resolution, visibility check, read — no link transform. Shared by
     /// every reader so their gating cannot drift.
     fn read_raw(&self, scope: &Caller, vpath: &VirtualPath) -> Result<String, MuninnError> {
         let resolver = self.storage.resolver();
@@ -1071,7 +1081,7 @@ impl Toolbox {
     }
 
     /// Read one note for `scope` with full single-read semantics: [`Self::read_raw`]
-    /// plus the own-suffix link strip. Shared by `read_memory_note` and
+    /// plus the virtual link transform. Shared by `read_memory_note` and
     /// `read_memory_notes` so the two cannot drift.
     fn read_one(&self, scope: &Caller, vpath: &VirtualPath) -> Result<String, MuninnError> {
         Ok(self.strip_links_for(scope, &self.read_raw(scope, vpath)?))
@@ -1121,7 +1131,10 @@ impl Toolbox {
         };
         let mut structured = json!({ "content": &content });
         if want_version {
-            structured["version"] = json!(content_version(raw.as_bytes()));
+            structured["version"] = json!(self.storage.version(
+                &self.storage.resolver().resolve(&scope, &vpath)?,
+                raw.as_bytes()
+            ));
         }
         if let Some(total) = total_lines {
             structured["total_lines"] = json!(total);
@@ -1192,7 +1205,7 @@ impl Toolbox {
         vpath: &VirtualPath,
     ) -> Result<Vec<String>, MuninnError> {
         let target_clean = vpath.as_str().strip_suffix(".md").unwrap_or(vpath.as_str());
-        let regions = self.visible_regions(scope, self.scheme().is_empty());
+        let regions = self.visible_regions(scope);
         Ok(self.backlinks.backlinks_in(scope, &regions, target_clean))
     }
 
@@ -1358,10 +1371,8 @@ impl Toolbox {
         // The link index is seeded with the batch's own paths before any entry
         // expands, so an entry can link to a note created by another entry of
         // the same call and resolution is independent of entry order.
-        let index = if self.scheme().is_empty() {
-            None
-        } else {
-            let regions = self.visible_regions(&scope, false);
+        let index = {
+            let regions = self.visible_regions(&scope);
             let base = self.storage.build_link_index(&scope, &regions)?;
             let pending: Vec<LinkEntry> = entries
                 .iter()
@@ -1374,7 +1385,7 @@ impl Toolbox {
                     region: *region,
                 })
                 .collect();
-            Some(crate::wikilink::seed_index(&base, &pending))
+            crate::wikilink::seed_index(&base, &pending)
         };
 
         let mut prepared = Vec::with_capacity(entries.len());
@@ -1391,12 +1402,8 @@ impl Toolbox {
                 });
             }
             self.gate_write(&scope, region, &vpath)?;
-            let content = match &index {
-                Some(index) => {
-                    crate::wikilink::expand_links(&raw_content, &scope, region, resolver, index)?
-                }
-                None => raw_content.clone(),
-            };
+            let content =
+                crate::wikilink::expand_links(&raw_content, &scope, region, resolver, &index)?;
             let physical = resolver.resolve(&scope, &vpath)?;
             if !self.storage.is_visible(&physical) {
                 return Err(MuninnError::PathNotPermitted {
@@ -1422,7 +1429,11 @@ impl Toolbox {
 
         // --- Phase 2: apply in request order. ---
         let mut results = Vec::with_capacity(prepared.len());
+        let mut created = Vec::new();
         for (path, region, physical, content, append, core_spec) in prepared {
+            if !physical.as_path().exists() {
+                created.push((results.len(), VirtualPath::new(&path)?, region));
+            }
             let written = if append {
                 // The locked read-modify-write, not precomputed bytes: an
                 // external edit between the phases must not be lost.
@@ -1443,6 +1454,11 @@ impl Toolbox {
             self.recall_on_write(&scope, region, &physical);
             self.backlinks_on_write(&scope, region, &physical);
             results.push(json!({ "path": path, "bytes_written": written }));
+        }
+        for (i, path, region) in created {
+            if let Err(error) = self.bind_pending(&scope, &path, region) {
+                results[i]["pending_links"] = json!(error.code().as_str());
+            }
         }
         Ok(ok_json(json!({ "results": results })))
     }
@@ -1493,18 +1509,10 @@ impl Toolbox {
         }
 
         let compute_next = |raw: &str| -> Result<String, MuninnError> {
-            let next = if self.scheme().is_empty() {
-                let count = raw.matches(&search).count();
-                match count {
-                    0 => return Err(MuninnError::EditSearchNotFound),
-                    1 => raw.replacen(&search, &replace, 1),
-                    n => return Err(MuninnError::EditSearchAmbiguous { count: n }),
-                }
-            } else {
+            let next =
                 crate::wikilink::edit_clean_view(raw, &scope, resolver, &search, &replace, |s| {
                     self.expand_links_for(&scope, &vpath, s)
-                })?
-            };
+                })?;
             if let Some(spec) = core_spec {
                 let clean_next = self.strip_links_for(&scope, &next);
                 Self::check_core_bounds(spec, &clean_next, &next)?;
@@ -1606,6 +1614,13 @@ impl Toolbox {
         let dest_region = resolver.detect_region(&new_vpath);
         self.gate_write(&scope, dest_region, &new_vpath)?;
 
+        if (src_region == Region::OutsideAgentsFolder)
+            != (dest_region == Region::OutsideAgentsFolder)
+        {
+            return Err(MuninnError::WriteDenied {
+                virtual_path: new_vpath.to_string(),
+            });
+        }
         let src_physical = resolver.resolve(&scope, &vpath)?;
         if !self.storage.is_visible(&src_physical) {
             return Err(MuninnError::PathNotPermitted {
@@ -1626,6 +1641,14 @@ impl Toolbox {
             });
         }
 
+        let dest_physical = if src_region != Region::OutsideAgentsFolder
+            || dest_region != Region::OutsideAgentsFolder
+        {
+            resolver.prepare_move(&scope, &vpath, &new_vpath)?;
+            resolver.resolve(&scope, &new_vpath)?
+        } else {
+            dest_physical
+        };
         let source_clean = vpath.as_str().strip_suffix(".md").unwrap_or(vpath.as_str());
         let dest_entry = LinkEntry {
             clean_path: new_vpath
@@ -1635,7 +1658,7 @@ impl Toolbox {
                 .to_string(),
             region: dest_region,
         };
-        let regions = self.visible_regions(&scope, self.scheme().is_empty());
+        let regions = self.visible_regions(&scope);
         let index = self.storage.build_link_index(&scope, &regions)?;
 
         // The moved note's own content: strip to the clean form, re-point
@@ -1643,28 +1666,23 @@ impl Toolbox {
         // destination's region against the post-rename visible set (the
         // cross-scope leak guard surfaces here, before any mutation).
         let clean_content = self.strip_links_for(&scope, &stored);
-        let (retargeted, _) = crate::wikilink::retarget_links_authored(
+        let (retargeted, _) = crate::wikilink::retarget_links(
             &clean_content,
             source_clean,
             &dest_entry,
             &scope,
-            src_region,
             dest_region,
             resolver,
-            &index,
         )?;
-        let dest_content = if self.scheme().is_empty() {
-            retargeted
-        } else {
-            let post = crate::wikilink::post_rename_index(&index, source_clean, &dest_entry);
-            crate::wikilink::expand_links(&retargeted, &scope, dest_region, resolver, &post)?
-        };
+        let post = crate::wikilink::post_rename_index(&index, source_clean, &dest_entry);
+        let dest_content =
+            crate::wikilink::expand_links(&retargeted, &scope, dest_region, resolver, &post)?;
 
         // Referrers: discovered by looking the source up in the caller's
         // reverse index (proportional to the referrer set, not the vault). Each
         // must live in a writable region; compute each rewritten content now.
         let mut rewrites: Vec<(Region, PhysicalPath, String, String)> = Vec::new();
-        let referrer_regions = self.visible_regions(&scope, self.scheme().is_empty());
+        let referrer_regions = self.visible_regions(&scope);
         for referrer in self
             .backlinks
             .backlinks_in(&scope, &referrer_regions, source_clean)
@@ -1697,7 +1715,6 @@ impl Toolbox {
                 &scope,
                 r_region,
                 resolver,
-                &index,
             )?;
             rewrites.push((r_region, r_physical, rewritten, r_content));
         }
@@ -1743,9 +1760,7 @@ impl Toolbox {
     fn read_note_properties(&self, args: &JsonObject) -> Result<CallToolResult, MuninnError> {
         let scope = self.resolve_scope(args, &["path"])?;
         let vpath = VirtualPath::new(&require_str(args, "path")?)?;
-        // Parse the stored bytes, then strip the caller's own suffix from the
-        // parsed value tree, so the property surface matches the read-path view
-        // of the body: the agent never observes its own scope suffix.
+        // Frontmatter links use the same virtual paths as body links.
         let content = self.read_raw(&scope, &vpath)?;
         let props = crate::frontmatter::parse(&content).props;
         Ok(ok_json(
@@ -1902,6 +1917,51 @@ impl Toolbox {
         Ok(ok_json(json!({ "bytes_written": written })))
     }
 
+    // Bind only exact pending paths within this channel. Never overwrite a concurrent edit.
+    fn bind_pending(
+        &self,
+        scope: &Caller,
+        vpath: &VirtualPath,
+        region: Region,
+    ) -> Result<(), MuninnError> {
+        if region == Region::OutsideAgentsFolder {
+            return Ok(());
+        }
+        let resolver = self.storage.resolver();
+        let target = vpath.as_str().strip_suffix(".md").unwrap();
+        let entry = LinkEntry {
+            clean_path: target.to_owned(),
+            region,
+        };
+        for source in self.collect_backlinks(scope, vpath)? {
+            let src = VirtualPath::new(&source)?;
+            if src == *vpath
+                || resolver.detect_region(&src) != region
+                || self
+                    .classify_root_target(scope, &src)?
+                    .is_some_and(|spec| spec.require_cas)
+            {
+                continue;
+            }
+            self.gate_write(scope, region, &src)?;
+            let physical = resolver.resolve(scope, &src)?;
+            let old = self.storage.read(&physical)?;
+            let next = crate::wikilink::bind_pending(&old, &entry, scope, resolver)?;
+            if next == old {
+                continue;
+            }
+            if let Some(spec) = self.classify_root_target(scope, &src)? {
+                Self::check_core_bounds(spec, &self.strip_links_for(scope, &next), &next)?;
+            }
+            let version = self.storage.version(&physical, old.as_bytes());
+            self.storage
+                .modify_conditional(&physical, ExpectedState::Version(&version), |_| Ok(next))?;
+            self.recall_on_write(scope, region, &physical);
+            self.backlinks_on_write(scope, region, &physical);
+        }
+        Ok(())
+    }
+
     /// Shared write path: gate by policy, enforce visibility, then run `op`.
     fn gated_write(
         &self,
@@ -1918,9 +1978,15 @@ impl Toolbox {
                 virtual_path: vpath.as_str().to_string(),
             });
         }
+        let created = !physical.as_path().exists();
         let written = op(&physical, &self.storage)?;
         self.recall_on_write(scope, region, &physical);
         self.backlinks_on_write(scope, region, &physical);
+        if created && let Err(error) = self.bind_pending(scope, vpath, region) {
+            return Ok(ok_json(
+                json!({"bytes_written":written,"pending_links":error.code().as_str()}),
+            ));
+        }
         Ok(ok_json(json!({ "bytes_written": written })))
     }
 
@@ -1975,7 +2041,7 @@ impl Toolbox {
             None => 0,
         };
 
-        let regions = self.visible_regions(&scope, self.scheme().is_empty());
+        let regions = self.visible_regions(&scope);
         let query = RecallQuery {
             text,
             regex,

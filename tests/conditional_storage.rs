@@ -11,7 +11,7 @@ use muninn::storage::{ExpectedState, Storage, content_version};
 fn storage(root: &std::path::Path) -> Storage {
     let resolver = PathResolver::new(
         root.canonicalize().unwrap(),
-        Utf8PathBuf::from("Agents"),
+        Utf8PathBuf::from("Managed"),
         Scheme::parse("").unwrap(),
     );
     let locks = std::sync::Arc::new(

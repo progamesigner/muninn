@@ -50,7 +50,7 @@ fn build_vault() -> TempDir {
     let tmp = TempDir::new().unwrap();
     for i in 0..NOTES {
         let scope = scope_name(i % SCOPES);
-        tmp.child(format!("Agents/{scope}/topics/note-{i}.{scope}.md"))
+        tmp.child(format!("Agents/@{scope}/topics/note-{i}.{i:016x}.md"))
             .write_str(&body(i))
             .unwrap();
     }
@@ -161,7 +161,7 @@ fn own_write_update(c: &mut Criterion) {
     engine.warm();
     // Note 0 lives in scope 0; `on_write` re-reads it and upserts in place,
     // which is exactly the server's synchronous post-write index update.
-    let vpath = VirtualPath::new("Agents/topics/note-0.md").unwrap();
+    let vpath = VirtualPath::new("Agents/@/topics/note-0.md").unwrap();
     let physical = resolver(&vault).resolve(&scope, &vpath).unwrap();
     c.bench_function("recall/own_write_update", |b| {
         b.iter(|| engine.on_write(&scope, Region::InsideAgentsFolder, black_box(&physical)))

@@ -1,22 +1,4 @@
-//! Channels: cross-agent shared folders with a per-scope ACL.
-//!
-//! A channel is a folder under `MUNINN_CHANNELS_DIR` that several scopes may read
-//! and write. It is a third region next to the per-scope agents folder and the
-//! shared outside region. Notes inside carry no scope suffix, and the region is
-//! default-deny: anything under the channels directory that no configured channel
-//! covers is unreachable.
-//!
-//! ## Reader sets
-//!
-//! Every note has a reader set: `Private` is one scope, `Channel(X)` the scopes the
-//! ACL of `X` lists, and `Global` everyone the policy lets read the outside region.
-//! A link may only point at a note whose reader set contains the linking note's
-//! readers — see [`may_link`]. That is what stops a channel note from naming a
-//! private note, another channel, or itself becoming visible in a wider region.
-//!
-//! The ACL is evaluated against the caller's scope *map* (placeholder → value),
-//! never against the rendered scope string: a rendered scope can be ambiguous when
-//! values contain the scheme's separator.
+//! Private channel roots are implicit. All other children require explicit ACLs.
 
 use std::collections::BTreeMap;
 
@@ -134,6 +116,12 @@ fn overlaps(a: &Utf8Path, b: &Utf8Path) -> bool {
 }
 
 impl ChannelSet {
+    pub(crate) fn empty(dir: Utf8PathBuf) -> Self {
+        Self {
+            dir,
+            channels: Vec::new(),
+        }
+    }
     /// No channels, and no reserved directory (used when the feature cannot apply,
     /// e.g. the agents folder is the vault root, and by tests).
     pub fn disabled() -> ChannelSet {
@@ -143,23 +131,13 @@ impl ChannelSet {
         }
     }
 
-    /// A set that reserves `dir` but configures no channel: every path under `dir`
-    /// is denied.
-    pub fn reserved(dir: &str) -> Result<ChannelSet, MuninnError> {
-        Ok(ChannelSet {
-            dir: parse_folder(dir, "MUNINN_CHANNELS_DIR")?,
-            channels: Vec::new(),
-        })
-    }
-
-    /// Parse and validate the channels file against the active scheme and agents
-    /// folder. Errors name the offending channel by position, never echo scope values.
-    pub fn parse(
-        text: &str,
-        dir: &str,
-        scheme: &Scheme,
-        agents_dir: &Utf8Path,
-    ) -> Result<ChannelSet, MuninnError> {
+    pub fn parse(text: &str, scheme: &Scheme, agents: &Utf8Path) -> Result<Self, MuninnError> {
+        if scheme.placeholders().is_empty() || agents.as_str().is_empty() {
+            return Err(config_err(
+                "channels require an agents directory and a scope",
+            ));
+        }
+        let dir = agents.to_owned();
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct File {
@@ -185,13 +163,6 @@ impl ChannelSet {
             ))
         })?;
 
-        let dir = parse_folder(dir, "MUNINN_CHANNELS_DIR")?;
-        if overlaps(&dir, agents_dir) {
-            return Err(config_err(format!(
-                "MUNINN_CHANNELS_DIR ({dir}) must not overlap MUNINN_AGENTS_DIR ({agents_dir})"
-            )));
-        }
-
         let placeholders = scheme.placeholders();
         let mut channels: Vec<Channel> = Vec::new();
         for (index, entry) in file.channels.iter().enumerate() {
@@ -199,13 +170,13 @@ impl ChannelSet {
             let path = parse_folder(&entry.path, &format!("channel {n} path"))?;
             if !path.starts_with(&dir) || path == dir {
                 return Err(config_err(format!(
-                    "channel {n} path must be inside MUNINN_CHANNELS_DIR ({dir}): {path}"
+                    "channel {n} path must be inside MUNINN_AGENTS_DIR ({dir}): {path}"
                 )));
             }
-            if overlaps(&path, agents_dir) {
-                return Err(config_err(format!(
-                    "channel {n} path overlaps MUNINN_AGENTS_DIR ({agents_dir}): {path}"
-                )));
+            if path.parent() != Some(agents) || path.file_name().unwrap().starts_with('@') {
+                return Err(config_err(
+                    "shared channels must be direct children without an @ prefix",
+                ));
             }
             if let Some(other) = channels.iter().position(|c| overlaps(&c.path, &path)) {
                 return Err(config_err(format!(
@@ -293,6 +264,16 @@ impl ChannelSet {
     }
 
     /// The channels the scope (placeholder → value) may read and write.
+    pub(crate) fn covers(&self, source: ChannelId, target: ChannelId) -> bool {
+        let readers = |id: ChannelId| &self.channels[usize::from(id.0)].read;
+        readers(source).iter().all(|a| {
+            readers(target).iter().any(|b| {
+                a.iter()
+                    .all(|(key, value)| matches!(b[key], ScopeMatcher::Any) || &b[key] == value)
+            })
+        })
+    }
+
     pub fn access(&self, scope: &BTreeMap<String, String>) -> ChannelAccess {
         let matches = |entries: &[GrantEntry]| {
             entries.iter().any(|entry| {
@@ -316,11 +297,14 @@ impl ChannelSet {
 
     /// A stable description of everything that decides which files a channel index
     /// or the shared index ingests: the reserved directory and each channel path.
-    /// ACL entries are left out on purpose — they gate queries, not ingestion.
+    /// Link visibility also depends on every channel's readers.
     pub fn fingerprint_text(&self) -> String {
         let mut out = format!("channels_dir={}\n", self.dir);
         for channel in &self.channels {
-            out.push_str(&format!("channel={}\n", channel.path));
+            out.push_str(&format!(
+                "channel={} readers={:?}\n",
+                channel.path, channel.read
+            ));
         }
         out
     }
@@ -386,7 +370,7 @@ mod tests {
     }
 
     fn set(json: &str) -> Result<ChannelSet, MuninnError> {
-        ChannelSet::parse(json, "Channels", &scheme(), Utf8Path::new("Agents"))
+        ChannelSet::parse(json, &scheme(), Utf8Path::new("Agents"))
     }
 
     fn scope(agent: &str, user: &str) -> BTreeMap<String, String> {
@@ -397,10 +381,10 @@ mod tests {
     }
 
     const TWO: &str = r#"{"channels":[
-        {"path":"Channels/a-xyz",
+        {"path":"Agents/a-xyz",
          "read":[{"agent":"default","user":"a"},{"agent":"abcc","user":"xyz"}],
          "write":[{"agent":"default","user":"a"}]},
-        {"path":"Channels/open","read":[{"agent":"*","user":"*"}],"write":[]}
+        {"path":"Agents/open","read":[{"agent":"*","user":"*"}],"write":[]}
     ]}"#;
 
     #[test]
@@ -418,7 +402,7 @@ mod tests {
     #[test]
     fn write_without_read_grants_nothing() {
         let s = set(
-            r#"{"channels":[{"path":"Channels/x","read":[],"write":[{"agent":"*","user":"*"}]}]}"#,
+            r#"{"channels":[{"path":"Agents/x","read":[],"write":[{"agent":"*","user":"*"}]}]}"#,
         )
         .unwrap();
         let a = s.access(&scope("a", "b"));
@@ -429,21 +413,15 @@ mod tests {
     fn classify_denies_unconfigured_paths_under_the_dir() {
         let s = set(TWO).unwrap();
         let c = |p: &str| s.classify(Utf8Path::new(p));
-        assert_eq!(
-            c("Channels/a-xyz/n.md"),
-            ChannelClass::Channel(ChannelId(0))
-        );
-        assert_eq!(
-            c("Channels/open/d/n.md"),
-            ChannelClass::Channel(ChannelId(1))
-        );
-        assert_eq!(c("Channels/other/n.md"), ChannelClass::Unconfigured);
-        assert_eq!(c("Channels/n.md"), ChannelClass::Unconfigured);
-        assert_eq!(c("Channels/a-xyz-evil/n.md"), ChannelClass::Unconfigured);
+        assert_eq!(c("Agents/a-xyz/n.md"), ChannelClass::Channel(ChannelId(0)));
+        assert_eq!(c("Agents/open/d/n.md"), ChannelClass::Channel(ChannelId(1)));
+        assert_eq!(c("Agents/other/n.md"), ChannelClass::Unconfigured);
+        assert_eq!(c("Agents/n.md"), ChannelClass::Unconfigured);
+        assert_eq!(c("Agents/a-xyz-evil/n.md"), ChannelClass::Unconfigured);
         assert_eq!(c("Notes/n.md"), ChannelClass::None);
         // A case variant must never alias a configured channel or escape the dir.
-        assert_eq!(c("channels/a-xyz/n.md"), ChannelClass::Unconfigured);
-        assert_eq!(c("CHANNELS/other/n.md"), ChannelClass::Unconfigured);
+        assert_eq!(c("agents/a-xyz/n.md"), ChannelClass::Unconfigured);
+        assert_eq!(c("AGENTS/other/n.md"), ChannelClass::Unconfigured);
     }
 
     #[test]
@@ -451,69 +429,42 @@ mod tests {
         let bad = |json: &str| set(json).unwrap_err().to_string();
         assert!(bad(r#"{"channels":[{"path":"Elsewhere/x"}]}"#).contains("inside"));
         assert!(bad(r#"{"channels":[{"path":"Channels"}]}"#).contains("inside"));
-        assert!(bad(r#"{"channels":[{"path":"Channels/../Agents/x"}]}"#).contains("traversal"));
-        assert!(bad(r#"{"channels":[{"path":"/Channels/x"}]}"#).contains("relative"));
+        assert!(bad(r#"{"channels":[{"path":"Agents/../Agents/x"}]}"#).contains("traversal"));
+        assert!(bad(r#"{"channels":[{"path":"/Agents/x"}]}"#).contains("relative"));
         assert!(
-            bad(r#"{"channels":[{"path":"Channels/x"},{"path":"Channels/x/y"}]}"#)
+            bad(r#"{"channels":[{"path":"Agents/x"},{"path":"Agents/x/y"}]}"#)
+                .contains("direct children")
+        );
+        assert!(
+            bad(r#"{"channels":[{"path":"Agents/x"},{"path":"Agents/X"}]}"#)
                 .contains("overlaps channel 1")
         );
         assert!(
-            bad(r#"{"channels":[{"path":"Channels/x"},{"path":"Channels/X"}]}"#)
-                .contains("overlaps channel 1")
-        );
-        assert!(
-            bad(r#"{"channels":[{"path":"Channels/x","read":[{"agent":"a","bogus":"b","user":"c"}]}]}"#)
+            bad(r#"{"channels":[{"path":"Agents/x","read":[{"agent":"a","bogus":"b","user":"c"}]}]}"#)
                 .contains("unknown scope key")
         );
         assert!(
-            bad(r#"{"channels":[{"path":"Channels/x","read":[{"agent":"a"}]}]}"#)
+            bad(r#"{"channels":[{"path":"Agents/x","read":[{"agent":"a"}]}]}"#)
                 .contains("omits scope key 'user'")
         );
         assert!(
-            bad(r#"{"channels":[{"path":"Channels/x","read":[{"agent":"a*","user":"c"}]}]}"#)
+            bad(r#"{"channels":[{"path":"Agents/x","read":[{"agent":"a*","user":"c"}]}]}"#)
                 .contains("exact string")
         );
-        assert!(bad(r#"{"channels":[{"path":"Channels/x","extra":1}]}"#).contains("not valid"));
+        assert!(bad(r#"{"channels":[{"path":"Agents/x","extra":1}]}"#).contains("not valid"));
         assert!(bad("nope").contains("not valid"));
-        assert!(bad(r#"{"channels":[{"path":"Channels/.team"}]}"#).contains("hidden"));
-        let err = ChannelSet::parse(
-            r#"{"channels":[]}"#,
-            ".shared",
-            &scheme(),
-            Utf8Path::new("Agents"),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("hidden"), "{err}");
+        assert!(bad(r#"{"channels":[{"path":"Agents/.team"}]}"#).contains("hidden"));
+        assert!(bad(r#"{"channels":[{"path":"Agents/@bot.user"}]}"#).contains("@"));
     }
 
     #[test]
-    fn dir_may_not_overlap_the_agents_folder() {
-        let err = ChannelSet::parse(
-            r#"{"channels":[]}"#,
-            "Agents/Channels",
-            &scheme(),
-            Utf8Path::new("Agents"),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("overlap"));
-        let err = ChannelSet::parse(
-            r#"{"channels":[]}"#,
-            "Channels",
-            &scheme(),
-            Utf8Path::new("Channels/inner"),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("overlap"));
-    }
-
-    #[test]
-    fn fingerprint_text_tracks_dir_and_paths_but_not_acl() {
+    fn fingerprint_tracks_paths_and_readers() {
         let a = set(TWO).unwrap().fingerprint_text();
-        let other_acl = set(r#"{"channels":[{"path":"Channels/a-xyz"},{"path":"Channels/open"}]}"#)
+        let other_acl = set(r#"{"channels":[{"path":"Agents/a-xyz"},{"path":"Agents/open"}]}"#)
             .unwrap()
             .fingerprint_text();
-        assert_eq!(a, other_acl);
-        let renamed = set(r#"{"channels":[{"path":"Channels/b"},{"path":"Channels/open"}]}"#)
+        assert_ne!(a, other_acl);
+        let renamed = set(r#"{"channels":[{"path":"Agents/b"},{"path":"Agents/open"}]}"#)
             .unwrap()
             .fingerprint_text();
         assert_ne!(a, renamed);

@@ -3,6 +3,7 @@
 //! [`Toolbox`] directly — the same path the MCP `call_tool` handler uses — so the
 //! transform is exercised end to end alongside scope resolution and policy gating.
 
+mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,11 +32,7 @@ fn toolbox(tmp: &TempDir, policy: Policy) -> Toolbox {
     let storage = {
         let resolver = mk();
         let locks = std::sync::Arc::new(
-            muninn::write_locks::WriteLocks::new(
-                &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
-                256,
-            )
-            .unwrap(),
+            muninn::write_locks::WriteLocks::new(&tmp.path().join(".test-locks"), 256).unwrap(),
         );
         Storage::new(resolver, true, false, &[], locks)
     };
@@ -54,12 +51,8 @@ fn toolbox(tmp: &TempDir, policy: Policy) -> Toolbox {
             Arc::new({
                 let resolver = mk();
                 let locks = std::sync::Arc::new(
-                    muninn::write_locks::WriteLocks::new(
-                        &std::env::temp_dir()
-                            .join(format!("muninn-test-locks-{}", std::process::id())),
-                        256,
-                    )
-                    .unwrap(),
+                    muninn::write_locks::WriteLocks::new(&tmp.path().join(".test-locks"), 256)
+                        .unwrap(),
                 );
                 Storage::new(resolver, true, false, &[], locks)
             }),
@@ -101,12 +94,12 @@ fn read_content(tb: &Toolbox, path: &str) -> String {
         .to_string()
 }
 
-/// Create the caller's own-scope note `Agents/topics/rust.md` so links resolve.
+/// Create the caller's own-scope note `Agents/@/topics/rust.md` so links resolve.
 fn seed_rust(tb: &Toolbox) {
     call(
         tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","content":"the rust note"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","content":"the rust note"}),
     )
     .unwrap();
 }
@@ -119,19 +112,23 @@ fn write_expands_own_scope_link_on_disk_and_read_strips_it() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/index.md","content":"see [[rust]]"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/index.md","content":"see [[rust]]"}),
     )
     .unwrap();
 
     // On disk the link carries the caller's suffix so Obsidian can resolve it.
-    let physical = tmp
-        .path()
-        .join("Agents/jarvis.tony/notes/index.jarvis.tony.md");
+    let physical = common::note(tmp.path(), "Agents/@jarvis.tony/notes/index.md");
     let raw = std::fs::read_to_string(&physical).unwrap();
-    assert_eq!(raw, "see [[rust.jarvis.tony]]");
+    assert_eq!(
+        raw,
+        "see [[rust.id|rust]]".replace("rust.id", &common::stem(tmp.path(), "topics/rust"))
+    );
 
     // Read presents only the clean shortest name.
-    assert_eq!(read_content(&tb, "Agents/notes/index.md"), "see [[rust]]");
+    assert_eq!(
+        read_content(&tb, "Agents/@/notes/index.md"),
+        "see [[Agents/@/topics/rust|rust]]"
+    );
 }
 
 /// A `.md`-suffixed wikilink target resolves and persists exactly like the
@@ -144,21 +141,23 @@ fn md_suffixed_wikilink_persists_extensionless_and_reads_back_clean() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/index.md","content":"see [[rust.md|the Rust note]]"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/index.md","content":"see [[rust.md|the Rust note]]"}),
     )
     .unwrap();
 
     // On disk the link carries the caller's suffix and drops the `.md`.
-    let physical = tmp
-        .path()
-        .join("Agents/jarvis.tony/notes/index.jarvis.tony.md");
+    let physical = common::note(tmp.path(), "Agents/@jarvis.tony/notes/index.md");
     let raw = std::fs::read_to_string(&physical).unwrap();
-    assert_eq!(raw, "see [[rust.jarvis.tony|the Rust note]]");
+    assert_eq!(
+        raw,
+        "see [[rust.id|the Rust note]]"
+            .replace("rust.id", &common::stem(tmp.path(), "topics/rust"))
+    );
 
     // Read presents the clean extension-less form.
     assert_eq!(
-        read_content(&tb, "Agents/notes/index.md"),
-        "see [[rust|the Rust note]]"
+        read_content(&tb, "Agents/@/notes/index.md"),
+        "see [[Agents/@/topics/rust|the Rust note]]"
     );
 }
 
@@ -170,7 +169,7 @@ fn edit_search_matches_clean_link_form() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/index.md","content":"see [[rust]] here"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/index.md","content":"see [[rust]] here"}),
     )
     .unwrap();
 
@@ -180,15 +179,15 @@ fn edit_search_matches_clean_link_form() {
         &tb,
         "edit_memory_note",
         json!({
-            "agent":"jarvis","user":"tony","path":"Agents/notes/index.md",
-            "search_string":"see [[rust]] here","replace_string":"now [[rust]] there"
+            "agent":"jarvis","user":"tony","path":"Agents/@/notes/index.md",
+            "search_string":"see [[Agents/@/topics/rust|rust]] here","replace_string":"now [[Agents/@/topics/rust|rust]] there"
         }),
     )
     .expect("edit must match the stored suffixed link");
 
     assert_eq!(
-        read_content(&tb, "Agents/notes/index.md"),
-        "now [[rust]] there"
+        read_content(&tb, "Agents/@/notes/index.md"),
+        "now [[Agents/@/topics/rust|rust]] there"
     );
 }
 
@@ -200,37 +199,38 @@ fn edit_search_may_cut_through_a_link() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/index.md",
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/index.md",
                "content":"a [[rust]] b\nc [[rust|alias]] d\n"}),
     )
     .unwrap();
 
     for (search, replace) in [
         ("rust]] b", "rust]] B"),
-        ("c [[ru", "C [[ru"),
+        ("c [[Agents/@/topics/ru", "C [[Agents/@/topics/ru"),
         ("alias]] d", "other]] D"),
     ] {
         call(
             &tb,
             "edit_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":"Agents/notes/index.md",
+            json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/index.md",
                    "search_string":search,"replace_string":replace}),
         )
         .unwrap_or_else(|e| panic!("edit {search:?} must match: {e}"));
     }
 
     assert_eq!(
-        read_content(&tb, "Agents/notes/index.md"),
-        "a [[rust]] B\nC [[rust|other]] D\n"
+        read_content(&tb, "Agents/@/notes/index.md"),
+        "a [[Agents/@/topics/rust|rust]] B\nC [[Agents/@/topics/rust|other]] D\n"
     );
-    let disk = std::fs::read_to_string(
-        tmp.path()
-            .join("Agents/jarvis.tony/notes/index.jarvis.tony.md"),
-    )
+    let disk = std::fs::read_to_string(common::note(
+        tmp.path(),
+        "Agents/@jarvis.tony/notes/index.md",
+    ))
     .unwrap();
     assert_eq!(
         disk,
-        "a [[rust.jarvis.tony]] B\nC [[rust.jarvis.tony|other]] D\n"
+        "a [[rust.id|rust]] B\nC [[rust.id|other]] D\n"
+            .replace("rust.id", &common::stem(tmp.path(), "topics/rust"))
     );
 }
 
@@ -242,20 +242,24 @@ fn edit_keeps_stored_bytes_outside_the_edited_range() {
     // A human wrote an unsuffixed own-scope link in Obsidian; an unrelated edit must not touch it.
     let disk_path = tmp
         .path()
-        .join("Agents/jarvis.tony/notes/index.jarvis.tony.md");
+        .join("Agents/@jarvis.tony/notes/index.0123456789abcdef.md");
     std::fs::create_dir_all(disk_path.parent().unwrap()).unwrap();
     std::fs::write(&disk_path, "keep [[rust]] as is\nedit me\n").unwrap();
 
     call(
         &tb,
         "edit_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/index.md",
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/index.md",
                "search_string":"edit me","replace_string":"see [[rust]]"}),
     )
     .unwrap();
 
     let disk = std::fs::read_to_string(&disk_path).unwrap();
-    assert_eq!(disk, "keep [[rust]] as is\nsee [[rust.jarvis.tony]]\n");
+    assert_eq!(
+        disk,
+        "keep [[rust]] as is\nsee [[rust.id|rust]]\n"
+            .replace("rust.id", &common::stem(tmp.path(), "topics/rust"))
+    );
 }
 
 #[test]
@@ -266,14 +270,14 @@ fn edit_ambiguity_is_counted_in_the_clean_view() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/index.md",
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/index.md",
                "content":"[[rust]] and [[rust]]"}),
     )
     .unwrap();
     let res = call(
         &tb,
         "edit_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/index.md",
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/index.md",
                "search_string":"rust]]","replace_string":"x]]"}),
     );
     match res {
@@ -290,7 +294,7 @@ fn shared_file_linking_to_scoped_note_is_rejected() {
     let res = call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Actions/release.md","content":"ship [[rust]]"}),
+        json!({"agent":"jarvis","user":"tony","path":"Actions/release.md","content":"ship [[Agents/@/topics/rust]]"}),
     );
     match res {
         Err(e) => assert_eq!(e.code().as_str(), "write_denied"),
@@ -307,10 +311,13 @@ fn dangling_link_is_preserved() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/index.md","content":"see [[ghost]]"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/index.md","content":"see [[ghost]]"}),
     )
     .unwrap();
-    assert_eq!(read_content(&tb, "Agents/notes/index.md"), "see [[ghost]]");
+    assert_eq!(
+        read_content(&tb, "Agents/@/notes/index.md"),
+        "see [[Agents/@/ghost]]"
+    );
 }
 
 #[test]
@@ -322,15 +329,16 @@ fn core_file_links_expand_on_disk_and_strip_in_session_context() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/MEMORY.md","content":"- [[rust]] — the rust note"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/MEMORY.md","content":"- [[rust]] — the rust note"}),
     )
     .unwrap();
 
     // On disk the core file carries the suffixed link (Obsidian-resolvable).
-    let physical = tmp.path().join("Agents/jarvis.tony/MEMORY.jarvis.tony.md");
+    let physical = common::note(tmp.path(), "Agents/@jarvis.tony/MEMORY.md");
     assert_eq!(
         std::fs::read_to_string(&physical).unwrap(),
-        "- [[rust.jarvis.tony]] — the rust note"
+        "- [[rust.id|rust]] — the rust note"
+            .replace("rust.id", &common::stem(tmp.path(), "topics/rust"))
     );
 
     // load_session_context renders the clean shortest name.
@@ -345,7 +353,7 @@ fn core_file_links_expand_on_disk_and_strip_in_session_context() {
         .as_str()
         .unwrap()
         .to_string();
-    assert!(rendered.contains("- [[rust]] — the rust note"));
+    assert!(rendered.contains("- [[Agents/@/topics/rust|rust]] — the rust note"));
     assert!(!rendered.contains("rust.jarvis.tony"));
 }
 
@@ -357,20 +365,18 @@ fn heartbeat_links_expand_on_disk() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/HEARTBEAT.md","content":"working on [[rust]]"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/HEARTBEAT.md","content":"working on [[rust]]"}),
     )
     .unwrap();
-    let physical = tmp
-        .path()
-        .join("Agents/jarvis.tony/HEARTBEAT.jarvis.tony.md");
+    let physical = common::note(tmp.path(), "Agents/@jarvis.tony/HEARTBEAT.md");
     assert_eq!(
         std::fs::read_to_string(&physical).unwrap(),
-        "working on [[rust.jarvis.tony]]"
+        "working on [[rust.id|rust]]".replace("rust.id", &common::stem(tmp.path(), "topics/rust"))
     );
     // Reading it back via read_memory_note strips the suffix.
     assert_eq!(
-        read_content(&tb, "Agents/HEARTBEAT.md"),
-        "working on [[rust]]"
+        read_content(&tb, "Agents/@/HEARTBEAT.md"),
+        "working on [[Agents/@/topics/rust|rust]]"
     );
 }
 
@@ -383,7 +389,7 @@ fn property_round_trip_matches_body_round_trip() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/a.md",
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/a.md",
                "content":"---\nrelated: \"[[rust]]\"\n---\nbody\n"}),
     )
     .unwrap();
@@ -391,30 +397,38 @@ fn property_round_trip_matches_body_round_trip() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/b.md","content":"body\n"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/b.md","content":"body\n"}),
     )
     .unwrap();
     call(
         &tb,
         "update_note_properties",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/b.md",
-               "properties_json": json!({ "related": "[[rust]]" }).to_string()}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/b.md",
+               "properties_json": json!({ "related": "[[Agents/@/topics/rust|rust]]" }).to_string()}),
     )
     .unwrap();
 
     // Both persist the suffixed Obsidian-resolvable form.
     for f in ["a", "b"] {
-        let raw = std::fs::read_to_string(
-            tmp.path()
-                .join(format!("Agents/jarvis.tony/notes/{f}.jarvis.tony.md")),
-        )
+        let raw = std::fs::read_to_string(common::note(
+            tmp.path(),
+            &format!("Agents/@jarvis.tony/notes/{f}.md"),
+        ))
         .unwrap();
-        assert!(raw.contains("[[rust.jarvis.tony]]"), "{f}: {raw}");
+        assert!(
+            raw.contains(
+                &"[[rust.id|rust]]".replace("rust.id", &common::stem(tmp.path(), "topics/rust"))
+            ),
+            "{f}: {raw}"
+        );
     }
     // Both the content view and the property view present the clean form.
-    for path in ["Agents/notes/a.md", "Agents/notes/b.md"] {
+    for path in ["Agents/@/notes/a.md", "Agents/@/notes/b.md"] {
         let content = read_content(&tb, path);
-        assert!(content.contains("[[rust]]"), "{path}: {content}");
+        assert!(
+            content.contains("[[Agents/@/topics/rust|rust]]"),
+            "{path}: {content}"
+        );
         assert!(!content.contains("jarvis.tony"), "{path}: {content}");
         let props = call(
             &tb,
@@ -426,7 +440,7 @@ fn property_round_trip_matches_body_round_trip() {
         .unwrap();
         assert_eq!(
             props["properties"],
-            json!({ "related": "[[rust]]" }),
+            json!({ "related": "[[Agents/@/topics/rust|rust]]" }),
             "{path}"
         );
     }
@@ -440,26 +454,26 @@ fn property_only_link_counts_toward_backlinks() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/memo.md","content":"no body links"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/memo.md","content":"no body links"}),
     )
     .unwrap();
     call(
         &tb,
         "update_note_properties",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/memo.md",
-               "properties_json": json!({ "related": "[[rust]]" }).to_string()}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/memo.md",
+               "properties_json": json!({ "related": "[[Agents/@/topics/rust|rust]]" }).to_string()}),
     )
     .unwrap();
 
     let body = call(
         &tb,
         "read_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","backlinks":true}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","backlinks":true}),
     )
     .unwrap()
     .structured_content
     .unwrap();
-    assert_eq!(body["backlinks"], json!(["Agents/notes/memo.md"]));
+    assert_eq!(body["backlinks"], json!(["Agents/@/notes/memo.md"]));
 }
 
 #[test]
@@ -474,20 +488,18 @@ fn shared_link_from_own_scope_note_stays_clean() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/index.md","content":"see [[release]]"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/index.md","content":"see [[/Actions/release]]"}),
     )
     .unwrap();
 
     // Persisted without a suffix (shared notes resolve for every scope).
-    let physical = tmp
-        .path()
-        .join("Agents/jarvis.tony/notes/index.jarvis.tony.md");
+    let physical = common::note(tmp.path(), "Agents/@jarvis.tony/notes/index.md");
     assert_eq!(
         std::fs::read_to_string(&physical).unwrap(),
-        "see [[release]]"
+        "see [[Actions/release]]"
     );
     assert_eq!(
-        read_content(&tb, "Agents/notes/index.md"),
-        "see [[release]]"
+        read_content(&tb, "Agents/@/notes/index.md"),
+        "see [[/Actions/release]]"
     );
 }

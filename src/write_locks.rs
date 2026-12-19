@@ -50,6 +50,17 @@ fn open_lock(path: &Path) -> Result<File, MuninnError> {
 }
 
 impl WriteLocks {
+    pub(crate) fn catalog_lock(&self, read: bool) -> Result<File, MuninnError> {
+        let file = open_lock(&self.dir.join("notes.lock"))?;
+        (if read {
+            file.lock_shared()
+        } else {
+            file.lock()
+        })
+        .map_err(|e| MuninnError::io("locking note catalog", &e))?;
+        Ok(file)
+    }
+
     pub fn new(dir: &Path, stripes: usize) -> Result<Self, MuninnError> {
         if !dir.is_absolute() || !(1..=MAX_STRIPES).contains(&stripes) {
             return Err(MuninnError::Config {

@@ -57,7 +57,7 @@ async fn resource_template_and_read_render_context() {
     service
         .call_tool(
             CallToolRequestParams::new("write_memory_note").with_arguments(
-                json!({"agent":"jarvis","user":"tony","path":"Agents/PERSONA.md","content":"PERSONA-BODY"})
+                json!({"agent":"jarvis","user":"tony","path":"Agents/@/PERSONA.md","content":"PERSONA-BODY"})
                     .as_object()
                     .unwrap()
                     .clone(),
@@ -113,7 +113,7 @@ async fn bootstrap_and_layout_resources_render() {
     service
         .call_tool(
             CallToolRequestParams::new("write_memory_note").with_arguments(
-                json!({"agent":"jarvis","user":"tony","path":"Agents/RULES.md","content":"RULES-BODY"})
+                json!({"agent":"jarvis","user":"tony","path":"Agents/@/RULES.md","content":"RULES-BODY"})
                     .as_object()
                     .unwrap()
                     .clone(),
@@ -182,7 +182,7 @@ async fn prompt_lists_args_and_renders() {
     service
         .call_tool(
             CallToolRequestParams::new("write_memory_note").with_arguments(
-                json!({"agent":"jarvis","user":"tony","path":"Agents/PERSONA.md","content":"PROMPT-PERSONA"})
+                json!({"agent":"jarvis","user":"tony","path":"Agents/@/PERSONA.md","content":"PROMPT-PERSONA"})
                     .as_object()
                     .unwrap()
                     .clone(),

@@ -3,7 +3,7 @@ source: tests/schema_snapshots.rs
 expression: "recall_schema_for(\"<agent>.<user>\")"
 ---
 {
-  "description": "Search notes by `query`, `regex`, `filters` (required; pass `[]` for none), or `modified_after`/`modified_before`. Returns ranked `{ path, score, snippets, modified_at }`.",
+  "description": "Search notes by `query`, `regex`, `filters` (required; pass `[]` for none), or `modified_after`/`modified_before`. Returns ranked `{ path, score, snippets, modified_at }`. Use Agents/@/ for private notes or Agents/<channel>/ for shared notes. Reuse listed paths without IDs.",
   "input_schema": {
     "additionalProperties": false,
     "properties": {

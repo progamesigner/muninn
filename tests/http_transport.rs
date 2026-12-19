@@ -735,7 +735,7 @@ async fn scoped_token_confined_to_its_grant_on_tools() {
             CallToolRequestParams::new("write_memory_note").with_arguments(
                 json!({
                     "agent": "friday", "user": "tony",
-                    "path": "Agents/topics/note.md", "content": "nope"
+                    "path": "Agents/@/topics/note.md", "content": "nope"
                 })
                 .as_object()
                 .unwrap()
@@ -746,7 +746,7 @@ async fn scoped_token_confined_to_its_grant_on_tools() {
         .unwrap();
     assert_scope_denied(&denied, "agent");
     // Deny-before-IO: nothing was written for the foreign scope.
-    assert!(!tmp.path().join("Agents/friday.tony").exists());
+    assert!(!tmp.path().join("Agents/@friday.tony").exists());
 
     service.cancel().await.unwrap();
     child.kill().await.unwrap();

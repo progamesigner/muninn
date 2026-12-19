@@ -9,6 +9,8 @@ pub mod config;
 pub mod error;
 pub mod frontmatter;
 pub mod mcp;
+pub mod migration;
+mod notes;
 pub mod path;
 pub mod policy;
 pub mod recall;

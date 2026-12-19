@@ -5,6 +5,7 @@
 //! handler uses — so each scenario exercises scope extraction, path resolution,
 //! policy gating, visibility filtering, and storage end to end.
 
+mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -50,11 +51,7 @@ fn backlink_engine(
     Arc::new(BacklinkEngine::new(
         Arc::new({
             let locks = std::sync::Arc::new(
-                muninn::write_locks::WriteLocks::new(
-                    &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
-                    256,
-                )
-                .unwrap(),
+                muninn::write_locks::WriteLocks::new(&tmp.path().join(".test-locks"), 256).unwrap(),
             );
             Storage::new(resolver, true, false, &[], locks)
         }),
@@ -80,11 +77,7 @@ fn recall_toolbox_tz(tmp: &TempDir, timezone: Tz) -> Toolbox {
     let storage = {
         let resolver = mk();
         let locks = std::sync::Arc::new(
-            muninn::write_locks::WriteLocks::new(
-                &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
-                256,
-            )
-            .unwrap(),
+            muninn::write_locks::WriteLocks::new(&tmp.path().join(".test-locks"), 256).unwrap(),
         );
         Storage::new(resolver, true, false, &[], locks)
     };
@@ -100,11 +93,7 @@ fn recall_toolbox_tz(tmp: &TempDir, timezone: Tz) -> Toolbox {
         Arc::new({
             let resolver = mk();
             let locks = std::sync::Arc::new(
-                muninn::write_locks::WriteLocks::new(
-                    &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
-                    256,
-                )
-                .unwrap(),
+                muninn::write_locks::WriteLocks::new(&tmp.path().join(".test-locks"), 256).unwrap(),
             );
             Storage::new(resolver, true, false, &[], locks)
         }),
@@ -156,11 +145,7 @@ fn frozen_toolbox_policy(tmp: &TempDir, backend: RecallBackendKind, policy: Poli
     let storage = {
         let resolver = mk();
         let locks = std::sync::Arc::new(
-            muninn::write_locks::WriteLocks::new(
-                &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
-                256,
-            )
-            .unwrap(),
+            muninn::write_locks::WriteLocks::new(&tmp.path().join(".test-locks"), 256).unwrap(),
         );
         Storage::new(resolver, true, false, &[], locks)
     };
@@ -176,11 +161,7 @@ fn frozen_toolbox_policy(tmp: &TempDir, backend: RecallBackendKind, policy: Poli
         Arc::new({
             let resolver = mk();
             let locks = std::sync::Arc::new(
-                muninn::write_locks::WriteLocks::new(
-                    &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
-                    256,
-                )
-                .unwrap(),
+                muninn::write_locks::WriteLocks::new(&tmp.path().join(".test-locks"), 256).unwrap(),
             );
             Storage::new(resolver, true, false, &[], locks)
         }),
@@ -221,11 +202,7 @@ fn toolbox_prune(
     );
     let storage = {
         let locks = std::sync::Arc::new(
-            muninn::write_locks::WriteLocks::new(
-                &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
-                256,
-            )
-            .unwrap(),
+            muninn::write_locks::WriteLocks::new(&tmp.path().join(".test-locks"), 256).unwrap(),
         );
         Storage::new(resolver, true, false, &[], locks)
     }
@@ -288,7 +265,7 @@ fn list_includes_own_scope_and_outside_under_namespaced() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/notes.md","content":"x"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/notes.md","content":"x"}),
     )
     .unwrap();
     write_outside(&tmp, "Actions/release.md", "shared");
@@ -304,7 +281,7 @@ fn list_includes_own_scope_and_outside_under_namespaced() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert!(items.contains(&"Agents/topics/notes.md"));
+    assert!(items.contains(&"Agents/@/topics/notes.md"));
     assert!(items.contains(&"Actions/release.md"));
 }
 
@@ -315,13 +292,13 @@ fn list_path_prefix_filters_inside_agents_folder() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","content":"x"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","content":"x"}),
     )
     .unwrap();
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/other/go.md","content":"x"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/other/go.md","content":"x"}),
     )
     .unwrap();
 
@@ -336,14 +313,14 @@ fn list_path_prefix_filters_inside_agents_folder() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(items, vec!["Agents/topics/rust.md"]);
+    assert_eq!(items, vec!["Agents/@/topics/rust.md"]);
 }
 
 #[test]
 fn path_prefix_also_accepts_the_vault_root_form() {
     let tmp = TempDir::new().unwrap();
     let tb = frozen_recall_toolbox(&tmp);
-    for path in ["Agents/topics/rust.md", "Agents/other/go.md"] {
+    for path in ["Agents/@/topics/rust.md", "Agents/@/other/go.md"] {
         call(
             &tb,
             "write_memory_note",
@@ -352,7 +329,7 @@ fn path_prefix_also_accepts_the_vault_root_form() {
         .unwrap();
     }
 
-    for prefix in ["topics", "topics/", "Agents/topics", "Agents/topics/"] {
+    for prefix in ["topics", "topics/", "Agents/@/topics", "Agents/@/topics/"] {
         let body = structured(call(
             &tb,
             "list_memory_notes",
@@ -360,7 +337,7 @@ fn path_prefix_also_accepts_the_vault_root_form() {
         ));
         assert_eq!(
             body["items"],
-            json!(["Agents/topics/rust.md"]),
+            json!(["Agents/@/topics/rust.md"]),
             "list prefix {prefix:?}"
         );
 
@@ -377,7 +354,7 @@ fn path_prefix_also_accepts_the_vault_root_form() {
             .collect();
         assert_eq!(
             paths,
-            vec!["Agents/topics/rust.md"],
+            vec!["Agents/@/topics/rust.md"],
             "recall prefix {prefix:?}"
         );
     }
@@ -390,20 +367,20 @@ fn list_glob_filters_by_virtual_path() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/diary/2026-06-10.md","content":"x"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/diary/2026-06-10.md","content":"x"}),
     )
     .unwrap();
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","content":"x"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","content":"x"}),
     )
     .unwrap();
 
     let body = structured(call(
         &tb,
         "list_memory_notes",
-        json!({"agent":"jarvis","user":"tony","glob":"Agents/diary/2026-*"}),
+        json!({"agent":"jarvis","user":"tony","glob":"Agents/@/diary/2026-*"}),
     ));
     let items: Vec<&str> = body["items"]
         .as_array()
@@ -411,7 +388,7 @@ fn list_glob_filters_by_virtual_path() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(items, vec!["Agents/diary/2026-06-10.md"]);
+    assert_eq!(items, vec!["Agents/@/diary/2026-06-10.md"]);
 }
 
 #[test]
@@ -421,26 +398,26 @@ fn list_glob_composes_with_path_prefix() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","content":"x"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","content":"x"}),
     )
     .unwrap();
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/notes.txt","content":"x"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/notes.skip.md","content":"x"}),
     )
     .unwrap();
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/other/go.md","content":"x"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/other/go.md","content":"x"}),
     )
     .unwrap();
 
     let body = structured(call(
         &tb,
         "list_memory_notes",
-        json!({"agent":"jarvis","user":"tony","path_prefix":"topics","glob":"**/*.md"}),
+        json!({"agent":"jarvis","user":"tony","path_prefix":"topics","glob":"**/rust.md"}),
     ));
     let items: Vec<&str> = body["items"]
         .as_array()
@@ -448,7 +425,7 @@ fn list_glob_composes_with_path_prefix() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(items, vec!["Agents/topics/rust.md"]);
+    assert_eq!(items, vec!["Agents/@/topics/rust.md"]);
 }
 
 #[test]
@@ -459,7 +436,7 @@ fn list_invalid_glob_is_rejected() {
         call(
             &tb,
             "list_memory_notes",
-            json!({"agent":"jarvis","user":"tony","glob":"Agents/[unterminated"}),
+            json!({"agent":"jarvis","user":"tony","glob":"Agents/@/[unterminated"}),
         ),
         "invalid_argument",
     );
@@ -470,20 +447,20 @@ fn list_glob_preserves_ordering_and_pagination() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
     for name in ["c", "a", "b"] {
-        call(&tb, "write_memory_note", json!({"agent":"jarvis","user":"tony","path":format!("Agents/topics/{name}.md"),"content":"x"})).unwrap();
+        call(&tb, "write_memory_note", json!({"agent":"jarvis","user":"tony","path":format!("Agents/@/topics/{name}.md"),"content":"x"})).unwrap();
     }
     // A non-matching note that the glob must exclude from every page.
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/skip.txt","content":"x"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/skip.skip.md","content":"x"}),
     )
     .unwrap();
 
     let page1 = structured(call(
         &tb,
         "list_memory_notes",
-        json!({"agent":"jarvis","user":"tony","glob":"Agents/topics/*.md","limit":2}),
+        json!({"agent":"jarvis","user":"tony","glob":"Agents/@/topics/?.md","limit":2}),
     ));
     let items1: Vec<&str> = page1["items"]
         .as_array()
@@ -491,7 +468,7 @@ fn list_glob_preserves_ordering_and_pagination() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(items1, vec!["Agents/topics/a.md", "Agents/topics/b.md"]);
+    assert_eq!(items1, vec!["Agents/@/topics/a.md", "Agents/@/topics/b.md"]);
     let cursor = page1["next_cursor"]
         .as_str()
         .expect("cursor on first page")
@@ -500,7 +477,7 @@ fn list_glob_preserves_ordering_and_pagination() {
     let page2 = structured(call(
         &tb,
         "list_memory_notes",
-        json!({"agent":"jarvis","user":"tony","glob":"Agents/topics/*.md","limit":2,"cursor":cursor}),
+        json!({"agent":"jarvis","user":"tony","glob":"Agents/@/topics/?.md","limit":2,"cursor":cursor}),
     ));
     let items2: Vec<&str> = page2["items"]
         .as_array()
@@ -508,7 +485,7 @@ fn list_glob_preserves_ordering_and_pagination() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(items2, vec!["Agents/topics/c.md"]);
+    assert_eq!(items2, vec!["Agents/@/topics/c.md"]);
     assert!(page2["next_cursor"].is_null());
 }
 
@@ -517,7 +494,7 @@ fn list_default_order_is_ascending() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
     for name in ["c", "a", "b"] {
-        call(&tb, "write_memory_note", json!({"agent":"jarvis","user":"tony","path":format!("Agents/topics/{name}.md"),"content":"x"})).unwrap();
+        call(&tb, "write_memory_note", json!({"agent":"jarvis","user":"tony","path":format!("Agents/@/topics/{name}.md"),"content":"x"})).unwrap();
     }
     let body = structured(call(
         &tb,
@@ -533,9 +510,9 @@ fn list_default_order_is_ascending() {
     assert_eq!(
         items,
         vec![
-            "Agents/topics/a.md",
-            "Agents/topics/b.md",
-            "Agents/topics/c.md"
+            "Agents/@/topics/a.md",
+            "Agents/@/topics/b.md",
+            "Agents/@/topics/c.md"
         ]
     );
 }
@@ -545,7 +522,7 @@ fn list_name_desc_returns_descending_order() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
     for name in ["2026-01-01", "2026-06-10"] {
-        call(&tb, "write_memory_note", json!({"agent":"jarvis","user":"tony","path":format!("Agents/diary/{name}.md"),"content":"x"})).unwrap();
+        call(&tb, "write_memory_note", json!({"agent":"jarvis","user":"tony","path":format!("Agents/@/diary/{name}.md"),"content":"x"})).unwrap();
     }
     let body = structured(call(
         &tb,
@@ -560,7 +537,10 @@ fn list_name_desc_returns_descending_order() {
         .collect();
     assert_eq!(
         items,
-        vec!["Agents/diary/2026-06-10.md", "Agents/diary/2026-01-01.md"]
+        vec![
+            "Agents/@/diary/2026-06-10.md",
+            "Agents/@/diary/2026-01-01.md"
+        ]
     );
 }
 
@@ -583,7 +563,7 @@ fn list_name_desc_orders_before_pagination() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
     for name in ["a", "b", "c"] {
-        call(&tb, "write_memory_note", json!({"agent":"jarvis","user":"tony","path":format!("Agents/topics/{name}.md"),"content":"x"})).unwrap();
+        call(&tb, "write_memory_note", json!({"agent":"jarvis","user":"tony","path":format!("Agents/@/topics/{name}.md"),"content":"x"})).unwrap();
     }
     let page1 = structured(call(
         &tb,
@@ -596,7 +576,7 @@ fn list_name_desc_orders_before_pagination() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(items1, vec!["Agents/topics/c.md", "Agents/topics/b.md"]);
+    assert_eq!(items1, vec!["Agents/@/topics/c.md", "Agents/@/topics/b.md"]);
     let cursor = page1["next_cursor"]
         .as_str()
         .expect("cursor on first page")
@@ -613,7 +593,7 @@ fn list_name_desc_orders_before_pagination() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(items2, vec!["Agents/topics/a.md"]);
+    assert_eq!(items2, vec!["Agents/@/topics/a.md"]);
     assert!(page2["next_cursor"].is_null());
 }
 
@@ -624,7 +604,7 @@ fn list_default_view_returns_files() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","content":"x"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","content":"x"}),
     )
     .unwrap();
 
@@ -639,7 +619,7 @@ fn list_default_view_returns_files() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(items, vec!["Agents/topics/rust.md"]);
+    assert_eq!(items, vec!["Agents/@/topics/rust.md"]);
 }
 
 #[test]
@@ -647,9 +627,9 @@ fn list_dirs_view_returns_distinct_directories() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
     for path in [
-        "Agents/diary/2026-06-10.md",
-        "Agents/topics/rust.md",
-        "Agents/topics/python.md",
+        "Agents/@/diary/2026-06-10.md",
+        "Agents/@/topics/rust.md",
+        "Agents/@/topics/python.md",
     ] {
         call(
             &tb,
@@ -670,7 +650,10 @@ fn list_dirs_view_returns_distinct_directories() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(items, vec!["Agents", "Agents/diary", "Agents/topics"]);
+    assert_eq!(
+        items,
+        vec!["Agents", "Agents/@", "Agents/@/diary", "Agents/@/topics"]
+    );
 }
 
 #[test]
@@ -678,9 +661,9 @@ fn list_dirs_view_honors_path_prefix() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
     for path in [
-        "Agents/topics/sub/rust.md",
-        "Agents/topics/python.md",
-        "Agents/diary/2026-06-10.md",
+        "Agents/@/topics/sub/rust.md",
+        "Agents/@/topics/python.md",
+        "Agents/@/diary/2026-06-10.md",
     ] {
         call(
             &tb,
@@ -701,7 +684,15 @@ fn list_dirs_view_honors_path_prefix() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(items, vec!["Agents", "Agents/topics", "Agents/topics/sub"]);
+    assert_eq!(
+        items,
+        vec![
+            "Agents",
+            "Agents/@",
+            "Agents/@/topics",
+            "Agents/@/topics/sub"
+        ]
+    );
 }
 
 #[test]
@@ -722,7 +713,7 @@ fn list_invalid_view_is_rejected() {
 fn list_dirs_view_paginates() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
-    for path in ["Agents/a/x.md", "Agents/b/x.md", "Agents/c/x.md"] {
+    for path in ["Agents/@/a/x.md", "Agents/@/b/x.md", "Agents/@/c/x.md"] {
         call(
             &tb,
             "write_memory_note",
@@ -731,11 +722,11 @@ fn list_dirs_view_paginates() {
         .unwrap();
     }
 
-    // Directory set is {Agents, Agents/a, Agents/b, Agents/c}; page by 2.
+    // Directory set is {Agents, Agents/@/a, Agents/@/b, Agents/@/c}; page by 2.
     let page1 = structured(call(
         &tb,
         "list_memory_notes",
-        json!({"agent":"jarvis","user":"tony","view":"dirs","limit":2}),
+        json!({"agent":"jarvis","user":"tony","view":"dirs","limit":3}),
     ));
     let items1: Vec<&str> = page1["items"]
         .as_array()
@@ -743,7 +734,7 @@ fn list_dirs_view_paginates() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(items1, vec!["Agents", "Agents/a"]);
+    assert_eq!(items1, vec!["Agents", "Agents/@", "Agents/@/a"]);
     let cursor = page1["next_cursor"]
         .as_str()
         .expect("cursor on first page")
@@ -760,7 +751,7 @@ fn list_dirs_view_paginates() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(items2, vec!["Agents/b", "Agents/c"]);
+    assert_eq!(items2, vec!["Agents/@/b", "Agents/@/c"]);
     assert!(page2["next_cursor"].is_null());
 }
 
@@ -771,13 +762,13 @@ fn list_hides_other_scopes() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/notes.md","content":"a"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/notes.md","content":"a"}),
     )
     .unwrap();
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"sam","path":"Agents/topics/notes.md","content":"b"}),
+        json!({"agent":"jarvis","user":"sam","path":"Agents/@/topics/notes.md","content":"b"}),
     )
     .unwrap();
 
@@ -792,7 +783,7 @@ fn list_hides_other_scopes() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(items, vec!["Agents/topics/notes.md"]);
+    assert_eq!(items, vec!["Agents/@/topics/notes.md"]);
 }
 
 #[test]
@@ -802,7 +793,7 @@ fn list_scoped_policy_hides_outside() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/notes.md","content":"x"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/notes.md","content":"x"}),
     )
     .unwrap();
     write_outside(&tmp, "Actions/release.md", "shared");
@@ -818,7 +809,7 @@ fn list_scoped_policy_hides_outside() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(items, vec!["Agents/topics/notes.md"]);
+    assert_eq!(items, vec!["Agents/@/topics/notes.md"]);
 }
 
 #[test]
@@ -829,7 +820,7 @@ fn list_paginates_with_limit_and_cursor() {
         call(
             &tb,
             "write_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":format!("Agents/topics/n{i}.md"),"content":"x"}),
+            json!({"agent":"jarvis","user":"tony","path":format!("Agents/@/topics/n{i}.md"),"content":"x"}),
         )
         .unwrap();
     }
@@ -880,7 +871,7 @@ fn list_ordering_is_stable() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
     for name in ["c", "a", "b"] {
-        call(&tb, "write_memory_note", json!({"agent":"jarvis","user":"tony","path":format!("Agents/topics/{name}.md"),"content":"x"})).unwrap();
+        call(&tb, "write_memory_note", json!({"agent":"jarvis","user":"tony","path":format!("Agents/@/topics/{name}.md"),"content":"x"})).unwrap();
     }
     let a = structured(call(
         &tb,
@@ -904,13 +895,13 @@ fn read_own_scope_inside() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/note.md","content":"hi"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/note.md","content":"hi"}),
     )
     .unwrap();
     let body = structured(call(
         &tb,
         "read_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/note.md"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/note.md"}),
     ));
     assert_eq!(body["content"], "hi");
 }
@@ -951,7 +942,7 @@ fn read_missing_is_not_found() {
         call(
             &tb,
             "read_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":"Agents/topics/nope.md"}),
+            json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/nope.md"}),
         ),
         "not_found",
     );
@@ -964,7 +955,7 @@ fn read_hidden_is_path_not_permitted() {
     let res = call(
         &tb,
         "read_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/.secret.md"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/.secret.md"}),
     );
     assert_code(res, "path_not_permitted");
 }
@@ -976,13 +967,13 @@ fn read_backlinks_for_wikilink_and_markdown_referrers() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
     for (path, content) in [
-        ("Agents/topics/rust.md", "the target"),
-        ("Agents/diary/2026-06-10.md", "worked on [[rust]] today"),
+        ("Agents/@/topics/rust.md", "the target"),
+        ("Agents/@/diary/2026-06-10.md", "worked on [[rust]] today"),
         (
-            "Agents/notes/memo.md",
+            "Agents/@/notes/memo.md",
             "see [the Rust note](topics/rust.md)",
         ),
-        ("Agents/notes/unrelated.md", "no links"),
+        ("Agents/@/notes/unrelated.md", "no links"),
     ] {
         call(
             &tb,
@@ -995,12 +986,12 @@ fn read_backlinks_for_wikilink_and_markdown_referrers() {
     let body = structured(call(
         &tb,
         "read_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","backlinks":true}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","backlinks":true}),
     ));
     assert_eq!(body["content"], "the target");
     assert_eq!(
         body["backlinks"],
-        json!(["Agents/diary/2026-06-10.md", "Agents/notes/memo.md"])
+        json!(["Agents/@/diary/2026-06-10.md", "Agents/@/notes/memo.md"])
     );
 }
 
@@ -1011,13 +1002,13 @@ fn read_backlinks_lists_a_referring_note_once() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","content":"x"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","content":"x"}),
     )
     .unwrap();
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/memo.md",
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/memo.md",
                "content":"[[rust]], again [[rust|aliased]], embedded ![[rust]]"}),
     )
     .unwrap();
@@ -1025,9 +1016,9 @@ fn read_backlinks_lists_a_referring_note_once() {
     let body = structured(call(
         &tb,
         "read_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","backlinks":true}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","backlinks":true}),
     ));
-    assert_eq!(body["backlinks"], json!(["Agents/notes/memo.md"]));
+    assert_eq!(body["backlinks"], json!(["Agents/@/notes/memo.md"]));
 }
 
 #[test]
@@ -1037,27 +1028,27 @@ fn read_backlinks_ordering_is_deterministic() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","content":"x"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","content":"x"}),
     )
     .unwrap();
     for name in ["c", "a", "b"] {
         call(
             &tb,
             "write_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":format!("Agents/notes/{name}.md"),"content":"[[rust]]"}),
+            json!({"agent":"jarvis","user":"tony","path":format!("Agents/@/notes/{name}.md"),"content":"[[rust]]"}),
         )
         .unwrap();
     }
 
     let args =
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","backlinks":true});
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","backlinks":true});
     let first = structured(call(&tb, "read_memory_note", args.clone()));
     assert_eq!(
         first["backlinks"],
         json!([
-            "Agents/notes/a.md",
-            "Agents/notes/b.md",
-            "Agents/notes/c.md"
+            "Agents/@/notes/a.md",
+            "Agents/@/notes/b.md",
+            "Agents/@/notes/c.md"
         ])
     );
     let second = structured(call(&tb, "read_memory_note", args));
@@ -1073,13 +1064,13 @@ fn read_backlinks_never_scans_other_scopes() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"sam","path":"Agents/notes/sam.md","content":"[[release]]"}),
+        json!({"agent":"jarvis","user":"sam","path":"Agents/@/notes/sam.md","content":"[[/Actions/release]]"}),
     )
     .unwrap();
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/tony.md","content":"[[release]]"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/tony.md","content":"[[/Actions/release]]"}),
     )
     .unwrap();
 
@@ -1088,7 +1079,7 @@ fn read_backlinks_never_scans_other_scopes() {
         "read_memory_note",
         json!({"agent":"jarvis","user":"tony","path":"Actions/release.md","backlinks":true}),
     ));
-    assert_eq!(body["backlinks"], json!(["Agents/notes/tony.md"]));
+    assert_eq!(body["backlinks"], json!(["Agents/@/notes/tony.md"]));
 }
 
 #[test]
@@ -1100,22 +1091,22 @@ fn read_backlinks_scoped_policy_excludes_shared_referrers() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","content":"x"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","content":"x"}),
     )
     .unwrap();
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/memo.md","content":"[[rust]]"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/memo.md","content":"[[rust]]"}),
     )
     .unwrap();
 
     let body = structured(call(
         &tb,
         "read_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","backlinks":true}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","backlinks":true}),
     ));
-    assert_eq!(body["backlinks"], json!(["Agents/notes/memo.md"]));
+    assert_eq!(body["backlinks"], json!(["Agents/@/notes/memo.md"]));
 }
 
 #[test]
@@ -1125,27 +1116,27 @@ fn read_without_backlinks_flag_is_unchanged() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","content":"x"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","content":"x"}),
     )
     .unwrap();
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/memo.md","content":"[[rust]]"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/memo.md","content":"[[rust]]"}),
     )
     .unwrap();
 
     let absent = structured(call(
         &tb,
         "read_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md"}),
     ));
     assert_eq!(absent, json!({"content": "x"}));
 
     let explicit_false = structured(call(
         &tb,
         "read_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","backlinks":false}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","backlinks":false}),
     ));
     assert_eq!(explicit_false, json!({"content": "x"}));
 }
@@ -1169,13 +1160,13 @@ fn read_mid_file_range_returns_slice_and_total_lines() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/long.md","content":numbered_note(50)}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/long.md","content":numbered_note(50)}),
     )
     .unwrap();
     let body = structured(call(
         &tb,
         "read_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/long.md","offset":11,"limit":10}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/long.md","offset":11,"limit":10}),
     ));
     assert_eq!(body["content"], numbered_lines(11, 20));
     assert_eq!(body["total_lines"], 50);
@@ -1188,13 +1179,13 @@ fn read_offset_alone_reads_to_the_end() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/long.md","content":numbered_note(50)}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/long.md","content":numbered_note(50)}),
     )
     .unwrap();
     let body = structured(call(
         &tb,
         "read_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/long.md","offset":41}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/long.md","offset":41}),
     ));
     assert_eq!(body["content"], numbered_lines(41, 50));
     assert_eq!(body["total_lines"], 50);
@@ -1207,13 +1198,13 @@ fn read_limit_alone_reads_from_the_start() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/long.md","content":numbered_note(50)}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/long.md","content":numbered_note(50)}),
     )
     .unwrap();
     let body = structured(call(
         &tb,
         "read_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/long.md","limit":5}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/long.md","limit":5}),
     ));
     assert_eq!(body["content"], numbered_lines(1, 5));
     assert_eq!(body["total_lines"], 50);
@@ -1226,13 +1217,13 @@ fn read_offset_past_eof_is_empty_not_an_error() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/short.md","content":numbered_note(10)}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/short.md","content":numbered_note(10)}),
     )
     .unwrap();
     let body = structured(call(
         &tb,
         "read_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/short.md","offset":11}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/short.md","offset":11}),
     ));
     assert_eq!(body["content"], "");
     assert_eq!(body["total_lines"], 10);
@@ -1245,12 +1236,12 @@ fn read_zero_offset_or_limit_is_invalid_argument() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/note.md","content":"x"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/note.md","content":"x"}),
     )
     .unwrap();
     for args in [
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/note.md","offset":0}),
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/note.md","limit":0}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/note.md","offset":0}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/note.md","limit":0}),
     ] {
         assert_code(call(&tb, "read_memory_note", args), "invalid_argument");
     }
@@ -1263,13 +1254,13 @@ fn read_without_range_carries_no_total_lines() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/note.md","content":"a\nb\n"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/note.md","content":"a\nb\n"}),
     )
     .unwrap();
     let body = structured(call(
         &tb,
         "read_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/note.md"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/note.md"}),
     ));
     assert_eq!(body, json!({"content": "a\nb\n"}));
 }
@@ -1281,61 +1272,66 @@ fn read_range_composes_with_backlinks() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","content":"a\nb\nc\n"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","content":"a\nb\nc\n"}),
     )
     .unwrap();
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/memo.md","content":"[[rust]]"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/memo.md","content":"[[rust]]"}),
     )
     .unwrap();
     let body = structured(call(
         &tb,
         "read_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md",
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md",
                "offset":2,"limit":1,"backlinks":true}),
     ));
     assert_eq!(body["content"], "b\n");
     assert_eq!(body["total_lines"], 3);
-    assert_eq!(body["backlinks"], json!(["Agents/notes/memo.md"]));
+    assert_eq!(body["backlinks"], json!(["Agents/@/notes/memo.md"]));
 }
 
 #[test]
 fn read_range_slices_the_link_stripped_view() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
-    // The link target must exist for [[rust]] to resolve, expand on write, and
+    // The link target must exist for [[Agents/@/topics/rust|rust]] to resolve, expand on write, and
     // be stored in the suffixed on-disk form.
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","content":"seed"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","content":"seed"}),
     )
     .unwrap();
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/memo.md",
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/memo.md",
                "content":"one\ntwo\nsee [[rust]]\nfour"}),
     )
     .unwrap();
-    let stored = std::fs::read_to_string(
-        tmp.path()
-            .join("Agents/jarvis.tony/notes/memo.jarvis.tony.md"),
-    )
+    let stored = std::fs::read_to_string(common::note(
+        tmp.path(),
+        "Agents/@jarvis.tony/notes/memo.md",
+    ))
     .unwrap();
-    assert!(stored.contains("[[rust.jarvis.tony]]"), "stored: {stored}");
+    assert!(
+        stored.contains(
+            &"[[rust.id|rust]]".replace("rust.id", &common::stem(tmp.path(), "topics/rust"))
+        ),
+        "stored: {stored}"
+    );
 
     let body = structured(call(
         &tb,
         "read_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/memo.md","offset":3,"limit":1}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/memo.md","offset":3,"limit":1}),
     ));
-    assert_eq!(body["content"], "see [[rust]]\n");
+    assert_eq!(body["content"], "see [[Agents/@/topics/rust|rust]]\n");
     assert_eq!(body["total_lines"], 4);
     // Line numbers match a whole-note read.
-    let whole = read_clean(&tb, "Agents/notes/memo.md");
+    let whole = read_clean(&tb, "Agents/@/notes/memo.md");
     assert_eq!(
         whole.split_inclusive('\n').nth(2).unwrap(),
         body["content"].as_str().unwrap()
@@ -1351,7 +1347,7 @@ fn batch_read_returns_contents_in_request_order() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","content":"own"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","content":"own"}),
     )
     .unwrap();
     write_outside(&tmp, "Actions/release.md", "shared");
@@ -1360,12 +1356,12 @@ fn batch_read_returns_contents_in_request_order() {
         &tb,
         "read_memory_notes",
         json!({"agent":"jarvis","user":"tony",
-               "paths":["Agents/topics/rust.md","Actions/release.md"]}),
+               "paths":["Agents/@/topics/rust.md","Actions/release.md"]}),
     ));
     assert_eq!(
         body["notes"],
         json!([
-            {"path": "Agents/topics/rust.md", "content": "own"},
+            {"path": "Agents/@/topics/rust.md", "content": "own"},
             {"path": "Actions/release.md", "content": "shared"},
         ])
     );
@@ -1375,18 +1371,18 @@ fn batch_read_returns_contents_in_request_order() {
 fn batch_read_strips_links_like_single_read() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
-    // The link target must exist for [[rust]] to resolve, expand on write, and
+    // The link target must exist for [[Agents/@/topics/rust|rust]] to resolve, expand on write, and
     // be stored in the suffixed on-disk form.
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","content":"seed"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","content":"seed"}),
     )
     .unwrap();
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/memo.md",
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/memo.md",
                "content":"see [[rust]]"}),
     )
     .unwrap();
@@ -1394,11 +1390,11 @@ fn batch_read_strips_links_like_single_read() {
     let body = structured(call(
         &tb,
         "read_memory_notes",
-        json!({"agent":"jarvis","user":"tony","paths":["Agents/notes/memo.md"]}),
+        json!({"agent":"jarvis","user":"tony","paths":["Agents/@/notes/memo.md"]}),
     ));
     let batch_content = body["notes"][0]["content"].as_str().unwrap();
-    assert_eq!(batch_content, "see [[rust]]");
-    assert_eq!(batch_content, read_clean(&tb, "Agents/notes/memo.md"));
+    assert_eq!(batch_content, "see [[Agents/@/topics/rust|rust]]");
+    assert_eq!(batch_content, read_clean(&tb, "Agents/@/notes/memo.md"));
 }
 
 #[test]
@@ -1408,7 +1404,7 @@ fn batch_read_duplicate_paths_answered_positionally() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","content":"x"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","content":"x"}),
     )
     .unwrap();
 
@@ -1416,13 +1412,13 @@ fn batch_read_duplicate_paths_answered_positionally() {
         &tb,
         "read_memory_notes",
         json!({"agent":"jarvis","user":"tony",
-               "paths":["Agents/topics/rust.md","Agents/topics/rust.md"]}),
+               "paths":["Agents/@/topics/rust.md","Agents/@/topics/rust.md"]}),
     ));
     assert_eq!(
         body["notes"],
         json!([
-            {"path": "Agents/topics/rust.md", "content": "x"},
-            {"path": "Agents/topics/rust.md", "content": "x"},
+            {"path": "Agents/@/topics/rust.md", "content": "x"},
+            {"path": "Agents/@/topics/rust.md", "content": "x"},
         ])
     );
 }
@@ -1432,8 +1428,8 @@ fn batch_read_partial_failure_does_not_void_the_batch() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
     for (path, content) in [
-        ("Agents/topics/a.md", "first"),
-        ("Agents/topics/c.md", "third"),
+        ("Agents/@/topics/a.md", "first"),
+        ("Agents/@/topics/c.md", "third"),
     ] {
         call(
             &tb,
@@ -1447,20 +1443,20 @@ fn batch_read_partial_failure_does_not_void_the_batch() {
         &tb,
         "read_memory_notes",
         json!({"agent":"jarvis","user":"tony",
-               "paths":["Agents/topics/a.md","Agents/topics/missing.md","Agents/topics/c.md"]}),
+               "paths":["Agents/@/topics/a.md","Agents/@/topics/missing.md","Agents/@/topics/c.md"]}),
     ));
     let notes = body["notes"].as_array().unwrap();
     assert_eq!(notes.len(), 3);
     assert_eq!(
         notes[0],
-        json!({"path": "Agents/topics/a.md", "content": "first"})
+        json!({"path": "Agents/@/topics/a.md", "content": "first"})
     );
-    assert_eq!(notes[1]["path"], "Agents/topics/missing.md");
+    assert_eq!(notes[1]["path"], "Agents/@/topics/missing.md");
     assert_eq!(notes[1]["error"]["code"], "not_found");
     assert!(notes[1].get("content").is_none());
     assert_eq!(
         notes[2],
-        json!({"path": "Agents/topics/c.md", "content": "third"})
+        json!({"path": "Agents/@/topics/c.md", "content": "third"})
     );
 }
 
@@ -1471,7 +1467,7 @@ fn batch_read_hidden_entry_is_path_not_permitted() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/ok.md","content":"fine"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/ok.md","content":"fine"}),
     )
     .unwrap();
 
@@ -1479,13 +1475,13 @@ fn batch_read_hidden_entry_is_path_not_permitted() {
         &tb,
         "read_memory_notes",
         json!({"agent":"jarvis","user":"tony",
-               "paths":["Agents/topics/.secret.md","Agents/topics/ok.md"]}),
+               "paths":["Agents/@/topics/.secret.md","Agents/@/topics/ok.md"]}),
     ));
     let notes = body["notes"].as_array().unwrap();
     assert_eq!(notes[0]["error"]["code"], "path_not_permitted");
     assert_eq!(
         notes[1],
-        json!({"path": "Agents/topics/ok.md", "content": "fine"})
+        json!({"path": "Agents/@/topics/ok.md", "content": "fine"})
     );
 }
 
@@ -1497,7 +1493,7 @@ fn batch_read_policy_denied_entry_is_path_not_permitted() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/ok.md","content":"fine"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/ok.md","content":"fine"}),
     )
     .unwrap();
 
@@ -1505,13 +1501,13 @@ fn batch_read_policy_denied_entry_is_path_not_permitted() {
         &tb,
         "read_memory_notes",
         json!({"agent":"jarvis","user":"tony",
-               "paths":["Actions/release.md","Agents/topics/ok.md"]}),
+               "paths":["Actions/release.md","Agents/@/topics/ok.md"]}),
     ));
     let notes = body["notes"].as_array().unwrap();
     assert_eq!(notes[0]["error"]["code"], "path_not_permitted");
     assert_eq!(
         notes[1],
-        json!({"path": "Agents/topics/ok.md", "content": "fine"})
+        json!({"path": "Agents/@/topics/ok.md", "content": "fine"})
     );
 }
 
@@ -1533,7 +1529,7 @@ fn batch_read_empty_array_is_invalid_argument() {
 fn batch_read_over_twenty_entries_is_invalid_argument() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
-    let paths: Vec<String> = (0..21).map(|i| format!("Agents/topics/{i}.md")).collect();
+    let paths: Vec<String> = (0..21).map(|i| format!("Agents/@/topics/{i}.md")).collect();
     assert_code(
         call(
             &tb,
@@ -1552,7 +1548,7 @@ fn batch_read_non_string_entry_is_invalid_argument() {
         call(
             &tb,
             "read_memory_notes",
-            json!({"agent":"jarvis","user":"tony","paths":["Agents/topics/ok.md", 7]}),
+            json!({"agent":"jarvis","user":"tony","paths":["Agents/@/topics/ok.md", 7]}),
         ),
         "invalid_argument",
     );
@@ -1565,13 +1561,13 @@ fn batch_read_mixed_string_and_ranged_entries() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","content":"own"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","content":"own"}),
     )
     .unwrap();
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/diary/2026-06-10.md","content":numbered_note(10)}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/diary/2026-06-10.md","content":numbered_note(10)}),
     )
     .unwrap();
 
@@ -1579,16 +1575,16 @@ fn batch_read_mixed_string_and_ranged_entries() {
         &tb,
         "read_memory_notes",
         json!({"agent":"jarvis","user":"tony",
-               "paths":["Agents/topics/rust.md",
-                        {"path":"Agents/diary/2026-06-10.md","offset":1,"limit":5}]}),
+               "paths":["Agents/@/topics/rust.md",
+                        {"path":"Agents/@/diary/2026-06-10.md","offset":1,"limit":5}]}),
     ));
     assert_eq!(
         body["notes"][0],
-        json!({"path": "Agents/topics/rust.md", "content": "own"})
+        json!({"path": "Agents/@/topics/rust.md", "content": "own"})
     );
     assert_eq!(
         body["notes"][1],
-        json!({"path": "Agents/diary/2026-06-10.md",
+        json!({"path": "Agents/@/diary/2026-06-10.md",
                "content": numbered_lines(1, 5), "total_lines": 10})
     );
 }
@@ -1600,13 +1596,13 @@ fn batch_read_ranged_entry_past_eof_succeeds() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/short.md","content":numbered_note(3)}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/short.md","content":numbered_note(3)}),
     )
     .unwrap();
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/other.md","content":"fine"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/other.md","content":"fine"}),
     )
     .unwrap();
 
@@ -1614,16 +1610,16 @@ fn batch_read_ranged_entry_past_eof_succeeds() {
         &tb,
         "read_memory_notes",
         json!({"agent":"jarvis","user":"tony",
-               "paths":[{"path":"Agents/topics/short.md","offset":9},
-                        "Agents/topics/other.md"]}),
+               "paths":[{"path":"Agents/@/topics/short.md","offset":9},
+                        "Agents/@/topics/other.md"]}),
     ));
     assert_eq!(
         body["notes"][0],
-        json!({"path": "Agents/topics/short.md", "content": "", "total_lines": 3})
+        json!({"path": "Agents/@/topics/short.md", "content": "", "total_lines": 3})
     );
     assert_eq!(
         body["notes"][1],
-        json!({"path": "Agents/topics/other.md", "content": "fine"})
+        json!({"path": "Agents/@/topics/other.md", "content": "fine"})
     );
 }
 
@@ -1634,21 +1630,21 @@ fn batch_read_malformed_entry_rejects_the_whole_call() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/ok.md","content":"fine"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/ok.md","content":"fine"}),
     )
     .unwrap();
     for entry in [
         json!({"offset": 3}),
-        json!({"path": "Agents/topics/ok.md", "offset": 0}),
-        json!({"path": "Agents/topics/ok.md", "limit": 0}),
-        json!({"path": "Agents/topics/ok.md", "unexpected": true}),
+        json!({"path": "Agents/@/topics/ok.md", "offset": 0}),
+        json!({"path": "Agents/@/topics/ok.md", "limit": 0}),
+        json!({"path": "Agents/@/topics/ok.md", "unexpected": true}),
         json!({"path": 7}),
     ] {
         assert_code(
             call(
                 &tb,
                 "read_memory_notes",
-                json!({"agent":"jarvis","user":"tony","paths":["Agents/topics/ok.md", entry]}),
+                json!({"agent":"jarvis","user":"tony","paths":["Agents/@/topics/ok.md", entry]}),
             ),
             "invalid_argument",
         );
@@ -1662,20 +1658,20 @@ fn batch_read_range_parity_with_single_read() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/long.md","content":numbered_note(50)}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/long.md","content":numbered_note(50)}),
     )
     .unwrap();
 
     let single = structured(call(
         &tb,
         "read_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/long.md","offset":11,"limit":10}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/long.md","offset":11,"limit":10}),
     ));
     let batch = structured(call(
         &tb,
         "read_memory_notes",
         json!({"agent":"jarvis","user":"tony",
-               "paths":[{"path":"Agents/topics/long.md","offset":11,"limit":10}]}),
+               "paths":[{"path":"Agents/@/topics/long.md","offset":11,"limit":10}]}),
     ));
     assert_eq!(batch["notes"][0]["content"], single["content"]);
     assert_eq!(batch["notes"][0]["total_lines"], single["total_lines"]);
@@ -1700,16 +1696,16 @@ fn rename_rewrites_wikilink_and_markdown_referrers() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
     for (path, content) in [
-        ("Agents/topics/rust.md", "the rust note"),
+        ("Agents/@/topics/rust.md", "the rust note"),
         (
-            "Agents/diary/2026-06-10.md",
+            "Agents/@/diary/2026-06-10.md",
             "worked on [[rust]], [[rust#install|the note]], and ![[rust]]",
         ),
         (
-            "Agents/notes/memo.md",
+            "Agents/@/notes/memo.md",
             "see [the Rust note](topics/rust.md)",
         ),
-        ("Agents/notes/unrelated.md", "no links"),
+        ("Agents/@/notes/unrelated.md", "no links"),
     ] {
         call(
             &tb,
@@ -1723,14 +1719,14 @@ fn rename_rewrites_wikilink_and_markdown_referrers() {
         &tb,
         "rename_memory_note",
         json!({"agent":"jarvis","user":"tony",
-               "path":"Agents/topics/rust.md","new_path":"Agents/topics/rust-lang.md"}),
+               "path":"Agents/@/topics/rust.md","new_path":"Agents/@/topics/rust-lang.md"}),
     ));
     assert_eq!(
         body,
         json!({
             "renamed": true,
-            "path": "Agents/topics/rust.md",
-            "new_path": "Agents/topics/rust-lang.md",
+            "path": "Agents/@/topics/rust.md",
+            "new_path": "Agents/@/topics/rust-lang.md",
             "notes_rewritten": 2,
             "removed_dirs": [],
         })
@@ -1738,42 +1734,48 @@ fn rename_rewrites_wikilink_and_markdown_referrers() {
 
     // The destination carries the content; the source is gone.
     assert_eq!(
-        read_clean(&tb, "Agents/topics/rust-lang.md"),
+        read_clean(&tb, "Agents/@/topics/rust-lang.md"),
         "the rust note"
     );
     assert_code(
         call(
             &tb,
             "read_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md"}),
+            json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md"}),
         ),
         "not_found",
     );
 
     // Referring notes round-trip to the clean new target, decorations preserved.
     assert_eq!(
-        read_clean(&tb, "Agents/diary/2026-06-10.md"),
-        "worked on [[rust-lang]], [[rust-lang#install|the note]], and ![[rust-lang]]"
+        read_clean(&tb, "Agents/@/diary/2026-06-10.md"),
+        "worked on [[Agents/@/topics/rust-lang|rust]], [[Agents/@/topics/rust-lang#install|the note]], and ![[Agents/@/topics/rust-lang|rust]]"
     );
     assert_eq!(
-        read_clean(&tb, "Agents/notes/memo.md"),
-        "see [the Rust note](topics/rust-lang.md)"
+        read_clean(&tb, "Agents/@/notes/memo.md"),
+        "see [the Rust note](Agents/@/topics/rust-lang.md)"
     );
-    assert_eq!(read_clean(&tb, "Agents/notes/unrelated.md"), "no links");
+    assert_eq!(read_clean(&tb, "Agents/@/notes/unrelated.md"), "no links");
 
     // On disk the rewritten links carry the suffixed/physical forms.
-    let diary_raw = std::fs::read_to_string(
-        tmp.path()
-            .join("Agents/jarvis.tony/diary/2026-06-10.jarvis.tony.md"),
-    )
+    let diary_raw = std::fs::read_to_string(common::note(
+        tmp.path(),
+        "Agents/@jarvis.tony/diary/2026-06-10.md",
+    ))
     .unwrap();
-    assert!(diary_raw.contains("[[rust-lang.jarvis.tony]]"));
-    let memo_raw = std::fs::read_to_string(
-        tmp.path()
-            .join("Agents/jarvis.tony/notes/memo.jarvis.tony.md"),
-    )
+    assert!(diary_raw.contains(&format!(
+        "[[{}|rust]]",
+        common::stem(tmp.path(), "topics/rust-lang")
+    )));
+    let memo_raw = std::fs::read_to_string(common::note(
+        tmp.path(),
+        "Agents/@jarvis.tony/notes/memo.md",
+    ))
     .unwrap();
-    assert!(memo_raw.contains("(Agents/jarvis.tony/topics/rust-lang.jarvis.tony.md)"));
+    assert!(memo_raw.contains(&format!(
+        "(Agents/@jarvis.tony/topics/{}.md)",
+        common::stem(tmp.path(), "topics/rust-lang")
+    )));
 }
 
 #[test]
@@ -1786,7 +1788,7 @@ fn rename_moves_self_references() {
         call(
             &tb,
             "write_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","content":content}),
+            json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","content":content}),
         )
         .unwrap();
     }
@@ -1795,15 +1797,15 @@ fn rename_moves_self_references() {
         &tb,
         "rename_memory_note",
         json!({"agent":"jarvis","user":"tony",
-               "path":"Agents/topics/rust.md","new_path":"Agents/topics/rust-lang.md"}),
+               "path":"Agents/@/topics/rust.md","new_path":"Agents/@/topics/rust-lang.md"}),
     ));
     assert_eq!(body["notes_rewritten"], 0);
 
     // The moved note's own links point at the destination — the old name
     // neither dangles nor persists.
     assert_eq!(
-        read_clean(&tb, "Agents/topics/rust-lang.md"),
-        "I am [[rust-lang]] and [me](topics/rust-lang.md)"
+        read_clean(&tb, "Agents/@/topics/rust-lang.md"),
+        "I am [[Agents/@/topics/rust-lang|rust]] and [me](Agents/@/topics/rust-lang.md)"
     );
 }
 
@@ -1812,8 +1814,8 @@ fn rename_onto_existing_note_is_destination_exists() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
     for (path, content) in [
-        ("Agents/notes/a.md", "alpha"),
-        ("Agents/notes/b.md", "beta"),
+        ("Agents/@/notes/a.md", "alpha"),
+        ("Agents/@/notes/b.md", "beta"),
     ] {
         call(
             &tb,
@@ -1828,13 +1830,13 @@ fn rename_onto_existing_note_is_destination_exists() {
             &tb,
             "rename_memory_note",
             json!({"agent":"jarvis","user":"tony",
-                   "path":"Agents/notes/a.md","new_path":"Agents/notes/b.md"}),
+                   "path":"Agents/@/notes/a.md","new_path":"Agents/@/notes/b.md"}),
         ),
         "destination_exists",
     );
     // Neither note was modified.
-    assert_eq!(read_clean(&tb, "Agents/notes/a.md"), "alpha");
-    assert_eq!(read_clean(&tb, "Agents/notes/b.md"), "beta");
+    assert_eq!(read_clean(&tb, "Agents/@/notes/a.md"), "alpha");
+    assert_eq!(read_clean(&tb, "Agents/@/notes/b.md"), "beta");
 }
 
 #[test]
@@ -1844,7 +1846,7 @@ fn rename_rejects_root_reserved_paths_on_both_ends() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/a.md","content":"x"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/a.md","content":"x"}),
     )
     .unwrap();
 
@@ -1853,7 +1855,7 @@ fn rename_rejects_root_reserved_paths_on_both_ends() {
             &tb,
             "rename_memory_note",
             json!({"agent":"jarvis","user":"tony",
-                   "path":"Agents/MEMORY.md","new_path":"Agents/topics/m.md"}),
+                   "path":"Agents/@/MEMORY.md","new_path":"Agents/@/topics/m.md"}),
         ),
         "path_not_permitted",
     );
@@ -1862,11 +1864,11 @@ fn rename_rejects_root_reserved_paths_on_both_ends() {
             &tb,
             "rename_memory_note",
             json!({"agent":"jarvis","user":"tony",
-                   "path":"Agents/topics/a.md","new_path":"Agents/HEARTBEAT.md"}),
+                   "path":"Agents/@/topics/a.md","new_path":"Agents/@/HEARTBEAT.md"}),
         ),
         "path_not_permitted",
     );
-    assert_eq!(read_clean(&tb, "Agents/topics/a.md"), "x");
+    assert_eq!(read_clean(&tb, "Agents/@/topics/a.md"), "x");
 }
 
 #[test]
@@ -1877,7 +1879,7 @@ fn rename_outside_agents_folder_denied_under_namespaced() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/a.md","content":"x"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/a.md","content":"x"}),
     )
     .unwrap();
 
@@ -1897,13 +1899,13 @@ fn rename_outside_agents_folder_denied_under_namespaced() {
             &tb,
             "rename_memory_note",
             json!({"agent":"jarvis","user":"tony",
-                   "path":"Agents/topics/a.md","new_path":"Actions/a.md"}),
+                   "path":"Agents/@/topics/a.md","new_path":"Actions/a.md"}),
         ),
         "write_denied",
     );
     assert!(tmp.path().join("Actions/release.md").exists());
     assert!(!tmp.path().join("Actions/new.md").exists());
-    assert_eq!(read_clean(&tb, "Agents/topics/a.md"), "x");
+    assert_eq!(read_clean(&tb, "Agents/@/topics/a.md"), "x");
 }
 
 #[test]
@@ -1915,7 +1917,7 @@ fn rename_missing_source_is_not_found() {
             &tb,
             "rename_memory_note",
             json!({"agent":"jarvis","user":"tony",
-                   "path":"Agents/topics/ghost.md","new_path":"Agents/topics/g.md"}),
+                   "path":"Agents/@/topics/ghost.md","new_path":"Agents/@/topics/g.md"}),
         ),
         "not_found",
     );
@@ -1945,17 +1947,16 @@ fn rename_shared_to_scoped_is_refused_when_shared_referrers_exist() {
             &tb,
             "rename_memory_note",
             json!({"agent":"jarvis","user":"tony",
-                   "path":"Actions/release.md","new_path":"Agents/topics/release.md"}),
+                   "path":"Actions/release.md","new_path":"Agents/@/topics/release.md"}),
         ),
         "write_denied",
     );
     assert_eq!(read_clean(&tb, "Actions/release.md"), "shared target");
-    assert_eq!(read_clean(&tb, "Actions/index.md"), "see [[release]]");
-    assert!(
-        !tmp.path()
-            .join("Agents/jarvis.tony/topics/release.jarvis.tony.md")
-            .exists()
+    assert_eq!(
+        read_clean(&tb, "Actions/index.md"),
+        "see [[/Actions/release]]"
     );
+    assert!(!common::note(tmp.path(), "Agents/@jarvis.tony/topics/release.md").exists());
 }
 
 #[test]
@@ -1965,13 +1966,13 @@ fn rename_leak_guard_applies_to_moved_content() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/helper.md","content":"h"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/helper.md","content":"h"}),
     )
     .unwrap();
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","content":"see [[helper]]"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","content":"see [[helper]]"}),
     )
     .unwrap();
 
@@ -1981,11 +1982,14 @@ fn rename_leak_guard_applies_to_moved_content() {
             &tb,
             "rename_memory_note",
             json!({"agent":"jarvis","user":"tony",
-                   "path":"Agents/topics/rust.md","new_path":"Actions/rust.md"}),
+                   "path":"Agents/@/topics/rust.md","new_path":"Actions/rust.md"}),
         ),
         "write_denied",
     );
-    assert_eq!(read_clean(&tb, "Agents/topics/rust.md"), "see [[helper]]");
+    assert_eq!(
+        read_clean(&tb, "Agents/@/topics/rust.md"),
+        "see [[Agents/@/topics/helper|helper]]"
+    );
     assert!(!tmp.path().join("Actions/rust.md").exists());
 }
 
@@ -1996,13 +2000,13 @@ fn rename_recall_hits_new_path_only_without_watcher() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","content":"the zyzzyva fact"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","content":"the zyzzyva fact"}),
     )
     .unwrap();
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/memo.md","content":"see [[rust]]"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/memo.md","content":"see [[rust]]"}),
     )
     .unwrap();
 
@@ -2021,13 +2025,13 @@ fn rename_recall_hits_new_path_only_without_watcher() {
         "recall_memory_notes",
         json!({"agent":"jarvis","user":"tony","query":"zyzzyva"}),
     ));
-    assert_eq!(hit_paths(&before), vec!["Agents/topics/rust.md"]);
+    assert_eq!(hit_paths(&before), vec!["Agents/@/topics/rust.md"]);
 
     call(
         &tb,
         "rename_memory_note",
         json!({"agent":"jarvis","user":"tony",
-               "path":"Agents/topics/rust.md","new_path":"Agents/topics/rust-lang.md"}),
+               "path":"Agents/@/topics/rust.md","new_path":"Agents/@/topics/rust-lang.md"}),
     )
     .unwrap();
 
@@ -2038,7 +2042,7 @@ fn rename_recall_hits_new_path_only_without_watcher() {
         "recall_memory_notes",
         json!({"agent":"jarvis","user":"tony","query":"zyzzyva"}),
     ));
-    assert_eq!(hit_paths(&after), vec!["Agents/topics/rust-lang.md"]);
+    assert_eq!(hit_paths(&after), vec!["Agents/@/topics/rust-lang.md"]);
 }
 
 #[test]
@@ -2050,9 +2054,9 @@ fn rename_recall_reflects_every_rewritten_referrer_immediately() {
     let tb = frozen_toolbox_policy(&tmp, RecallBackendKind::Simple, Policy::Readwrite);
     for (path, content) in [
         ("Actions/release.md", "the zyzzyva release"),
-        ("Agents/notes/a.md", "see [[release]]"),
-        ("Agents/notes/b.md", "again [[release]]"),
-        ("Agents/diary/c.md", "dear diary, [[release]]"),
+        ("Agents/@/notes/a.md", "see [[/Actions/release]]"),
+        ("Agents/@/notes/b.md", "again [[/Actions/release]]"),
+        ("Agents/@/diary/c.md", "dear diary, [[/Actions/release]]"),
         ("Actions/index.md", "shared sees [[release]]"),
     ] {
         call(
@@ -2101,7 +2105,7 @@ fn rename_recall_reflects_every_rewritten_referrer_immediately() {
     let new_links = structured(call(
         &tb,
         "recall_memory_notes",
-        json!({"agent":"jarvis","user":"tony","regex":r"\[\[launch\]\]"}),
+        json!({"agent":"jarvis","user":"tony","regex":r"\[\[/?Actions/launch\]\]"}),
     ));
     let mut paths = hit_paths(&new_links);
     paths.sort();
@@ -2109,15 +2113,15 @@ fn rename_recall_reflects_every_rewritten_referrer_immediately() {
         paths,
         vec![
             "Actions/index.md",
-            "Agents/diary/c.md",
-            "Agents/notes/a.md",
-            "Agents/notes/b.md"
+            "Agents/@/diary/c.md",
+            "Agents/@/notes/a.md",
+            "Agents/@/notes/b.md"
         ]
     );
     let old_links = structured(call(
         &tb,
         "recall_memory_notes",
-        json!({"agent":"jarvis","user":"tony","regex":r"\[\[release\]\]"}),
+        json!({"agent":"jarvis","user":"tony","regex":r"\[\[/?Actions/release\]\]"}),
     ));
     assert!(hit_paths(&old_links).is_empty());
 }
@@ -2129,10 +2133,10 @@ fn rename_write_failure_changes_nothing_and_keeps_recall_consistent() {
     let tmp = TempDir::new().unwrap();
     let tb = frozen_recall_toolbox(&tmp);
     for (path, content) in [
-        ("Agents/topics/rust.md", "the zyzzyva fact"),
-        ("Agents/notes/a-first.md", "see [[rust]]"),
-        ("Agents/notes/mid/blocked.md", "see [[rust]]"),
-        ("Agents/notes/z-last.md", "see [[rust]]"),
+        ("Agents/@/topics/rust.md", "the zyzzyva fact"),
+        ("Agents/@/notes/a-first.md", "see [[rust]]"),
+        ("Agents/@/notes/mid/blocked.md", "see [[rust]]"),
+        ("Agents/@/notes/z-last.md", "see [[rust]]"),
     ] {
         call(
             &tb,
@@ -2157,17 +2161,17 @@ fn rename_write_failure_changes_nothing_and_keeps_recall_consistent() {
         "recall_memory_notes",
         json!({"agent":"jarvis","user":"tony","query":"zyzzyva"}),
     ));
-    assert_eq!(hit_paths(&before), vec!["Agents/topics/rust.md"]);
+    assert_eq!(hit_paths(&before), vec!["Agents/@/topics/rust.md"]);
 
     // Make one referrer's directory unwritable so its temp file cannot be
     // created. Every temp file is written before any target is replaced.
-    let mid_dir = tmp.path().join("Agents/jarvis.tony/notes/mid");
+    let mid_dir = tmp.path().join("Agents/@jarvis.tony/notes/mid");
     std::fs::set_permissions(&mid_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
     let res = call(
         &tb,
         "rename_memory_note",
         json!({"agent":"jarvis","user":"tony",
-               "path":"Agents/topics/rust.md","new_path":"Agents/topics/rust-lang.md"}),
+               "path":"Agents/@/topics/rust.md","new_path":"Agents/@/topics/rust-lang.md"}),
     );
     // Restore writability so the temp dir can be cleaned up on drop.
     std::fs::set_permissions(&mid_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2179,17 +2183,20 @@ fn rename_write_failure_changes_nothing_and_keeps_recall_consistent() {
         call(
             &tb,
             "read_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust-lang.md"}),
+            json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust-lang.md"}),
         ),
         "not_found",
     );
-    assert_eq!(read_clean(&tb, "Agents/topics/rust.md"), "the zyzzyva fact");
+    assert_eq!(
+        read_clean(&tb, "Agents/@/topics/rust.md"),
+        "the zyzzyva fact"
+    );
     for path in [
-        "Agents/notes/a-first.md",
-        "Agents/notes/mid/blocked.md",
-        "Agents/notes/z-last.md",
+        "Agents/@/notes/a-first.md",
+        "Agents/@/notes/mid/blocked.md",
+        "Agents/@/notes/z-last.md",
     ] {
-        assert_eq!(read_clean(&tb, path), "see [[rust]]");
+        assert_eq!(read_clean(&tb, path), "see [[Agents/@/topics/rust|rust]]");
     }
 
     // The frozen index matches disk: no phantom entry for any write that
@@ -2199,7 +2206,7 @@ fn rename_write_failure_changes_nothing_and_keeps_recall_consistent() {
         "recall_memory_notes",
         json!({"agent":"jarvis","user":"tony","query":"zyzzyva"}),
     ));
-    assert_eq!(hit_paths(&renamed), vec!["Agents/topics/rust.md"]);
+    assert_eq!(hit_paths(&renamed), vec!["Agents/@/topics/rust.md"]);
     let new_links = structured(call(
         &tb,
         "recall_memory_notes",
@@ -2209,16 +2216,16 @@ fn rename_write_failure_changes_nothing_and_keeps_recall_consistent() {
     let old_links = structured(call(
         &tb,
         "recall_memory_notes",
-        json!({"agent":"jarvis","user":"tony","regex":r"\[\[rust\]\]"}),
+        json!({"agent":"jarvis","user":"tony","regex":r"\[\[Agents/@/topics/rust\|rust\]\]"}),
     ));
     let mut paths = hit_paths(&old_links);
     paths.sort();
     assert_eq!(
         paths,
         vec![
-            "Agents/notes/a-first.md",
-            "Agents/notes/mid/blocked.md",
-            "Agents/notes/z-last.md"
+            "Agents/@/notes/a-first.md",
+            "Agents/@/notes/mid/blocked.md",
+            "Agents/@/notes/z-last.md"
         ]
     );
 }
@@ -2232,7 +2239,7 @@ fn write_inside_succeeds_with_byte_count() {
     let body = structured(call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/n.md","content":"hello"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md","content":"hello"}),
     ));
     assert_eq!(body["bytes_written"], 5);
 }
@@ -2280,7 +2287,7 @@ fn write_under_readonly_is_denied() {
         call(
             &tb,
             "write_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":"Agents/topics/n.md","content":"x"}),
+            json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md","content":"x"}),
         ),
         "write_denied",
     );
@@ -2294,15 +2301,11 @@ fn write_hidden_target_is_path_not_permitted_and_creates_nothing() {
         call(
             &tb,
             "write_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":"Agents/topics/.hidden.md","content":"x"}),
+            json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/.hidden.md","content":"x"}),
         ),
         "path_not_permitted",
     );
-    assert!(
-        !tmp.path()
-            .join("Agents/jarvis.tony/topics/.hidden.jarvis.tony.md")
-            .exists()
-    );
+    assert!(!common::note(tmp.path(), "Agents/@jarvis.tony/topics/.hidden.md").exists());
 }
 
 #[test]
@@ -2312,18 +2315,18 @@ fn write_append_extends_existing_note_verbatim() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/log.md","content":"- old fact\n"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/log.md","content":"- old fact\n"}),
     )
     .unwrap();
     let body = structured(call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/log.md",
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/log.md",
                "content":"- new fact\n","append":true}),
     ));
     // No separator inserted; the count is the note's total size after the write.
     assert_eq!(
-        read_clean(&tb, "Agents/topics/log.md"),
+        read_clean(&tb, "Agents/@/topics/log.md"),
         "- old fact\n- new fact\n"
     );
     assert_eq!(body["bytes_written"], "- old fact\n- new fact\n".len());
@@ -2336,10 +2339,10 @@ fn write_append_to_missing_note_creates_it() {
     let body = structured(call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/log.md",
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/log.md",
                "content":"- first\n","append":true}),
     ));
-    assert_eq!(read_clean(&tb, "Agents/topics/log.md"), "- first\n");
+    assert_eq!(read_clean(&tb, "Agents/@/topics/log.md"), "- first\n");
     assert_eq!(body["bytes_written"], "- first\n".len());
 }
 
@@ -2347,36 +2350,38 @@ fn write_append_to_missing_note_creates_it() {
 fn write_append_round_trips_links() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
-    // The link target must exist for [[rust]] to resolve and expand.
+    // The link target must exist for [[Agents/@/topics/rust|rust]] to resolve and expand.
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","content":"seed"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","content":"seed"}),
     )
     .unwrap();
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/log.md","content":"intro\n"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/log.md","content":"intro\n"}),
     )
     .unwrap();
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/log.md",
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/log.md",
                "content":"see [[rust]]\n","append":true}),
     )
     .unwrap();
     // The appended fragment persists in the suffixed form and reads back clean.
-    let raw = std::fs::read_to_string(
-        tmp.path()
-            .join("Agents/jarvis.tony/notes/log.jarvis.tony.md"),
-    )
-    .unwrap();
-    assert!(raw.contains("[[rust.jarvis.tony]]"), "raw: {raw}");
+    let raw = std::fs::read_to_string(common::note(tmp.path(), "Agents/@jarvis.tony/notes/log.md"))
+        .unwrap();
+    assert!(
+        raw.contains(
+            &"[[rust.id|rust]]".replace("rust.id", &common::stem(tmp.path(), "topics/rust"))
+        ),
+        "raw: {raw}"
+    );
     assert_eq!(
-        read_clean(&tb, "Agents/notes/log.md"),
-        "intro\nsee [[rust]]\n"
+        read_clean(&tb, "Agents/@/notes/log.md"),
+        "intro\nsee [[Agents/@/topics/rust|rust]]\n"
     );
 }
 
@@ -2388,21 +2393,17 @@ fn write_append_non_whitelisted_root_is_rejected_and_core_append_enforces_cap() 
         call(
             &tb,
             "write_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":"Agents/INDEX.md",
+            json!({"agent":"jarvis","user":"tony","path":"Agents/@/INDEX.md",
                    "content":"x","append":true}),
         ),
         "path_not_permitted",
     );
-    assert!(
-        !tmp.path()
-            .join("Agents/jarvis.tony/INDEX.jarvis.tony.md")
-            .exists()
-    );
+    assert!(!common::note(tmp.path(), "Agents/@jarvis.tony/INDEX.md").exists());
     // Appending to a capped core file succeeds within cap and fails past cap.
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/RULES.md",
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/RULES.md",
                "content":"a\n".repeat(39),"append":true}),
     )
     .unwrap();
@@ -2410,7 +2411,7 @@ fn write_append_non_whitelisted_root_is_rejected_and_core_append_enforces_cap() 
         call(
             &tb,
             "write_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":"Agents/RULES.md",
+            json!({"agent":"jarvis","user":"tony","path":"Agents/@/RULES.md",
                    "content":"b\nc\n","append":true}),
         ),
         "invalid_argument",
@@ -2445,16 +2446,12 @@ fn write_append_hidden_target_is_path_not_permitted_and_creates_nothing() {
         call(
             &tb,
             "write_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":"Agents/topics/.hidden.md",
+            json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/.hidden.md",
                    "content":"x","append":true}),
         ),
         "path_not_permitted",
     );
-    assert!(
-        !tmp.path()
-            .join("Agents/jarvis.tony/topics/.hidden.jarvis.tony.md")
-            .exists()
-    );
+    assert!(!common::note(tmp.path(), "Agents/@jarvis.tony/topics/.hidden.md").exists());
 }
 
 #[test]
@@ -2468,14 +2465,14 @@ fn write_append_concurrent_appends_are_serialised() {
                 call(
                     tb,
                     "write_memory_note",
-                    json!({"agent":"jarvis","user":"tony","path":"Agents/topics/log.md",
+                    json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/log.md",
                            "content":format!("entry-{n}\n"),"append":true}),
                 )
                 .unwrap();
             });
         }
     });
-    let contents = read_clean(&tb, "Agents/topics/log.md");
+    let contents = read_clean(&tb, "Agents/@/topics/log.md");
     // Every fragment landed exactly once; the per-target lock prevents lost updates.
     for n in 0..8 {
         assert_eq!(
@@ -2496,25 +2493,25 @@ fn batch_write_lands_entries_in_order_with_byte_counts() {
         &tb,
         "write_memory_notes",
         json!({"agent":"jarvis","user":"tony","notes":[
-            {"path":"Agents/topics/rust/fact.md","content":"a fact"},
-            {"path":"Agents/topics/rust/INDEX.md","content":"the index\n"},
-            {"path":"Agents/topics/LOG.md","content":"- added rust\n"},
+            {"path":"Agents/@/topics/rust/fact.md","content":"a fact"},
+            {"path":"Agents/@/topics/rust/INDEX.md","content":"the index\n"},
+            {"path":"Agents/@/topics/LOG.md","content":"- added rust\n"},
         ]}),
     ));
     assert_eq!(
         body["results"],
         json!([
-            {"path":"Agents/topics/rust/fact.md","bytes_written":"a fact".len()},
-            {"path":"Agents/topics/rust/INDEX.md","bytes_written":"the index\n".len()},
-            {"path":"Agents/topics/LOG.md","bytes_written":"- added rust\n".len()},
+            {"path":"Agents/@/topics/rust/fact.md","bytes_written":"a fact".len()},
+            {"path":"Agents/@/topics/rust/INDEX.md","bytes_written":"the index\n".len()},
+            {"path":"Agents/@/topics/LOG.md","bytes_written":"- added rust\n".len()},
         ])
     );
-    assert_eq!(read_clean(&tb, "Agents/topics/rust/fact.md"), "a fact");
+    assert_eq!(read_clean(&tb, "Agents/@/topics/rust/fact.md"), "a fact");
     assert_eq!(
-        read_clean(&tb, "Agents/topics/rust/INDEX.md"),
+        read_clean(&tb, "Agents/@/topics/rust/INDEX.md"),
         "the index\n"
     );
-    assert_eq!(read_clean(&tb, "Agents/topics/LOG.md"), "- added rust\n");
+    assert_eq!(read_clean(&tb, "Agents/@/topics/LOG.md"), "- added rust\n");
 }
 
 #[test]
@@ -2534,14 +2531,14 @@ fn batch_write_is_immediately_recallable_without_watcher() {
         &tb,
         "write_memory_notes",
         json!({"agent":"jarvis","user":"tony","notes":[
-            {"path":"Agents/topics/a.md","content":"the zyzzyva fact"},
-            {"path":"Agents/topics/b.md","content":"the xylyl fact"},
+            {"path":"Agents/@/topics/a.md","content":"the zyzzyva fact"},
+            {"path":"Agents/@/topics/b.md","content":"the xylyl fact"},
         ]}),
     )
     .unwrap();
     for (query, path) in [
-        ("zyzzyva", "Agents/topics/a.md"),
-        ("xylyl", "Agents/topics/b.md"),
+        ("zyzzyva", "Agents/@/topics/a.md"),
+        ("xylyl", "Agents/@/topics/b.md"),
     ] {
         let body = structured(call(
             &tb,
@@ -2566,22 +2563,28 @@ fn batch_write_intra_batch_link_persists_suffixed_form() {
         &tb,
         "write_memory_notes",
         json!({"agent":"jarvis","user":"tony","notes":[
-            {"path":"Agents/topics/rust/facts.md","content":"the facts"},
-            {"path":"Agents/topics/rust/INDEX.md","content":"see [[facts]]"},
+            {"path":"Agents/@/topics/rust/facts.md","content":"the facts"},
+            {"path":"Agents/@/topics/rust/INDEX.md","content":"see [[facts]]"},
         ]}),
     )
     .unwrap();
     // On disk the link carries the caller's suffix, exactly as if the notes
     // had been written sequentially.
-    let raw = std::fs::read_to_string(
-        tmp.path()
-            .join("Agents/jarvis.tony/topics/rust/INDEX.jarvis.tony.md"),
-    )
+    let raw = std::fs::read_to_string(common::note(
+        tmp.path(),
+        "Agents/@jarvis.tony/topics/rust/INDEX.md",
+    ))
     .unwrap();
-    assert_eq!(raw, "see [[facts.jarvis.tony]]");
     assert_eq!(
-        read_clean(&tb, "Agents/topics/rust/INDEX.md"),
-        "see [[facts]]"
+        raw,
+        format!(
+            "see [[{}|facts]]",
+            common::stem(tmp.path(), "topics/rust/facts")
+        )
+    );
+    assert_eq!(
+        read_clean(&tb, "Agents/@/topics/rust/INDEX.md"),
+        "see [[Agents/@/topics/rust/facts|facts]]"
     );
 }
 
@@ -2595,17 +2598,23 @@ fn batch_write_intra_batch_link_resolution_is_order_independent() {
         &tb,
         "write_memory_notes",
         json!({"agent":"jarvis","user":"tony","notes":[
-            {"path":"Agents/topics/rust/INDEX.md","content":"see [[facts]]"},
-            {"path":"Agents/topics/rust/facts.md","content":"the facts"},
+            {"path":"Agents/@/topics/rust/INDEX.md","content":"see [[facts]]"},
+            {"path":"Agents/@/topics/rust/facts.md","content":"the facts"},
         ]}),
     )
     .unwrap();
-    let raw = std::fs::read_to_string(
-        tmp.path()
-            .join("Agents/jarvis.tony/topics/rust/INDEX.jarvis.tony.md"),
-    )
+    let raw = std::fs::read_to_string(common::note(
+        tmp.path(),
+        "Agents/@jarvis.tony/topics/rust/INDEX.md",
+    ))
     .unwrap();
-    assert_eq!(raw, "see [[facts.jarvis.tony]]");
+    assert_eq!(
+        raw,
+        format!(
+            "see [[{}|facts]]",
+            common::stem(tmp.path(), "topics/rust/facts")
+        )
+    );
 }
 
 #[test]
@@ -2616,27 +2625,30 @@ fn batch_write_non_whitelisted_root_entry_rejects_whole_batch() {
         &tb,
         "write_memory_notes",
         json!({"agent":"jarvis","user":"tony","notes":[
-            {"path":"Agents/topics/a.md","content":"alpha"},
-            {"path":"Agents/topics/b.md","content":"beta"},
-            {"path":"Agents/INDEX.md","content":"index"},
+            {"path":"Agents/@/topics/a.md","content":"alpha"},
+            {"path":"Agents/@/topics/b.md","content":"beta"},
+            {"path":"Agents/@/INDEX.md","content":"index"},
         ]}),
     );
     match res {
         Err(e) => {
             assert_eq!(e.code().as_str(), "path_not_permitted");
             let msg = e.to_string();
-            assert!(msg.contains("Agents/INDEX.md"), "message: {msg}");
+            assert!(msg.contains("Agents/@/INDEX.md"), "message: {msg}");
             assert!(msg.contains("subfolder"), "message: {msg}");
         }
         Ok(r) => panic!("expected error, got: {:?}", r.structured_content),
     }
     // None of the entries — including the two valid ones — was created.
     for rel in [
-        "Agents/jarvis.tony/topics/a.jarvis.tony.md",
-        "Agents/jarvis.tony/topics/b.jarvis.tony.md",
-        "Agents/jarvis.tony/INDEX.jarvis.tony.md",
+        "Agents/@jarvis.tony/topics/a.md",
+        "Agents/@jarvis.tony/topics/b.md",
+        "Agents/@jarvis.tony/INDEX.md",
     ] {
-        assert!(!tmp.path().join(rel).exists(), "{rel} must not exist");
+        assert!(
+            !common::note(tmp.path(), rel).exists(),
+            "{rel} must not exist"
+        );
     }
 }
 
@@ -2650,7 +2662,7 @@ fn batch_write_policy_denied_entry_rejects_whole_batch() {
             &tb,
             "write_memory_notes",
             json!({"agent":"jarvis","user":"tony","notes":[
-                {"path":"Agents/topics/a.md","content":"alpha"},
+                {"path":"Agents/@/topics/a.md","content":"alpha"},
                 {"path":"Actions/release.md","content":"hijack"},
             ]}),
         ),
@@ -2658,11 +2670,7 @@ fn batch_write_policy_denied_entry_rejects_whole_batch() {
     );
     // The vault is byte-identical: the valid entry was not created and the
     // denied target is unchanged.
-    assert!(
-        !tmp.path()
-            .join("Agents/jarvis.tony/topics/a.jarvis.tony.md")
-            .exists()
-    );
+    assert!(!common::note(tmp.path(), "Agents/@jarvis.tony/topics/a.md").exists());
     assert_eq!(
         std::fs::read_to_string(tmp.path().join("Actions/release.md")).unwrap(),
         "original"
@@ -2682,17 +2690,13 @@ fn batch_write_leak_guard_entry_rejects_whole_batch() {
             &tb,
             "write_memory_notes",
             json!({"agent":"jarvis","user":"tony","notes":[
-                {"path":"Agents/topics/rust.md","content":"the rust note"},
-                {"path":"Actions/release.md","content":"ship [[rust]]"},
+                {"path":"Agents/@/topics/rust.md","content":"the rust note"},
+                {"path":"Actions/release.md","content":"ship [[Agents/@/topics/rust]]"},
             ]}),
         ),
         "write_denied",
     );
-    assert!(
-        !tmp.path()
-            .join("Agents/jarvis.tony/topics/rust.jarvis.tony.md")
-            .exists()
-    );
+    assert!(!common::note(tmp.path(), "Agents/@jarvis.tony/topics/rust.md").exists());
     assert_eq!(
         std::fs::read_to_string(tmp.path().join("Actions/release.md")).unwrap(),
         "original"
@@ -2708,17 +2712,13 @@ fn batch_write_duplicate_paths_rejected() {
             &tb,
             "write_memory_notes",
             json!({"agent":"jarvis","user":"tony","notes":[
-                {"path":"Agents/topics/a.md","content":"first"},
-                {"path":"Agents/topics/a.md","content":"second","append":true},
+                {"path":"Agents/@/topics/a.md","content":"first"},
+                {"path":"Agents/@/topics/a.md","content":"second","append":true},
             ]}),
         ),
         "invalid_argument",
     );
-    assert!(
-        !tmp.path()
-            .join("Agents/jarvis.tony/topics/a.jarvis.tony.md")
-            .exists()
-    );
+    assert!(!common::note(tmp.path(), "Agents/@jarvis.tony/topics/a.md").exists());
 }
 
 #[test]
@@ -2734,7 +2734,7 @@ fn batch_write_size_limits() {
         "invalid_argument",
     );
     let notes: Vec<Value> = (0..21)
-        .map(|i| json!({"path": format!("Agents/topics/n{i}.md"), "content": "x"}))
+        .map(|i| json!({"path": format!("Agents/@/topics/n{i}.md"), "content": "x"}))
         .collect();
     assert_code(
         call(
@@ -2744,11 +2744,7 @@ fn batch_write_size_limits() {
         ),
         "invalid_argument",
     );
-    assert!(
-        !tmp.path()
-            .join("Agents/jarvis.tony/topics/n0.jarvis.tony.md")
-            .exists()
-    );
+    assert!(!common::note(tmp.path(), "Agents/@jarvis.tony/topics/n0.md").exists());
 }
 
 #[test]
@@ -2756,10 +2752,10 @@ fn batch_write_malformed_entry_rejects_the_whole_call() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
     for notes in [
-        json!([{"path":"Agents/topics/a.md","content":"x"}, "Agents/topics/b.md"]),
-        json!([{"path":"Agents/topics/a.md","content":"x"}, {"path":"Agents/topics/b.md"}]),
-        json!([{"path":"Agents/topics/a.md","content":"x"}, {"path":"Agents/topics/b.md","content":"x","extra":1}]),
-        json!([{"path":"Agents/topics/a.md","content":"x"}, {"path":"Agents/topics/b.md","content":"x","append":"yes"}]),
+        json!([{"path":"Agents/@/topics/a.md","content":"x"}, "Agents/@/topics/b.md"]),
+        json!([{"path":"Agents/@/topics/a.md","content":"x"}, {"path":"Agents/@/topics/b.md"}]),
+        json!([{"path":"Agents/@/topics/a.md","content":"x"}, {"path":"Agents/@/topics/b.md","content":"x","extra":1}]),
+        json!([{"path":"Agents/@/topics/a.md","content":"x"}, {"path":"Agents/@/topics/b.md","content":"x","append":"yes"}]),
     ] {
         assert_code(
             call(
@@ -2771,11 +2767,7 @@ fn batch_write_malformed_entry_rejects_the_whole_call() {
         );
     }
     // The well-formed first entry never landed.
-    assert!(
-        !tmp.path()
-            .join("Agents/jarvis.tony/topics/a.jarvis.tony.md")
-            .exists()
-    );
+    assert!(!common::note(tmp.path(), "Agents/@jarvis.tony/topics/a.md").exists());
 }
 
 #[test]
@@ -2786,8 +2778,8 @@ fn batch_write_mixes_append_and_replace() {
         &tb,
         "write_memory_notes",
         json!({"agent":"jarvis","user":"tony","notes":[
-            {"path":"Agents/topics/LOG.md","content":"- old\n"},
-            {"path":"Agents/topics/draft.md","content":"draft"},
+            {"path":"Agents/@/topics/LOG.md","content":"- old\n"},
+            {"path":"Agents/@/topics/draft.md","content":"draft"},
         ]}),
     )
     .unwrap();
@@ -2795,9 +2787,9 @@ fn batch_write_mixes_append_and_replace() {
         &tb,
         "write_memory_notes",
         json!({"agent":"jarvis","user":"tony","notes":[
-            {"path":"Agents/topics/LOG.md","content":"- new\n","append":true},
-            {"path":"Agents/topics/draft.md","content":"final"},
-            {"path":"Agents/topics/fresh.md","content":"- first\n","append":true},
+            {"path":"Agents/@/topics/LOG.md","content":"- new\n","append":true},
+            {"path":"Agents/@/topics/draft.md","content":"final"},
+            {"path":"Agents/@/topics/fresh.md","content":"- first\n","append":true},
         ]}),
     ));
     // Appends report the note's total size after the write; replaces the
@@ -2805,14 +2797,14 @@ fn batch_write_mixes_append_and_replace() {
     assert_eq!(
         body["results"],
         json!([
-            {"path":"Agents/topics/LOG.md","bytes_written":"- old\n- new\n".len()},
-            {"path":"Agents/topics/draft.md","bytes_written":"final".len()},
-            {"path":"Agents/topics/fresh.md","bytes_written":"- first\n".len()},
+            {"path":"Agents/@/topics/LOG.md","bytes_written":"- old\n- new\n".len()},
+            {"path":"Agents/@/topics/draft.md","bytes_written":"final".len()},
+            {"path":"Agents/@/topics/fresh.md","bytes_written":"- first\n".len()},
         ])
     );
-    assert_eq!(read_clean(&tb, "Agents/topics/LOG.md"), "- old\n- new\n");
-    assert_eq!(read_clean(&tb, "Agents/topics/draft.md"), "final");
-    assert_eq!(read_clean(&tb, "Agents/topics/fresh.md"), "- first\n");
+    assert_eq!(read_clean(&tb, "Agents/@/topics/LOG.md"), "- old\n- new\n");
+    assert_eq!(read_clean(&tb, "Agents/@/topics/draft.md"), "final");
+    assert_eq!(read_clean(&tb, "Agents/@/topics/fresh.md"), "- first\n");
 }
 
 #[test]
@@ -2820,11 +2812,11 @@ fn batch_write_error_codes_match_single_write() {
     // Each failing target must yield the same code from the batch tool as from
     // `write_memory_note`.
     let cases: &[(Policy, &str, &str)] = &[
-        (Policy::Namespaced, "Agents/topics/.hidden.md", "x"),
+        (Policy::Namespaced, "Agents/@/topics/.hidden.md", "x"),
         (Policy::Namespaced, "Actions/release.md", "x"),
-        (Policy::Readonly, "Agents/topics/n.md", "x"),
-        (Policy::Namespaced, "Agents/INDEX.md", "x"),
-        (Policy::Namespaced, "Agents/AGENTS.md", "x"),
+        (Policy::Readonly, "Agents/@/topics/n.md", "x"),
+        (Policy::Namespaced, "Agents/@/INDEX.md", "x"),
+        (Policy::Namespaced, "Agents/@/AGENTS.md", "x"),
     ];
     for (policy, path, content) in cases {
         let tmp = TempDir::new().unwrap();
@@ -2858,19 +2850,19 @@ fn edit_unique_succeeds() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/n.md","content":"alpha beta gamma"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md","content":"alpha beta gamma"}),
     )
     .unwrap();
     let body = structured(call(
         &tb,
         "edit_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/n.md","search_string":"beta","replace_string":"BETA"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md","search_string":"beta","replace_string":"BETA"}),
     ));
     assert_eq!(body["chars_replaced"], 4);
     let read = structured(call(
         &tb,
         "read_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/n.md"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md"}),
     ));
     assert_eq!(read["content"], "alpha BETA gamma");
 }
@@ -2897,14 +2889,14 @@ fn edit_missing_search_is_not_found() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/n.md","content":"alpha"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md","content":"alpha"}),
     )
     .unwrap();
     assert_code(
         call(
             &tb,
             "edit_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":"Agents/topics/n.md","search_string":"zeta","replace_string":"x"}),
+            json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md","search_string":"zeta","replace_string":"x"}),
         ),
         "edit_search_not_found",
     );
@@ -2917,14 +2909,14 @@ fn edit_ambiguous_search_is_rejected() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/n.md","content":"dup dup"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md","content":"dup dup"}),
     )
     .unwrap();
     assert_code(
         call(
             &tb,
             "edit_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":"Agents/topics/n.md","search_string":"dup","replace_string":"x"}),
+            json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md","search_string":"dup","replace_string":"x"}),
         ),
         "edit_search_ambiguous",
     );
@@ -2939,13 +2931,13 @@ fn delete_own_scope_succeeds() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/n.md","content":"x"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md","content":"x"}),
     )
     .unwrap();
     let body = structured(call(
         &tb,
         "delete_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/n.md"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md"}),
     ));
     assert_eq!(body["deleted"], true);
 }
@@ -2958,7 +2950,7 @@ fn delete_under_readonly_is_denied() {
         call(
             &tb,
             "delete_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":"Agents/topics/n.md"}),
+            json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md"}),
         ),
         "write_denied",
     );
@@ -3002,7 +2994,7 @@ fn delete_missing_is_not_found() {
         call(
             &tb,
             "delete_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":"Agents/topics/nope.md"}),
+            json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/nope.md"}),
         ),
         "not_found",
     );
@@ -3016,22 +3008,18 @@ fn delete_other_scope_is_unreachable() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"sam","path":"Agents/topics/n.md","content":"sam"}),
+        json!({"agent":"jarvis","user":"sam","path":"Agents/@/topics/n.md","content":"sam"}),
     )
     .unwrap();
     assert_code(
         call(
             &tb,
             "delete_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":"Agents/topics/n.md"}),
+            json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md"}),
         ),
         "not_found",
     );
-    assert!(
-        tmp.path()
-            .join("Agents/jarvis.sam/topics/n.jarvis.sam.md")
-            .exists()
-    );
+    assert!(common::note(tmp.path(), "Agents/@jarvis.sam/topics/n.md").exists());
 }
 
 // --- read_note_properties / update_note_properties ---
@@ -3041,11 +3029,10 @@ fn seed_note(tmp: &TempDir, tb: &Toolbox, content: &str) -> std::path::PathBuf {
     call(
         tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/n.md","content":content}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md","content":content}),
     )
     .unwrap();
-    tmp.path()
-        .join("Agents/jarvis.tony/topics/n.jarvis.tony.md")
+    common::note(tmp.path(), "Agents/@jarvis.tony/topics/n.md")
 }
 
 #[test]
@@ -3060,7 +3047,7 @@ fn properties_read_returns_frontmatter_as_json() {
     let body = structured(call(
         &tb,
         "read_note_properties",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/n.md"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md"}),
     ));
     assert_eq!(
         body["properties"],
@@ -3077,7 +3064,7 @@ fn properties_read_empty_for_absent_or_malformed_frontmatter() {
         let body = structured(call(
             &tb,
             "read_note_properties",
-            json!({"agent":"jarvis","user":"tony","path":"Agents/topics/n.md"}),
+            json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md"}),
         ));
         assert_eq!(body["properties"], json!({}), "for {content:?}");
     }
@@ -3091,7 +3078,7 @@ fn properties_read_gating_matches_read_memory_note() {
         call(
             &tb,
             "read_note_properties",
-            json!({"agent":"jarvis","user":"tony","path":"Agents/topics/nope.md"}),
+            json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/nope.md"}),
         ),
         "not_found",
     );
@@ -3099,7 +3086,7 @@ fn properties_read_gating_matches_read_memory_note() {
         call(
             &tb,
             "read_note_properties",
-            json!({"agent":"jarvis","user":"tony","path":"Agents/topics/.secret.md"}),
+            json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/.secret.md"}),
         ),
         "path_not_permitted",
     );
@@ -3122,13 +3109,13 @@ fn properties_read_root_core_file_is_readable() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/PERSONA.md","content":"soul"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/PERSONA.md","content":"soul"}),
     )
     .unwrap();
     let body = structured(call(
         &tb,
         "read_note_properties",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/PERSONA.md"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/PERSONA.md"}),
     ));
     assert_eq!(body["properties"], json!({}));
 }
@@ -3146,7 +3133,7 @@ fn properties_update_merges_and_returns_full_set_with_body_untouched() {
         &tb,
         "update_note_properties",
         json!({
-            "agent":"jarvis","user":"tony","path":"Agents/topics/n.md",
+            "agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md",
             "properties_json": json!({ "status": "done", "reviewed": true, "priority": null }).to_string(),
         }),
     ));
@@ -3170,7 +3157,7 @@ fn properties_update_creates_block_when_absent() {
         &tb,
         "update_note_properties",
         json!({
-            "agent":"jarvis","user":"tony","path":"Agents/topics/n.md",
+            "agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md",
             "properties_json": json!({ "status": "draft" }).to_string(),
         }),
     )
@@ -3190,7 +3177,7 @@ fn properties_update_removes_emptied_block() {
         &tb,
         "update_note_properties",
         json!({
-            "agent":"jarvis","user":"tony","path":"Agents/topics/n.md",
+            "agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md",
             "properties_json": json!({ "status": null }).to_string(),
         }),
     ));
@@ -3209,7 +3196,7 @@ fn properties_update_malformed_fence_is_invalid_argument_and_unchanged() {
             &tb,
             "update_note_properties",
             json!({
-                "agent":"jarvis","user":"tony","path":"Agents/topics/n.md",
+                "agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md",
                 "properties_json": json!({ "status": "done" }).to_string(),
             }),
         ),
@@ -3229,7 +3216,7 @@ fn properties_update_malformed_json_is_invalid_argument_and_unchanged() {
             &tb,
             "update_note_properties",
             json!({
-                "agent":"jarvis","user":"tony","path":"Agents/topics/n.md",
+                "agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md",
                 // Trailing comma: not valid JSON.
                 "properties_json": r#"{"status":"done",}"#,
             }),
@@ -3256,7 +3243,7 @@ fn properties_update_non_object_json_is_invalid_argument_and_unchanged() {
                 &tb,
                 "update_note_properties",
                 json!({
-                    "agent":"jarvis","user":"tony","path":"Agents/topics/n.md",
+                    "agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md",
                     "properties_json": properties_json,
                 }),
             ),
@@ -3274,14 +3261,14 @@ fn properties_update_root_core_files_allowed_with_caps_and_non_whitelisted_rejec
         call(
             &tb,
             "write_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":format!("Agents/{f}"),"content":"body\n"}),
+            json!({"agent":"jarvis","user":"tony","path":format!("Agents/@/{f}"),"content":"body\n"}),
         )
         .unwrap();
         let body = structured(call(
             &tb,
             "update_note_properties",
             json!({
-                "agent":"jarvis","user":"tony","path":format!("Agents/{f}"),
+                "agent":"jarvis","user":"tony","path":format!("Agents/@/{f}"),
                 "properties_json": json!({ "status": "done" }).to_string(),
             }),
         ));
@@ -3293,7 +3280,7 @@ fn properties_update_root_core_files_allowed_with_caps_and_non_whitelisted_rejec
             &tb,
             "update_note_properties",
             json!({
-                "agent":"jarvis","user":"tony","path":"Agents/INDEX.md",
+                "agent":"jarvis","user":"tony","path":"Agents/@/INDEX.md",
                 "properties_json": json!({ "status": "done" }).to_string(),
             }),
         ),
@@ -3303,7 +3290,7 @@ fn properties_update_root_core_files_allowed_with_caps_and_non_whitelisted_rejec
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/RULES.md","content":"r\n".repeat(39)}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/RULES.md","content":"r\n".repeat(39)}),
     )
     .unwrap();
     assert_code(
@@ -3311,7 +3298,7 @@ fn properties_update_root_core_files_allowed_with_caps_and_non_whitelisted_rejec
             &tb,
             "update_note_properties",
             json!({
-                "agent":"jarvis","user":"tony","path":"Agents/RULES.md",
+                "agent":"jarvis","user":"tony","path":"Agents/@/RULES.md",
                 "properties_json": json!({ "a": 1, "b": 2 }).to_string(),
             }),
         ),
@@ -3350,7 +3337,7 @@ fn properties_update_hidden_is_path_not_permitted() {
             &tb,
             "update_note_properties",
             json!({
-                "agent":"jarvis","user":"tony","path":"Agents/topics/.hidden.md",
+                "agent":"jarvis","user":"tony","path":"Agents/@/topics/.hidden.md",
                 "properties_json": json!({ "status": "done" }).to_string(),
             }),
         ),
@@ -3367,27 +3354,23 @@ fn properties_update_missing_is_not_found() {
             &tb,
             "update_note_properties",
             json!({
-                "agent":"jarvis","user":"tony","path":"Agents/topics/nope.md",
+                "agent":"jarvis","user":"tony","path":"Agents/@/topics/nope.md",
                 "properties_json": json!({ "status": "done" }).to_string(),
             }),
         ),
         "not_found",
     );
     // The merge never creates the file.
-    assert!(
-        !tmp.path()
-            .join("Agents/jarvis.tony/topics/nope.jarvis.tony.md")
-            .exists()
-    );
+    assert!(!common::note(tmp.path(), "Agents/@jarvis.tony/topics/nope.md").exists());
 }
 
-/// Create the caller's own-scope note `Agents/topics/rust.md` so `[[rust]]`
+/// Create the caller's own-scope note `Agents/@/topics/rust.md` so `[[Agents/@/topics/rust|rust]]`
 /// resolves in the property-link tests.
 fn seed_rust_target(tb: &Toolbox) {
     call(
         tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","content":"the rust note"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","content":"the rust note"}),
     )
     .unwrap();
 }
@@ -3402,29 +3385,43 @@ fn properties_update_expands_own_scope_link_on_disk_and_round_trips_clean() {
         &tb,
         "update_note_properties",
         json!({
-            "agent":"jarvis","user":"tony","path":"Agents/topics/n.md",
-            "properties_json": json!({ "related": "[[rust]]" }).to_string(),
+            "agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md",
+            "properties_json": json!({ "related": "[[Agents/@/topics/rust|rust]]" }).to_string(),
         }),
     ));
     // The result echoes the clean form the agent supplied...
-    assert_eq!(body["properties"], json!({ "related": "[[rust]]" }));
+    assert_eq!(
+        body["properties"],
+        json!({ "related": "[[Agents/@/topics/rust|rust]]" })
+    );
     // ...while the persisted value carries the suffix (Obsidian-resolvable).
     let raw = std::fs::read_to_string(physical).unwrap();
-    assert!(raw.contains("[[rust.jarvis.tony]]"), "persisted: {raw}");
+    assert!(
+        raw.contains(
+            &"[[rust.id|rust]]".replace("rust.id", &common::stem(tmp.path(), "topics/rust"))
+        ),
+        "persisted: {raw}"
+    );
     // Both the property view and the content view read back clean.
     let body = structured(call(
         &tb,
         "read_note_properties",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/n.md"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md"}),
     ));
-    assert_eq!(body["properties"], json!({ "related": "[[rust]]" }));
+    assert_eq!(
+        body["properties"],
+        json!({ "related": "[[Agents/@/topics/rust|rust]]" })
+    );
     let body = structured(call(
         &tb,
         "read_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/n.md"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md"}),
     ));
     let content = body["content"].as_str().unwrap();
-    assert!(content.contains("[[rust]]"), "content: {content}");
+    assert!(
+        content.contains("[[Agents/@/topics/rust|rust]]"),
+        "content: {content}"
+    );
     assert!(!content.contains("jarvis.tony"), "content: {content}");
 }
 
@@ -3437,13 +3434,21 @@ fn properties_read_strips_suffix_left_by_whole_file_write() {
     // persisted suffixed; the property read must still present it clean.
     let physical = seed_note(&tmp, &tb, "---\nrelated: \"[[rust]]\"\n---\nbody\n");
     let raw = std::fs::read_to_string(physical).unwrap();
-    assert!(raw.contains("[[rust.jarvis.tony]]"), "persisted: {raw}");
+    assert!(
+        raw.contains(
+            &"[[rust.id|rust]]".replace("rust.id", &common::stem(tmp.path(), "topics/rust"))
+        ),
+        "persisted: {raw}"
+    );
     let body = structured(call(
         &tb,
         "read_note_properties",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/n.md"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md"}),
     ));
-    assert_eq!(body["properties"], json!({ "related": "[[rust]]" }));
+    assert_eq!(
+        body["properties"],
+        json!({ "related": "[[Agents/@/topics/rust|rust]]" })
+    );
 }
 
 #[test]
@@ -3459,7 +3464,7 @@ fn properties_update_shared_note_linking_own_scope_is_refused_unchanged() {
             "update_note_properties",
             json!({
                 "agent":"jarvis","user":"tony","path":"Actions/release.md",
-                "properties_json": json!({ "related": "[[rust]]" }).to_string(),
+                "properties_json": json!({ "related": "[[Agents/@/topics/rust|rust]]" }).to_string(),
             }),
         ),
         "write_denied",
@@ -3480,13 +3485,13 @@ fn properties_update_shared_target_stays_clean_on_disk() {
         &tb,
         "update_note_properties",
         json!({
-            "agent":"jarvis","user":"tony","path":"Agents/topics/n.md",
-            "properties_json": json!({ "related": "[[release]]" }).to_string(),
+            "agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md",
+            "properties_json": json!({ "related": "[[/Actions/release]]" }).to_string(),
         }),
     )
     .unwrap();
     let raw = std::fs::read_to_string(physical).unwrap();
-    assert!(raw.contains("[[release]]"), "persisted: {raw}");
+    assert!(raw.contains("[[Actions/release]]"), "persisted: {raw}");
     assert!(!raw.contains("jarvis.tony"), "persisted: {raw}");
 }
 
@@ -3497,15 +3502,15 @@ fn properties_update_dangling_and_non_string_verbatim_nested_transformed() {
     seed_rust_target(&tb);
     let physical = seed_note(&tmp, &tb, "body\n");
     let clean = json!({
-        "links": ["[[rust]]", { "see": "[[rust]]" }],
-        "ghost": "[[not-yet-created]]",
+        "links": ["[[Agents/@/topics/rust|rust]]", { "see": "[[Agents/@/topics/rust|rust]]" }],
+        "ghost": "[[Agents/@/not-yet-created]]",
         "priority": 2,
     });
     let body = structured(call(
         &tb,
         "update_note_properties",
         json!({
-            "agent":"jarvis","user":"tony","path":"Agents/topics/n.md",
+            "agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md",
             "properties_json": clean.to_string(),
         }),
     ));
@@ -3515,17 +3520,23 @@ fn properties_update_dangling_and_non_string_verbatim_nested_transformed() {
     // values are persisted verbatim.
     let raw = std::fs::read_to_string(physical).unwrap();
     assert_eq!(
-        raw.matches("[[rust.jarvis.tony]]").count(),
+        raw.matches(
+            &"[[rust.id|rust]]".replace("rust.id", &common::stem(tmp.path(), "topics/rust"))
+        )
+        .count(),
         2,
         "persisted: {raw}"
     );
-    assert!(raw.contains("[[not-yet-created]]"), "persisted: {raw}");
+    assert!(
+        raw.contains("[[Agents/@/not-yet-created]]"),
+        "persisted: {raw}"
+    );
     assert!(raw.contains("priority: 2"), "persisted: {raw}");
     // Reading back presents the same clean nested tree.
     let body = structured(call(
         &tb,
         "read_note_properties",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/n.md"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md"}),
     ));
     assert_eq!(body["properties"], clean);
 }
@@ -3539,7 +3550,7 @@ fn properties_update_is_immediately_recallable_via_filters() {
         &tb,
         "write_memory_note",
         json!({
-            "agent":"jarvis","user":"tony","path":"Agents/topics/task.md",
+            "agent":"jarvis","user":"tony","path":"Agents/@/topics/task.md",
             "content":"---\nstatus: draft\n---\nShip the feature.\n",
         }),
     )
@@ -3558,7 +3569,7 @@ fn properties_update_is_immediately_recallable_via_filters() {
         &tb,
         "update_note_properties",
         json!({
-            "agent":"jarvis","user":"tony","path":"Agents/topics/task.md",
+            "agent":"jarvis","user":"tony","path":"Agents/@/topics/task.md",
             "properties_json": json!({ "status": "done" }).to_string(),
         }),
     )
@@ -3574,7 +3585,7 @@ fn properties_update_is_immediately_recallable_via_filters() {
         .iter()
         .map(|h| h["path"].as_str().unwrap())
         .collect();
-    assert_eq!(paths, vec!["Agents/topics/task.md"]);
+    assert_eq!(paths, vec!["Agents/@/topics/task.md"]);
 }
 
 // --- whitelisted root files ---
@@ -3588,24 +3599,17 @@ fn non_whitelisted_root_files_are_rejected_while_core_files_are_writable() {
             call(
                 &tb,
                 "write_memory_note",
-                json!({"agent":"jarvis","user":"tony","path":format!("Agents/{f}"),"content":"x"}),
+                json!({"agent":"jarvis","user":"tony","path":format!("Agents/@/{f}"),"content":"x"}),
             ),
             "path_not_permitted",
         );
-        assert!(
-            !tmp.path()
-                .join(format!(
-                    "Agents/jarvis.tony/{}",
-                    f.replace(".md", ".jarvis.tony.md")
-                ))
-                .exists()
-        );
+        assert!(!common::note(tmp.path(), &format!("Agents/@jarvis.tony/{f}")).exists());
     }
     for f in ["MEMORY.md", "USER.md", "PERSONA.md", "HEARTBEAT.md"] {
         call(
             &tb,
             "write_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":format!("Agents/{f}"),"content":"ok"}),
+            json!({"agent":"jarvis","user":"tony","path":format!("Agents/@/{f}"),"content":"ok"}),
         )
         .unwrap();
     }
@@ -3618,38 +3622,36 @@ fn edit_root_core_file_succeeds_and_enforces_line_caps() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/MEMORY.md","content":"alpha beta"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/MEMORY.md","content":"alpha beta"}),
     )
     .unwrap();
     call(
         &tb,
         "edit_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/MEMORY.md","search_string":"beta","replace_string":"BETA"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/MEMORY.md","search_string":"beta","replace_string":"BETA"}),
     )
     .unwrap();
     assert_eq!(
-        std::fs::read_to_string(tmp.path().join("Agents/jarvis.tony/MEMORY.jarvis.tony.md"))
-            .unwrap(),
+        std::fs::read_to_string(common::note(tmp.path(), "Agents/@jarvis.tony/MEMORY.md")).unwrap(),
         "alpha BETA"
     );
     // Editing RULES.md past its 40-line cap is rejected and leaves the file unchanged.
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/RULES.md","content":"rule\n"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/RULES.md","content":"rule\n"}),
     )
     .unwrap();
     assert_code(
         call(
             &tb,
             "edit_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":"Agents/RULES.md","search_string":"rule","replace_string":"r\n".repeat(41)}),
+            json!({"agent":"jarvis","user":"tony","path":"Agents/@/RULES.md","search_string":"rule","replace_string":"r\n".repeat(41)}),
         ),
         "invalid_argument",
     );
     assert_eq!(
-        std::fs::read_to_string(tmp.path().join("Agents/jarvis.tony/RULES.jarvis.tony.md"))
-            .unwrap(),
+        std::fs::read_to_string(common::note(tmp.path(), "Agents/@jarvis.tony/RULES.md")).unwrap(),
         "rule\n"
     );
 }
@@ -3661,22 +3663,18 @@ fn delete_root_core_file_is_rejected_and_unchanged() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/PERSONA.md","content":"soul"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/PERSONA.md","content":"soul"}),
     )
     .unwrap();
     assert_code(
         call(
             &tb,
             "delete_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":"Agents/PERSONA.md"}),
+            json!({"agent":"jarvis","user":"tony","path":"Agents/@/PERSONA.md"}),
         ),
         "path_not_permitted",
     );
-    assert!(
-        tmp.path()
-            .join("Agents/jarvis.tony/PERSONA.jarvis.tony.md")
-            .exists()
-    );
+    assert!(common::note(tmp.path(), "Agents/@jarvis.tony/PERSONA.md").exists());
 }
 
 #[test]
@@ -3687,21 +3685,21 @@ fn subfolder_write_edit_delete_inside_agents_are_allowed() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/auth/jwt.md","content":"alpha beta"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/auth/jwt.md","content":"alpha beta"}),
     )
     .unwrap();
     // Edit succeeds.
     call(
         &tb,
         "edit_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/auth/jwt.md","search_string":"beta","replace_string":"BETA"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/auth/jwt.md","search_string":"beta","replace_string":"BETA"}),
     )
     .unwrap();
     // Delete succeeds.
     let body = structured(call(
         &tb,
         "delete_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/auth/jwt.md"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/auth/jwt.md"}),
     ));
     assert_eq!(body["deleted"], true);
 }
@@ -3733,11 +3731,11 @@ fn load_session_context_all_present() {
         &tb,
         "write_memory_notes",
         json!({"agent":"jarvis","user":"tony","notes":[
-            {"path":"Agents/PERSONA.md","content":"BODY-persona"},
-            {"path":"Agents/PROMPT.md","content":"BODY-prompt"},
-            {"path":"Agents/RULES.md","content":"BODY-rules"},
-            {"path":"Agents/USER.md","content":"BODY-user"},
-            {"path":"Agents/MEMORY.md","content":"BODY-memory"},
+            {"path":"Agents/@/PERSONA.md","content":"BODY-persona"},
+            {"path":"Agents/@/PROMPT.md","content":"BODY-prompt"},
+            {"path":"Agents/@/RULES.md","content":"BODY-rules"},
+            {"path":"Agents/@/USER.md","content":"BODY-user"},
+            {"path":"Agents/@/MEMORY.md","content":"BODY-memory"},
         ]}),
     )
     .unwrap();
@@ -3771,8 +3769,8 @@ fn load_session_context_some_missing() {
         &tb,
         "write_memory_notes",
         json!({"agent":"jarvis","user":"tony","notes":[
-            {"path":"Agents/PERSONA.md","content":"p"},
-            {"path":"Agents/RULES.md","content":"r"},
+            {"path":"Agents/@/PERSONA.md","content":"p"},
+            {"path":"Agents/@/RULES.md","content":"r"},
         ]}),
     )
     .unwrap();
@@ -3837,13 +3835,10 @@ fn core_root_writes_each_foundational_file_and_heartbeat() {
         call(
             &tb,
             "write_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":format!("Agents/{file}"),"content":file}),
+            json!({"agent":"jarvis","user":"tony","path":format!("Agents/@/{file}"),"content":file}),
         )
         .unwrap();
-        let physical = tmp.path().join(format!(
-            "Agents/jarvis.tony/{}",
-            file.replace(".md", ".jarvis.tony.md")
-        ));
+        let physical = common::note(tmp.path(), &format!("Agents/@jarvis.tony/{file}"));
         assert_eq!(std::fs::read_to_string(physical).unwrap(), file);
     }
 }
@@ -3856,7 +3851,7 @@ fn core_root_under_readonly_is_denied() {
         call(
             &tb,
             "write_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":"Agents/PERSONA.md","content":"x"}),
+            json!({"agent":"jarvis","user":"tony","path":"Agents/@/PERSONA.md","content":"x"}),
         ),
         "write_denied",
     );
@@ -3871,22 +3866,19 @@ fn core_root_line_caps_are_enforced_and_unchanged_on_error() {
         call(
             &tb,
             "write_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":format!("Agents/{file}"),"content":within}),
+            json!({"agent":"jarvis","user":"tony","path":format!("Agents/@/{file}"),"content":within}),
         )
         .unwrap();
         let over = "line\n".repeat(cap + 1);
         let err = call(
             &tb,
             "write_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":format!("Agents/{file}"),"content":over}),
+            json!({"agent":"jarvis","user":"tony","path":format!("Agents/@/{file}"),"content":over}),
         )
         .unwrap_err();
         assert_eq!(err.code().as_str(), "invalid_argument");
         assert!(err.to_string().contains(&cap.to_string()), "got: {err}");
-        let physical = tmp.path().join(format!(
-            "Agents/jarvis.tony/{}",
-            file.replace(".md", ".jarvis.tony.md")
-        ));
+        let physical = common::note(tmp.path(), &format!("Agents/@jarvis.tony/{file}"));
         assert_eq!(std::fs::read_to_string(physical).unwrap(), within);
     }
 }
@@ -3900,18 +3892,21 @@ fn core_root_batch_over_cap_rejects_whole_batch_unchanged() {
         &tb,
         "write_memory_notes",
         json!({"agent":"jarvis","user":"tony","notes":[
-            {"path":"Agents/PERSONA.md","content":"soul"},
-            {"path":"Agents/RULES.md","content":over_cap},
+            {"path":"Agents/@/PERSONA.md","content":"soul"},
+            {"path":"Agents/@/RULES.md","content":over_cap},
         ]}),
     )
     .unwrap_err();
     assert_eq!(err.code().as_str(), "invalid_argument");
     assert!(err.to_string().contains("40"), "message: {err}");
     for rel in [
-        "Agents/jarvis.tony/PERSONA.jarvis.tony.md",
-        "Agents/jarvis.tony/RULES.jarvis.tony.md",
+        "Agents/@jarvis.tony/PERSONA.md",
+        "Agents/@jarvis.tony/RULES.md",
     ] {
-        assert!(!tmp.path().join(rel).exists(), "{rel} must not exist");
+        assert!(
+            !common::note(tmp.path(), rel).exists(),
+            "{rel} must not exist"
+        );
     }
 }
 
@@ -3922,24 +3917,32 @@ fn core_root_memory_link_persists_suffixed_and_renders_clean() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","content":"seed"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","content":"seed"}),
     )
     .unwrap();
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/MEMORY.md","content":"see [[rust]]"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/MEMORY.md","content":"see [[rust]]"}),
     )
     .unwrap();
-    let raw = std::fs::read_to_string(tmp.path().join("Agents/jarvis.tony/MEMORY.jarvis.tony.md"))
-        .unwrap();
-    assert_eq!(raw, "see [[rust.jarvis.tony]]");
+    let raw =
+        std::fs::read_to_string(common::note(tmp.path(), "Agents/@jarvis.tony/MEMORY.md")).unwrap();
+    assert_eq!(
+        raw,
+        "see [[rust.id|rust]]".replace("rust.id", &common::stem(tmp.path(), "topics/rust"))
+    );
     let body = structured(call(
         &tb,
         "load_session_context",
         json!({"agent":"jarvis","user":"tony"}),
     ));
-    assert!(body["rendered"].as_str().unwrap().contains("see [[rust]]"));
+    assert!(
+        body["rendered"]
+            .as_str()
+            .unwrap()
+            .contains("see [[Agents/@/topics/rust|rust]]")
+    );
 }
 
 #[test]
@@ -3954,7 +3957,7 @@ fn write_denied_outside_agents_suggests_agents_prefix() {
     .unwrap_err();
     assert_eq!(err.code().as_str(), "write_denied");
     assert!(
-        err.to_string().contains("Agents/topics/rust.md"),
+        err.to_string().contains("Agents/@/topics/rust.md"),
         "message should suggest prefix: {err}"
     );
 }
@@ -3978,7 +3981,7 @@ fn diary_creates_then_appends() {
     )
     .unwrap();
     // Find the single diary file under the scope dir.
-    let diary_dir = tmp.path().join("Agents/jarvis.tony/diary");
+    let diary_dir = tmp.path().join("Agents/@jarvis.tony/diary");
     let file = std::fs::read_dir(&diary_dir)
         .unwrap()
         .next()
@@ -4006,7 +4009,7 @@ fn diary_entry_with_title_uses_em_dash_heading() {
         json!({"agent":"jarvis","user":"tony","content":"body","title":"Task pickup"}),
     )
     .unwrap();
-    let diary_dir = tmp.path().join("Agents/jarvis.tony/diary");
+    let diary_dir = tmp.path().join("Agents/@jarvis.tony/diary");
     let file = std::fs::read_dir(&diary_dir)
         .unwrap()
         .next()
@@ -4027,7 +4030,7 @@ fn diary_entry_without_title_uses_bare_time_heading() {
         json!({"agent":"jarvis","user":"tony","content":"body"}),
     )
     .unwrap();
-    let diary_dir = tmp.path().join("Agents/jarvis.tony/diary");
+    let diary_dir = tmp.path().join("Agents/@jarvis.tony/diary");
     let file = std::fs::read_dir(&diary_dir)
         .unwrap()
         .next()
@@ -4056,7 +4059,7 @@ fn diary_concurrent_appends_are_serialised() {
             });
         }
     });
-    let diary_dir = tmp.path().join("Agents/jarvis.tony/diary");
+    let diary_dir = tmp.path().join("Agents/@jarvis.tony/diary");
     let file = std::fs::read_dir(&diary_dir)
         .unwrap()
         .next()
@@ -4110,7 +4113,7 @@ fn missing_scope_key_is_reported_by_name() {
     match call(
         &tb,
         "read_memory_note",
-        json!({"agent":"jarvis","path":"Agents/topics/n.md"}),
+        json!({"agent":"jarvis","path":"Agents/@/topics/n.md"}),
     ) {
         Err(MuninnError::MissingScope { key }) => assert_eq!(key, "user"),
         other => panic!("expected missing_scope(user), got {other:?}"),
@@ -4125,7 +4128,7 @@ fn unexpected_scope_param_is_rejected() {
         call(
             &tb,
             "read_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":"Agents/topics/n.md"}),
+            json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md"}),
         ),
         "invalid_argument",
     );
@@ -4140,33 +4143,27 @@ fn custom_scheme_keys_are_honoured() {
         "<team>.<agent>.<env>.<user>",
         Policy::Namespaced,
     );
-    call(&tb, "write_memory_note", json!({"team":"platform","agent":"jarvis","env":"prod","user":"tony","path":"Agents/topics/plan.md","content":"x"})).unwrap();
+    call(&tb, "write_memory_note", json!({"team":"platform","agent":"jarvis","env":"prod","user":"tony","path":"Agents/@/topics/plan.md","content":"x"})).unwrap();
     assert!(
-        tmp.path()
-            .join("Agents/platform.jarvis.prod.tony/topics/plan.platform.jarvis.prod.tony.md")
-            .exists()
+        common::note(
+            tmp.path(),
+            "Agents/@platform.jarvis.prod.tony/topics/plan.md"
+        )
+        .exists()
     );
 }
 
 #[test]
-fn empty_scheme_requires_no_scope_args() {
+fn physical_scope_cannot_be_supplied_by_path() {
     let tmp = TempDir::new().unwrap();
-    let tb = toolbox(&tmp, "Agents", "", Policy::Namespaced);
-    call(
-        &tb,
-        "write_memory_note",
-        json!({"path":"Agents/topics/n.md","content":"x"}),
-    )
-    .unwrap();
-    assert!(tmp.path().join("Agents/topics/n.md").exists());
-    // Supplying a scope field is rejected.
+    let tb = default_tb(&tmp);
     assert_code(
         call(
             &tb,
             "write_memory_note",
-            json!({"agent":"jarvis","path":"Agents/topics/n.md","content":"x"}),
+            json!({"agent":"jarvis","user":"tony","path":"Agents/@jarvis.tony/topics/n.md","content":"x"}),
         ),
-        "invalid_argument",
+        "path_not_permitted",
     );
 }
 
@@ -4179,7 +4176,7 @@ fn recall_finds_a_written_note_by_content() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","content":"the borrow checker enforces ownership"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","content":"the borrow checker enforces ownership"}),
     )
     .unwrap();
     let out = structured(call(
@@ -4188,7 +4185,7 @@ fn recall_finds_a_written_note_by_content() {
         json!({"agent":"jarvis","user":"tony","query":"borrow"}),
     ));
     let hits = out["hits"].as_array().unwrap();
-    assert!(hits.iter().any(|h| h["path"] == "Agents/topics/rust.md"));
+    assert!(hits.iter().any(|h| h["path"] == "Agents/@/topics/rust.md"));
     let top = &hits[0];
     assert!(top["score"].as_f64().unwrap() > 0.0 && top["score"].as_f64().unwrap() <= 1.0);
     assert!(!top["snippets"].as_array().unwrap().is_empty());
@@ -4204,7 +4201,7 @@ fn set_mtime(tmp: &TempDir, rel: &str, rfc3339: &str) {
         .into();
     std::fs::OpenOptions::new()
         .write(true)
-        .open(tmp.path().join(rel))
+        .open(common::note(tmp.path(), rel))
         .unwrap()
         .set_modified(t)
         .unwrap();
@@ -4218,18 +4215,18 @@ fn recall_time_only_returns_recent_notes_in_recency_order() {
         call(
             &tb,
             "write_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":format!("Agents/topics/{name}.md"),"content":body}),
+            json!({"agent":"jarvis","user":"tony","path":format!("Agents/@/topics/{name}.md"),"content":body}),
         )
         .unwrap();
     }
     set_mtime(
         &tmp,
-        "Agents/jarvis.tony/topics/old.jarvis.tony.md",
+        "Agents/@jarvis.tony/topics/old.md",
         "2026-06-01T00:00:00Z",
     );
     set_mtime(
         &tmp,
-        "Agents/jarvis.tony/topics/new.jarvis.tony.md",
+        "Agents/@jarvis.tony/topics/new.md",
         "2026-06-02T00:00:00Z",
     );
 
@@ -4241,7 +4238,10 @@ fn recall_time_only_returns_recent_notes_in_recency_order() {
     ));
     let hits = out["hits"].as_array().unwrap();
     let paths: Vec<&str> = hits.iter().map(|h| h["path"].as_str().unwrap()).collect();
-    assert_eq!(paths, vec!["Agents/topics/new.md", "Agents/topics/old.md"]);
+    assert_eq!(
+        paths,
+        vec!["Agents/@/topics/new.md", "Agents/@/topics/old.md"]
+    );
     for hit in hits {
         assert_eq!(hit["score"], 1.0);
         assert!(hit["snippets"].as_array().unwrap().is_empty());
@@ -4260,7 +4260,7 @@ fn recall_time_only_returns_recent_notes_in_recency_order() {
         .iter()
         .map(|h| h["path"].as_str().unwrap())
         .collect();
-    assert_eq!(paths, vec!["Agents/topics/old.md"]);
+    assert_eq!(paths, vec!["Agents/@/topics/old.md"]);
 }
 
 #[test]
@@ -4270,7 +4270,7 @@ fn recall_date_only_bound_respects_configured_timezone() {
         call(
             tb,
             "write_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":"Agents/topics/n.md","content":"x"}),
+            json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md","content":"x"}),
         )
         .unwrap();
     };
@@ -4281,7 +4281,7 @@ fn recall_date_only_bound_respects_configured_timezone() {
     write_note(&tb);
     set_mtime(
         &tmp,
-        "Agents/jarvis.tony/topics/n.jarvis.tony.md",
+        "Agents/@jarvis.tony/topics/n.md",
         "2026-06-09T20:00:00Z",
     );
     let out = structured(call(&tb, "recall_memory_notes", query.clone()));
@@ -4292,7 +4292,7 @@ fn recall_date_only_bound_respects_configured_timezone() {
     write_note(&tb);
     set_mtime(
         &tmp,
-        "Agents/jarvis.tony/topics/n.jarvis.tony.md",
+        "Agents/@jarvis.tony/topics/n.md",
         "2026-06-09T20:00:00Z",
     );
     let out = structured(call(&tb, "recall_memory_notes", query));
@@ -4320,13 +4320,13 @@ fn recall_does_not_cross_scope_boundaries() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/a.md","content":"shared keyword zebra"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/a.md","content":"shared keyword zebra"}),
     )
     .unwrap();
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"sam","path":"Agents/topics/b.md","content":"shared keyword zebra"}),
+        json!({"agent":"jarvis","user":"sam","path":"Agents/@/topics/b.md","content":"shared keyword zebra"}),
     )
     .unwrap();
     let out = structured(call(
@@ -4336,7 +4336,7 @@ fn recall_does_not_cross_scope_boundaries() {
     ));
     let hits = out["hits"].as_array().unwrap();
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0]["path"], "Agents/topics/a.md");
+    assert_eq!(hits[0]["path"], "Agents/@/topics/a.md");
 }
 
 #[test]
@@ -4392,27 +4392,32 @@ fn recall_matches_clean_link_form_not_scope_idents() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/memo.md","content":"see [[rust]] for ownership"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/memo.md","content":"see [[rust]] for ownership"}),
     )
     .unwrap();
     // The persisted form carries the suffix...
-    let raw = std::fs::read_to_string(
-        tmp.path()
-            .join("Agents/jarvis.tony/notes/memo.jarvis.tony.md"),
-    )
+    let raw = std::fs::read_to_string(common::note(
+        tmp.path(),
+        "Agents/@jarvis.tony/notes/memo.md",
+    ))
     .unwrap();
-    assert!(raw.contains("[[rust.jarvis.tony]]"), "persisted: {raw}");
+    assert!(
+        raw.contains(
+            &"[[rust.id|rust]]".replace("rust.id", &common::stem(tmp.path(), "topics/rust"))
+        ),
+        "persisted: {raw}"
+    );
     // ...but recall indexes the clean read view: a regex for the clean form
     // hits, and the snippet carries no scope suffix.
     let out = structured(call(
         &tb,
         "recall_memory_notes",
-        json!({"agent":"jarvis","user":"tony","regex":r"\[\[rust\]\]"}),
+        json!({"agent":"jarvis","user":"tony","regex":r"\[\[Agents/@/topics/rust\|rust\]\]"}),
     ));
     let hits = out["hits"].as_array().unwrap();
     let hit = hits
         .iter()
-        .find(|h| h["path"] == "Agents/notes/memo.md")
+        .find(|h| h["path"] == "Agents/@/notes/memo.md")
         .expect("clean-form regex hit");
     let snippets: Vec<&str> = hit["snippets"]
         .as_array()
@@ -4420,7 +4425,10 @@ fn recall_matches_clean_link_form_not_scope_idents() {
         .iter()
         .map(|s| s.as_str().unwrap())
         .collect();
-    assert_eq!(snippets, vec!["see [[rust]] for ownership"]);
+    assert_eq!(
+        snippets,
+        vec!["see [[Agents/@/topics/rust|rust]] for ownership"]
+    );
     // Scope idents occur only in stored link suffixes and are not content.
     let out = structured(call(
         &tb,
@@ -4448,19 +4456,19 @@ fn tantivy_recall_matches_clean_forms_after_suffixed_write() {
         &tb,
         "write_memory_note",
         json!({
-            "agent":"jarvis","user":"tony","path":"Agents/topics/n.md",
+            "agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md",
             "content":"---\nrelated: \"[[rust]]\"\n---\nsee [[rust]] for ownership\n",
         }),
     )
     .unwrap();
     // Both the property value and the body link persist suffixed.
-    let raw = std::fs::read_to_string(
-        tmp.path()
-            .join("Agents/jarvis.tony/topics/n.jarvis.tony.md"),
-    )
-    .unwrap();
+    let raw = std::fs::read_to_string(common::note(tmp.path(), "Agents/@jarvis.tony/topics/n.md"))
+        .unwrap();
     assert_eq!(
-        raw.matches("[[rust.jarvis.tony]]").count(),
+        raw.matches(
+            &"[[rust.id|rust]]".replace("rust.id", &common::stem(tmp.path(), "topics/rust"))
+        )
+        .count(),
         2,
         "persisted: {raw}"
     );
@@ -4468,23 +4476,26 @@ fn tantivy_recall_matches_clean_forms_after_suffixed_write() {
     let out = structured(call(
         &tb,
         "recall_memory_notes",
-        json!({"agent":"jarvis","user":"tony","regex":r"\[\[rust\]\]"}),
+        json!({"agent":"jarvis","user":"tony","regex":r"\[\[Agents/@/topics/rust\|rust\]\]"}),
     ));
     let hit = out["hits"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|h| h["path"] == "Agents/topics/n.md")
+        .find(|h| h["path"] == "Agents/@/topics/n.md")
         .expect("clean-form regex hit")
         .clone();
-    assert_eq!(hit["snippets"], json!(["see [[rust]] for ownership"]));
+    assert_eq!(
+        hit["snippets"],
+        json!(["see [[Agents/@/topics/rust|rust]] for ownership"])
+    );
     // An `eq` filter on the clean property value matches the suffixed note.
     let out = structured(call(
         &tb,
         "recall_memory_notes",
         json!({
             "agent":"jarvis","user":"tony",
-            "filters":[{"key":"related","op":"eq","value":"[[rust]]"}]
+            "filters":[{"key":"related","op":"eq","value":"[[Agents/@/topics/rust|rust]]"}]
         }),
     ));
     let paths: Vec<&str> = out["hits"]
@@ -4493,7 +4504,7 @@ fn tantivy_recall_matches_clean_forms_after_suffixed_write() {
         .iter()
         .map(|h| h["path"].as_str().unwrap())
         .collect();
-    assert!(paths.contains(&"Agents/topics/n.md"), "paths: {paths:?}");
+    assert!(paths.contains(&"Agents/@/topics/n.md"), "paths: {paths:?}");
     // BM25 never tokenizes scope idents out of stored link suffixes.
     let out = structured(call(
         &tb,
@@ -4532,11 +4543,7 @@ fn frozen_backlink_toolbox(tmp: &TempDir) -> Toolbox {
     let storage = {
         let resolver = mk();
         let locks = std::sync::Arc::new(
-            muninn::write_locks::WriteLocks::new(
-                &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
-                256,
-            )
-            .unwrap(),
+            muninn::write_locks::WriteLocks::new(&tmp.path().join(".test-locks"), 256).unwrap(),
         );
         Storage::new(resolver, true, false, &[], locks)
     };
@@ -4573,11 +4580,7 @@ fn frozen_backlink_toolbox_readwrite(tmp: &TempDir) -> Toolbox {
     let storage = {
         let resolver = mk();
         let locks = std::sync::Arc::new(
-            muninn::write_locks::WriteLocks::new(
-                &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
-                256,
-            )
-            .unwrap(),
+            muninn::write_locks::WriteLocks::new(&tmp.path().join(".test-locks"), 256).unwrap(),
         );
         Storage::new(resolver, true, false, &[], locks)
     };
@@ -4609,19 +4612,19 @@ fn frozen_tb_with_target(tmp: &TempDir) -> Toolbox {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","content":"the rust note"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","content":"the rust note"}),
     )
     .unwrap();
     tb.backlink_engine().warm();
     tb
 }
 
-/// The backlinks of `Agents/topics/rust.md` for jarvis.tony.
+/// The backlinks of `Agents/@/topics/rust.md` for jarvis.tony.
 fn rust_backlinks(tb: &Toolbox) -> Value {
     structured(call(
         tb,
         "read_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","backlinks":true}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","backlinks":true}),
     ))["backlinks"]
         .clone()
 }
@@ -4633,10 +4636,10 @@ fn write_memory_note_then_backlinks() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/memo.md","content":"see [[rust]]"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/memo.md","content":"see [[rust]]"}),
     )
     .unwrap();
-    assert_eq!(rust_backlinks(&tb), json!(["Agents/notes/memo.md"]));
+    assert_eq!(rust_backlinks(&tb), json!(["Agents/@/notes/memo.md"]));
 }
 
 #[test]
@@ -4647,8 +4650,8 @@ fn write_memory_notes_batch_then_backlinks() {
         &tb,
         "write_memory_notes",
         json!({"agent":"jarvis","user":"tony","notes":[
-            {"path":"Agents/notes/a.md","content":"see [[rust]]"},
-            {"path":"Agents/notes/b.md","content":"see [[a]] and [[rust]]"},
+            {"path":"Agents/@/notes/a.md","content":"see [[rust]]"},
+            {"path":"Agents/@/notes/b.md","content":"see [[a]] and [[rust]]"},
         ]}),
     )
     .unwrap();
@@ -4656,14 +4659,14 @@ fn write_memory_notes_batch_then_backlinks() {
     // batch) resolved because a's write was indexed before b's was computed.
     assert_eq!(
         rust_backlinks(&tb),
-        json!(["Agents/notes/a.md", "Agents/notes/b.md"])
+        json!(["Agents/@/notes/a.md", "Agents/@/notes/b.md"])
     );
     let body = structured(call(
         &tb,
         "read_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/a.md","backlinks":true}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/a.md","backlinks":true}),
     ));
-    assert_eq!(body["backlinks"], json!(["Agents/notes/b.md"]));
+    assert_eq!(body["backlinks"], json!(["Agents/@/notes/b.md"]));
 }
 
 #[test]
@@ -4673,7 +4676,7 @@ fn edit_memory_note_adds_and_removes_backlinks() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/memo.md","content":"no link"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/memo.md","content":"no link"}),
     )
     .unwrap();
     tb.backlink_engine().warm();
@@ -4682,18 +4685,18 @@ fn edit_memory_note_adds_and_removes_backlinks() {
     call(
         &tb,
         "edit_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/memo.md",
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/memo.md",
                "search_string":"no link","replace_string":"see [[rust]]"}),
     )
     .unwrap();
-    assert_eq!(rust_backlinks(&tb), json!(["Agents/notes/memo.md"]));
+    assert_eq!(rust_backlinks(&tb), json!(["Agents/@/notes/memo.md"]));
 
     // Editing it back out removes the referrer.
     call(
         &tb,
         "edit_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/memo.md",
-               "search_string":"see [[rust]]","replace_string":"no link"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/memo.md",
+               "search_string":"see [[Agents/@/topics/rust|rust]]","replace_string":"no link"}),
     )
     .unwrap();
     assert_eq!(rust_backlinks(&tb), json!([]));
@@ -4706,18 +4709,18 @@ fn update_note_properties_link_counts_toward_backlinks() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/memo.md","content":"no body links"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/memo.md","content":"no body links"}),
     )
     .unwrap();
     tb.backlink_engine().warm();
     call(
         &tb,
         "update_note_properties",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/memo.md",
-               "properties_json": json!({ "related": "[[rust]]" }).to_string()}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/memo.md",
+               "properties_json": json!({ "related": "[[Agents/@/topics/rust|rust]]" }).to_string()}),
     )
     .unwrap();
-    assert_eq!(rust_backlinks(&tb), json!(["Agents/notes/memo.md"]));
+    assert_eq!(rust_backlinks(&tb), json!(["Agents/@/notes/memo.md"]));
 }
 
 #[test]
@@ -4734,7 +4737,7 @@ fn append_diary_entry_then_backlinks() {
     let arr = backlinks.as_array().unwrap();
     assert_eq!(arr.len(), 1);
     assert!(
-        arr[0].as_str().unwrap().starts_with("Agents/diary/"),
+        arr[0].as_str().unwrap().starts_with("Agents/@/diary/"),
         "expected the diary entry as referrer, got {arr:?}"
     );
 }
@@ -4746,7 +4749,7 @@ fn rename_memory_note_moves_backlinks_to_the_destination() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/memo.md","content":"see [[rust]]"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/memo.md","content":"see [[rust]]"}),
     )
     .unwrap();
     tb.backlink_engine().warm();
@@ -4754,7 +4757,7 @@ fn rename_memory_note_moves_backlinks_to_the_destination() {
     call(
         &tb,
         "rename_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","new_path":"Agents/topics/rust-lang.md"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","new_path":"Agents/@/topics/rust-lang.md"}),
     )
     .unwrap();
 
@@ -4763,14 +4766,14 @@ fn rename_memory_note_moves_backlinks_to_the_destination() {
     let body = structured(call(
         &tb,
         "read_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust-lang.md","backlinks":true}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust-lang.md","backlinks":true}),
     ));
-    assert_eq!(body["backlinks"], json!(["Agents/notes/memo.md"]));
+    assert_eq!(body["backlinks"], json!(["Agents/@/notes/memo.md"]));
     // The source path no longer exists; its old index entry is gone.
     let err = call(
         &tb,
         "read_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","backlinks":true}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","backlinks":true}),
     );
     assert_code(err, "not_found");
 }
@@ -4782,16 +4785,16 @@ fn delete_memory_note_removes_the_referrer_from_backlinks() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/memo.md","content":"see [[rust]]"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/memo.md","content":"see [[rust]]"}),
     )
     .unwrap();
     tb.backlink_engine().warm();
-    assert_eq!(rust_backlinks(&tb), json!(["Agents/notes/memo.md"]));
+    assert_eq!(rust_backlinks(&tb), json!(["Agents/@/notes/memo.md"]));
 
     call(
         &tb,
         "delete_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/notes/memo.md"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/notes/memo.md"}),
     )
     .unwrap();
     assert_eq!(rust_backlinks(&tb), json!([]));
@@ -4835,7 +4838,7 @@ fn brief_update(
     call(
         tb,
         "write_memory_note",
-        json!({"agent":"jarvis", "user":"tony", "path":"Agents/AGENTS.md", "content":content, "expected_version":version, "expected_absent":version.is_none()}),
+        json!({"agent":"jarvis", "user":"tony", "path":"Agents/@/AGENTS.md", "content":content, "expected_version":version, "expected_absent":version.is_none()}),
     )
 }
 
@@ -4849,7 +4852,7 @@ fn brief_versions_round_trip_and_conflicts_are_structured_errors() {
     let read = structured(call(
         &tb,
         "read_memory_note",
-        json!({"agent":"jarvis", "user":"tony", "path":"Agents/AGENTS.md", "include_version":true, "offset":2, "limit":1, "backlinks":true}),
+        json!({"agent":"jarvis", "user":"tony", "path":"Agents/@/AGENTS.md", "include_version":true, "offset":2, "limit":1, "backlinks":true}),
     ));
     assert_eq!(read["content"], "second\n");
     assert_eq!(read["version"], version);
@@ -4858,7 +4861,7 @@ fn brief_versions_round_trip_and_conflicts_are_structured_errors() {
     let normal = structured(call(
         &tb,
         "read_memory_note",
-        json!({"agent":"jarvis", "user":"tony", "path":"Agents/AGENTS.md"}),
+        json!({"agent":"jarvis", "user":"tony", "path":"Agents/@/AGENTS.md"}),
     ));
     assert_eq!(normal, json!({"content":"first\nsecond\n"}));
     let updated = structured(brief_update(&tb, "replacement", Some(version)));
@@ -4872,8 +4875,7 @@ fn brief_versions_round_trip_and_conflicts_are_structured_errors() {
         assert_eq!(error.structured_content.unwrap()["code"], "conflict");
     }
     assert_eq!(
-        std::fs::read_to_string(tmp.path().join("Agents/jarvis.tony/AGENTS.jarvis.tony.md"))
-            .unwrap(),
+        std::fs::read_to_string(common::note(tmp.path(), "Agents/@jarvis.tony/AGENTS.md")).unwrap(),
         "replacement"
     );
 }
@@ -4893,18 +4895,14 @@ fn brief_preconditions_are_required_and_unambiguous() {
         json!({"expected_version":7}),
     ] {
         let mut args =
-            json!({"agent":"jarvis", "user":"tony", "path":"Agents/AGENTS.md", "content":"lost"});
+            json!({"agent":"jarvis", "user":"tony", "path":"Agents/@/AGENTS.md", "content":"lost"});
         args.as_object_mut()
             .unwrap()
             .extend(precondition.as_object().unwrap().clone());
         assert_code(call(&tb, "write_memory_note", args), "invalid_argument");
     }
     assert_code(brief_update(&tb, "lost", Some("v1")), "conflict");
-    assert!(
-        !tmp.path()
-            .join("Agents/jarvis.tony/AGENTS.jarvis.tony.md")
-            .exists()
-    );
+    assert!(!common::note(tmp.path(), "Agents/@jarvis.tony/AGENTS.md").exists());
 }
 
 #[test]
@@ -4923,8 +4921,7 @@ fn brief_bounds_count_utf8_and_preserve_the_existing_file() {
     let updated = structured(brief_update(&tb, &content, Some(version)));
     assert_eq!(updated["bytes_written"], 65536);
     assert_eq!(
-        std::fs::read_to_string(tmp.path().join("Agents/jarvis.tony/AGENTS.jarvis.tony.md"))
-            .unwrap(),
+        std::fs::read_to_string(common::note(tmp.path(), "Agents/@jarvis.tony/AGENTS.md")).unwrap(),
         content
     );
 }
@@ -4933,40 +4930,42 @@ fn brief_bounds_count_utf8_and_preserve_the_existing_file() {
 fn brief_wikilinks_version_the_stored_snapshot_and_update_indexes() {
     let tmp = TempDir::new().unwrap();
     let tb = recall_toolbox(&tmp);
-    call(&tb, "write_memory_note", json!({"agent":"jarvis","user":"tony","path":"Agents/topics/decision.md","content":"a decision"})).unwrap();
+    call(&tb, "write_memory_note", json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/decision.md","content":"a decision"})).unwrap();
     let created = structured(brief_update(&tb, "confirmed [[decision]]", None));
     let stored =
-        std::fs::read_to_string(tmp.path().join("Agents/jarvis.tony/AGENTS.jarvis.tony.md"))
-            .unwrap();
-    assert!(stored.contains("decision.jarvis.tony"));
-    assert_eq!(
+        std::fs::read_to_string(common::note(tmp.path(), "Agents/@jarvis.tony/AGENTS.md")).unwrap();
+    assert!(stored.contains(&common::stem(tmp.path(), "topics/decision")));
+    assert_ne!(
         created["version"],
         muninn::storage::content_version(stored.as_bytes())
     );
     let read = structured(call(
         &tb,
         "read_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/AGENTS.md","include_version":true}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/AGENTS.md","include_version":true}),
     ));
-    assert_eq!(read["content"], "confirmed [[decision]]");
+    assert_eq!(
+        read["content"],
+        "confirmed [[Agents/@/topics/decision|decision]]"
+    );
     assert_eq!(read["version"], created["version"]);
     let backlinks = structured(call(
         &tb,
         "read_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/decision.md","backlinks":true}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/decision.md","backlinks":true}),
     ));
-    assert_eq!(backlinks["backlinks"], json!(["Agents/AGENTS.md"]));
+    assert_eq!(backlinks["backlinks"], json!(["Agents/@/AGENTS.md"]));
     let recall = structured(call(
         &tb,
         "recall_memory_notes",
         json!({"agent":"jarvis","user":"tony","query":"confirmed", "filters":[]}),
     ));
-    assert!(recall.to_string().contains("Agents/AGENTS.md"));
+    assert!(recall.to_string().contains("Agents/@/AGENTS.md"));
     structured(brief_update(&tb, "removed", created["version"].as_str()));
     let backlinks = structured(call(
         &tb,
         "read_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/decision.md","backlinks":true}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/decision.md","backlinks":true}),
     ));
     assert_eq!(backlinks["backlinks"], json!([]));
 }
@@ -4978,17 +4977,13 @@ fn brief_expanded_byte_cap_is_checked_before_persisting() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/a.md","content":"target"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/a.md","content":"target"}),
     )
     .unwrap();
     let content = format!("{}[[topics/a]]", "x".repeat(65520));
     assert!(content.len() <= 65536);
     assert_code(brief_update(&tb, &content, None), "invalid_argument");
-    assert!(
-        !tmp.path()
-            .join("Agents/jarvis.tony/AGENTS.jarvis.tony.md")
-            .exists()
-    );
+    assert!(!common::note(tmp.path(), "Agents/@jarvis.tony/AGENTS.md").exists());
 }
 
 #[test]
@@ -5001,12 +4996,12 @@ fn brief_obeys_scope_grants_policy_visibility_and_configured_agents_folder() {
         call(
             &tb,
             "write_memory_note",
-            json!({"agent":"jarvis", "path":"Agents/AGENTS.md", "content":"lost", "expected_absent":true}),
+            json!({"agent":"jarvis", "path":"Agents/@/AGENTS.md", "content":"lost", "expected_absent":true}),
         ),
         "missing_scope",
     );
     let grant = Grant::Entries(Arc::new(vec![]));
-    let args = json!({"agent":"jarvis","user":"tony","path":"Agents/AGENTS.md","content":"lost","expected_absent":true});
+    let args = json!({"agent":"jarvis","user":"tony","path":"Agents/@/AGENTS.md","content":"lost","expected_absent":true});
     assert_code(
         tb.call("write_memory_note", args.as_object().unwrap(), &grant)
             .unwrap(),
@@ -5015,14 +5010,14 @@ fn brief_obeys_scope_grants_policy_visibility_and_configured_agents_folder() {
     write_outside(&tmp, ".ignore", "Agents/**/AGENTS.*.md\n");
     assert_code(brief_update(&tb, "lost", None), "path_not_permitted");
     let tmp = TempDir::new().unwrap();
-    let tb = toolbox(&tmp, "", "", Policy::Namespaced);
+    let tb = toolbox(&tmp, "Memory", "<agent>.<user>", Policy::Namespaced);
     structured(call(
         &tb,
         "write_memory_note",
-        json!({"path":"AGENTS.md","content":"root brief","expected_absent":true}),
+        json!({"agent":"jarvis","user":"tony","path":"Memory/@/AGENTS.md","content":"root brief","expected_absent":true}),
     ));
     assert_eq!(
-        std::fs::read_to_string(tmp.path().join("AGENTS.md")).unwrap(),
+        std::fs::read_to_string(common::note(tmp.path(), "Memory/@jarvis.tony/AGENTS.md")).unwrap(),
         "root brief"
     );
 }
@@ -5032,7 +5027,7 @@ fn brief_unversioned_and_destructive_mutations_are_refused_while_versioned_edit_
 {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
-    call(&tb, "write_memory_note", json!({"agent":"jarvis","user":"tony","path":"Agents/topics/decision.md","content":"decision"})).unwrap();
+    call(&tb, "write_memory_note", json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/decision.md","content":"decision"})).unwrap();
     let created = structured(brief_update(&tb, "[[topics/decision]]", None));
     let mut version = created["version"].as_str().unwrap().to_string();
 
@@ -5040,23 +5035,23 @@ fn brief_unversioned_and_destructive_mutations_are_refused_while_versioned_edit_
     for (tool, fields) in [
         (
             "write_memory_note",
-            json!({"path":"Agents/AGENTS.md","content":"lost"}),
+            json!({"path":"Agents/@/AGENTS.md","content":"lost"}),
         ),
         (
             "write_memory_note",
-            json!({"path":"Agents/AGENTS.md","content":"lost","append":true}),
+            json!({"path":"Agents/@/AGENTS.md","content":"lost","append":true}),
         ),
         (
             "write_memory_notes",
-            json!({"notes":[{"path":"Agents/topics/untouched.md","content":"lost"},{"path":"Agents/AGENTS.md","content":"lost"}]}),
+            json!({"notes":[{"path":"Agents/@/topics/untouched.md","content":"lost"},{"path":"Agents/@/AGENTS.md","content":"lost"}]}),
         ),
         (
             "edit_memory_note",
-            json!({"path":"Agents/AGENTS.md","search_string":"decision","replace_string":"lost"}),
+            json!({"path":"Agents/@/AGENTS.md","search_string":"decision","replace_string":"lost"}),
         ),
         (
             "update_note_properties",
-            json!({"path":"Agents/AGENTS.md","properties_json":"{}"}),
+            json!({"path":"Agents/@/AGENTS.md","properties_json":"{}"}),
         ),
     ] {
         let mut args = json!({"agent":"jarvis","user":"tony"});
@@ -5068,18 +5063,18 @@ fn brief_unversioned_and_destructive_mutations_are_refused_while_versioned_edit_
 
     // Delete, rename, and indirect rename touching AGENTS.md fail with path_not_permitted.
     for (tool, fields) in [
-        ("delete_memory_note", json!({"path":"Agents/AGENTS.md"})),
+        ("delete_memory_note", json!({"path":"Agents/@/AGENTS.md"})),
         (
             "rename_memory_note",
-            json!({"path":"Agents/AGENTS.md","new_path":"Agents/topics/moved.md"}),
+            json!({"path":"Agents/@/AGENTS.md","new_path":"Agents/@/topics/moved.md"}),
         ),
         (
             "rename_memory_note",
-            json!({"path":"Agents/topics/decision.md","new_path":"Agents/AGENTS.md"}),
+            json!({"path":"Agents/@/topics/decision.md","new_path":"Agents/@/AGENTS.md"}),
         ),
         (
             "rename_memory_note",
-            json!({"path":"Agents/topics/decision.md","new_path":"Agents/topics/moved.md"}),
+            json!({"path":"Agents/@/topics/decision.md","new_path":"Agents/@/topics/moved.md"}),
         ),
     ] {
         let mut args = json!({"agent":"jarvis","user":"tony"});
@@ -5089,33 +5084,21 @@ fn brief_unversioned_and_destructive_mutations_are_refused_while_versioned_edit_
         assert_code(call(&tb, tool, args), "path_not_permitted");
     }
 
-    assert!(
-        tmp.path()
-            .join("Agents/jarvis.tony/topics/decision.jarvis.tony.md")
-            .is_file()
-    );
-    assert!(
-        !tmp.path()
-            .join("Agents/jarvis.tony/topics/moved.jarvis.tony.md")
-            .exists()
-    );
-    assert!(
-        !tmp.path()
-            .join("Agents/jarvis.tony/topics/untouched.jarvis.tony.md")
-            .exists()
-    );
+    assert!(common::note(tmp.path(), "Agents/@jarvis.tony/topics/decision.md").is_file());
+    assert!(!common::note(tmp.path(), "Agents/@jarvis.tony/topics/moved.md").exists());
+    assert!(!common::note(tmp.path(), "Agents/@jarvis.tony/topics/untouched.md").exists());
 
     // Versioned edit_memory_note and update_note_properties succeed and advance version.
     let edited = structured(call(
         &tb,
         "edit_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/AGENTS.md","search_string":"[[decision]]","replace_string":"[[decision]] updated","expected_version":version}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/AGENTS.md","search_string":"[[Agents/@/topics/decision|decision]]","replace_string":"[[decision]] updated","expected_version":version}),
     ));
     version = edited["version"].as_str().unwrap().to_string();
     let props = structured(call(
         &tb,
         "update_note_properties",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/AGENTS.md","properties_json":json!({"owner":"tony"}).to_string(),"expected_version":version}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/AGENTS.md","properties_json":json!({"owner":"tony"}).to_string(),"expected_version":version}),
     ));
     assert_eq!(props["properties"], json!({"owner":"tony"}));
     assert_ne!(props["version"].as_str().unwrap(), version);
@@ -5141,7 +5124,7 @@ fn brief_remains_optional_and_scope_isolated() {
         call(
             &tb,
             "read_memory_note",
-            json!({"agent":"jarvis","user":"sam","path":"Agents/AGENTS.md","include_version":true}),
+            json!({"agent":"jarvis","user":"sam","path":"Agents/@/AGENTS.md","include_version":true}),
         ),
         "not_found",
     );
@@ -5150,7 +5133,7 @@ fn brief_remains_optional_and_scope_isolated() {
         "list_memory_notes",
         json!({"agent":"jarvis","user":"tony"}),
     ));
-    assert_eq!(listed["items"], json!(["Agents/AGENTS.md"]));
+    assert_eq!(listed["items"], json!(["Agents/@/AGENTS.md"]));
 }
 
 #[cfg(unix)]
@@ -5159,26 +5142,26 @@ fn brief_directory_alias_cannot_bypass_conditional_updates() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
     structured(brief_update(&tb, "protected", None));
-    let scope_root = tmp.path().join("Agents/jarvis.tony");
+    let scope_root = tmp.path().join("Agents/@jarvis.tony");
     std::os::unix::fs::symlink(&scope_root, scope_root.join("alias")).unwrap();
     assert_code(
         call(
             &tb,
             "write_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":"Agents/alias/AGENTS.md","content":"lost"}),
+            json!({"agent":"jarvis","user":"tony","path":"Agents/@/alias/AGENTS.md","content":"lost"}),
         ),
-        "invalid_argument",
+        "path_escapes_root",
     );
     assert_code(
         call(
             &tb,
             "write_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":"Agents/alias/INDEX.md","content":"lost"}),
+            json!({"agent":"jarvis","user":"tony","path":"Agents/@/alias/INDEX.md","content":"lost"}),
         ),
-        "path_not_permitted",
+        "path_escapes_root",
     );
     assert_eq!(
-        std::fs::read_to_string(scope_root.join("AGENTS.jarvis.tony.md")).unwrap(),
+        std::fs::read_to_string(common::note(&scope_root, "AGENTS.md")).unwrap(),
         "protected"
     );
 }
@@ -5204,13 +5187,13 @@ fn delete_note(tb: &Toolbox, path: &str) -> Value {
 fn delete_last_note_removes_emptied_folders() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
-    write_note(&tb, "Agents/projects/old/notes.md");
-    let body = delete_note(&tb, "Agents/projects/old/notes.md");
+    write_note(&tb, "Agents/@/projects/old/notes.md");
+    let body = delete_note(&tb, "Agents/@/projects/old/notes.md");
     assert_eq!(
         body,
-        json!({"deleted": true, "removed_dirs": ["Agents/projects/old", "Agents/projects"]})
+        json!({"deleted": true, "removed_dirs": ["Agents/@/projects/old", "Agents/@/projects"]})
     );
-    let scope_root = tmp.path().join("Agents/jarvis.tony");
+    let scope_root = tmp.path().join("Agents/@jarvis.tony");
     assert!(scope_root.is_dir());
     assert!(!scope_root.join("projects").exists());
 }
@@ -5219,49 +5202,43 @@ fn delete_last_note_removes_emptied_folders() {
 fn delete_cleanup_stops_at_non_empty_ancestor() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
-    write_note(&tb, "Agents/projects/old/notes.md");
-    write_note(&tb, "Agents/projects/todo.md");
-    let body = delete_note(&tb, "Agents/projects/old/notes.md");
-    assert_eq!(body["removed_dirs"], json!(["Agents/projects/old"]));
+    write_note(&tb, "Agents/@/projects/old/notes.md");
+    write_note(&tb, "Agents/@/projects/todo.md");
+    let body = delete_note(&tb, "Agents/@/projects/old/notes.md");
+    assert_eq!(body["removed_dirs"], json!(["Agents/@/projects/old"]));
 }
 
 #[test]
 fn delete_keeps_folder_with_hidden_or_ignored_leftover() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
-    write_note(&tb, "Agents/projects/notes.md");
-    let dir = tmp.path().join("Agents/jarvis.tony/projects");
+    write_note(&tb, "Agents/@/projects/notes.md");
+    let dir = tmp.path().join("Agents/@jarvis.tony/projects");
     std::fs::write(dir.join(".DS_Store"), b"").unwrap();
-    let body = delete_note(&tb, "Agents/projects/notes.md");
+    let body = delete_note(&tb, "Agents/@/projects/notes.md");
     assert_eq!(body["removed_dirs"], json!([]));
     assert!(dir.is_dir());
 
-    write_note(&tb, "Agents/drafts/notes.md");
+    write_note(&tb, "Agents/@/drafts/notes.md");
     std::fs::write(tmp.path().join(".gitignore"), "*.bak\n").unwrap();
-    let drafts = tmp.path().join("Agents/jarvis.tony/drafts");
+    let drafts = tmp.path().join("Agents/@jarvis.tony/drafts");
     std::fs::write(drafts.join("old.bak"), b"").unwrap();
-    let body = delete_note(&tb, "Agents/drafts/notes.md");
+    let body = delete_note(&tb, "Agents/@/drafts/notes.md");
     assert_eq!(body["removed_dirs"], json!([]));
     assert!(drafts.is_dir());
 }
 
 #[test]
-fn delete_without_scheme_never_removes_vault_root() {
+fn delete_never_removes_channels_root() {
     let tmp = TempDir::new().unwrap();
-    let tb = toolbox(&tmp, "", "", Policy::Namespaced);
-    call(
-        &tb,
-        "write_memory_note",
-        json!({"path":"topics/rust.md","content":"x"}),
-    )
-    .unwrap();
-    let body = structured(call(
+    let tb = default_tb(&tmp);
+    write_note(&tb, "Agents/@/topics/rust.md");
+    structured(call(
         &tb,
         "delete_memory_note",
-        json!({"path":"topics/rust.md"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md"}),
     ));
-    assert_eq!(body["removed_dirs"], json!(["topics"]));
-    assert!(tmp.path().is_dir());
+    assert!(tmp.path().join("Agents/@jarvis.tony").is_dir());
 }
 
 #[test]
@@ -5278,10 +5255,10 @@ fn delete_shared_note_cleanup_stops_at_vault_root() {
 fn delete_with_cleanup_disabled_keeps_folders() {
     let tmp = TempDir::new().unwrap();
     let tb = toolbox_prune(&tmp, "Agents", "<agent>.<user>", Policy::Namespaced, false);
-    write_note(&tb, "Agents/projects/notes.md");
-    let body = delete_note(&tb, "Agents/projects/notes.md");
+    write_note(&tb, "Agents/@/projects/notes.md");
+    let body = delete_note(&tb, "Agents/@/projects/notes.md");
     assert_eq!(body, json!({"deleted": true, "removed_dirs": []}));
-    assert!(tmp.path().join("Agents/jarvis.tony/projects").is_dir());
+    assert!(tmp.path().join("Agents/@jarvis.tony/projects").is_dir());
 }
 
 fn rename_note(tb: &Toolbox, path: &str, new_path: &str) -> Value {
@@ -5296,20 +5273,24 @@ fn rename_note(tb: &Toolbox, path: &str, new_path: &str) -> Value {
 fn rename_last_note_out_of_folder_removes_it() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
-    write_note(&tb, "Agents/inbox/idea.md");
-    let body = rename_note(&tb, "Agents/inbox/idea.md", "Agents/topics/idea.md");
-    assert_eq!(body["removed_dirs"], json!(["Agents/inbox"]));
-    assert!(!tmp.path().join("Agents/jarvis.tony/inbox").exists());
+    write_note(&tb, "Agents/@/inbox/idea.md");
+    let body = rename_note(&tb, "Agents/@/inbox/idea.md", "Agents/@/topics/idea.md");
+    assert_eq!(body["removed_dirs"], json!(["Agents/@/inbox"]));
+    assert!(!tmp.path().join("Agents/@jarvis.tony/inbox").exists());
 }
 
 #[test]
 fn rename_into_subfolder_of_source_folder_keeps_it() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
-    write_note(&tb, "Agents/topics/rust.md");
-    let body = rename_note(&tb, "Agents/topics/rust.md", "Agents/topics/lang/rust.md");
+    write_note(&tb, "Agents/@/topics/rust.md");
+    let body = rename_note(
+        &tb,
+        "Agents/@/topics/rust.md",
+        "Agents/@/topics/lang/rust.md",
+    );
     assert_eq!(body["removed_dirs"], json!([]));
-    assert!(tmp.path().join("Agents/jarvis.tony/topics/lang").is_dir());
+    assert!(tmp.path().join("Agents/@jarvis.tony/topics/lang").is_dir());
 }
 
 #[test]
@@ -5319,28 +5300,28 @@ fn delete_that_removes_folders_keeps_recall_and_backlinks_consistent() {
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","content":"rust"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","content":"rust"}),
     )
     .unwrap();
     call(
         &tb,
         "write_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/old/memo.md","content":"the zyzzyva [[rust]]"}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/old/memo.md","content":"the zyzzyva [[rust]]"}),
     )
     .unwrap();
     let query = json!({"agent":"jarvis","user":"tony","query":"zyzzyva"});
     let before = structured(call(&tb, "recall_memory_notes", query.clone()));
     assert_eq!(before["hits"].as_array().unwrap().len(), 1);
 
-    let body = delete_note(&tb, "Agents/old/memo.md");
-    assert_eq!(body["removed_dirs"], json!(["Agents/old"]));
+    let body = delete_note(&tb, "Agents/@/old/memo.md");
+    assert_eq!(body["removed_dirs"], json!(["Agents/@/old"]));
 
     let after = structured(call(&tb, "recall_memory_notes", query));
     assert_eq!(after["hits"], json!([]));
     let read = structured(call(
         &tb,
         "read_memory_note",
-        json!({"agent":"jarvis","user":"tony","path":"Agents/topics/rust.md","backlinks":true}),
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/rust.md","backlinks":true}),
     ));
     assert_eq!(read["backlinks"], json!([]));
 }
@@ -5349,14 +5330,15 @@ fn delete_that_removes_folders_keeps_recall_and_backlinks_consistent() {
 fn a_scope_value_cannot_walk_into_another_scope() {
     // With the vault root as the agents folder only the vault bound applied to scope values.
     let tmp = TempDir::new().unwrap();
-    let tb = toolbox(&tmp, "", "<agent>.<user>", Policy::Namespaced);
-    let ok = json!({"agent": "jarvis", "user": "tony", "path": "notes/ok.md", "content": "x"});
+    let tb = default_tb(&tmp);
+    let ok =
+        json!({"agent": "jarvis", "user": "tony", "path": "Agents/@/notes/ok.md", "content": "x"});
     call(&tb, "write_memory_note", ok).unwrap();
     for user in ["q/../../friday.pepper/notes", "q\\..\\x", "..", "nul\0"] {
         let res = call(
             &tb,
             "write_memory_note",
-            json!({"agent": "jarvis", "user": user, "path": "notes/evil.md", "content": "x"}),
+            json!({"agent": "jarvis", "user": user, "path": "Agents/@/notes/evil.md", "content": "x"}),
         );
         assert_code(res, "invalid_argument");
     }

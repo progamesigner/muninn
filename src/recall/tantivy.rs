@@ -91,6 +91,7 @@ impl Fields {
 pub(crate) struct TantivyIndex {
     index: Index,
     writer: IndexWriter,
+    revision: Option<[u8; 32]>,
     reader: IndexReader,
     fields: Fields,
     /// Test seam: how many times `flush` has committed this index, so a
@@ -162,7 +163,12 @@ impl TantivyIndex {
             .reader_builder()
             .reload_policy(ReloadPolicy::Manual)
             .try_into()?;
+        let revision = index
+            .load_metas()?
+            .payload
+            .and_then(|v| serde_json::from_str(&v).ok());
         Ok(TantivyIndex {
+            revision,
             index,
             writer,
             reader,
@@ -300,12 +306,26 @@ impl BackendIndex for TantivyIndex {
             .delete_term(Term::from_field_text(self.fields.path, clean_path));
     }
 
+    fn revision(&self) -> Option<[u8; 32]> {
+        self.revision
+    }
+
+    fn set_revision(&mut self, revision: Option<[u8; 32]>) {
+        self.revision = revision;
+    }
+
     fn flush(&mut self) {
         #[cfg(test)]
         {
             self.flush_count += 1;
         }
-        if self.writer.commit().is_ok() {
+        let Ok(mut commit) = self.writer.prepare_commit() else {
+            return;
+        };
+        if let Some(revision) = self.revision {
+            commit.set_payload(&serde_json::to_string(&revision).unwrap());
+        }
+        if commit.commit().is_ok() {
             let _ = self.reader.reload();
         }
     }

@@ -44,7 +44,7 @@ async fn stdio_initialize_list_and_roundtrip() {
             CallToolRequestParams::new("write_memory_note").with_arguments(
                 json!({
                     "agent": "jarvis", "user": "tony",
-                    "path": "Agents/topics/note.md", "content": "hello stdio"
+                    "path": "Agents/@/topics/note.md", "content": "hello stdio"
                 })
                 .as_object()
                 .unwrap()
@@ -59,7 +59,7 @@ async fn stdio_initialize_list_and_roundtrip() {
             CallToolRequestParams::new("read_memory_note").with_arguments(
                 json!({
                     "agent": "jarvis", "user": "tony",
-                    "path": "Agents/topics/note.md"
+                    "path": "Agents/@/topics/note.md"
                 })
                 .as_object()
                 .unwrap()
@@ -104,7 +104,7 @@ async fn stdio_ignores_tokens_file_and_enforces_no_grants() {
                 CallToolRequestParams::new("write_memory_note").with_arguments(
                     json!({
                         "agent": agent, "user": user,
-                        "path": "Agents/topics/note.md", "content": "any scope"
+                        "path": "Agents/@/topics/note.md", "content": "any scope"
                     })
                     .as_object()
                     .unwrap()

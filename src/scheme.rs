@@ -2,9 +2,7 @@
 //!
 //! A scheme is a dotted sequence of literal and `<ident>` placeholder segments.
 //! Each distinct placeholder ident becomes a required scope parameter on every
-//! tool call. At resolve time the scheme renders to a single dotted string that
-//! is used both as the per-scope directory segment under the agents folder and as
-//! the suffix appended to a file stem.
+//! tool call. The encoded components identify one private channel directory.
 //!
 //! Grammar (design.md D4):
 //! ```text
@@ -14,7 +12,7 @@
 //! literal      := [A-Za-z0-9_-]+
 //! ident        := [A-Za-z_][A-Za-z0-9_]*
 //! ```
-//! The empty string is a valid scheme that disables suffixing entirely.
+//! Server configuration requires at least one placeholder.
 
 use std::collections::BTreeMap;
 
@@ -29,7 +27,7 @@ pub enum Segment {
     Placeholder(String),
 }
 
-/// A parsed VFS suffix scheme.
+/// A parsed VFS scope scheme.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Scheme {
     segments: Vec<Segment>,
@@ -116,6 +114,26 @@ impl Scheme {
         seen
     }
 
+    pub(crate) fn decode_scope(&self, scope: &str) -> Option<BTreeMap<String, String>> {
+        let mut map = BTreeMap::new();
+        for (segment, value) in self.segments.iter().zip(scope.split('.')) {
+            if let Segment::Placeholder(key) = segment {
+                let mut bytes = value.bytes();
+                let mut out = Vec::new();
+                while let Some(b) = bytes.next() {
+                    out.push(if b == b'~' {
+                        let digits = [bytes.next()?, bytes.next()?];
+                        u8::from_str_radix(std::str::from_utf8(&digits).ok()?, 16).ok()?
+                    } else {
+                        b
+                    });
+                }
+                map.insert(key.clone(), String::from_utf8(out).ok()?);
+            }
+        }
+        (self.render(&map).ok()? == scope).then_some(map)
+    }
+
     /// Render the scheme into a single dotted string.
     ///
     /// Validates that `scope` contains exactly the placeholder idents — no missing
@@ -136,24 +154,33 @@ impl Scheme {
             if !placeholders.contains(&key.as_str()) {
                 return Err(RenderError::UnexpectedKey(key.clone()));
             }
-            // A value becomes part of a folder and file name, so it must stay one segment.
+            // Scope values must fit within one path component.
             if value.contains(['/', '\\', '\0']) || value == "." || value == ".." {
                 return Err(RenderError::InvalidValue { key: key.clone() });
             }
         }
 
-        let rendered = self
+        let encode = |s: &str| {
+            use std::fmt::Write;
+            let mut out = String::new();
+            for b in s.bytes() {
+                if b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-') {
+                    out.push(b as char)
+                } else {
+                    write!(out, "~{b:02x}").unwrap();
+                }
+            }
+            out
+        };
+        Ok(self
             .segments
             .iter()
             .map(|seg| match seg {
-                Segment::Literal(literal) => literal.as_str(),
-                // Safe: every placeholder was checked present above.
-                Segment::Placeholder(ident) => scope[ident].as_str(),
+                Segment::Literal(s) => encode(s),
+                Segment::Placeholder(k) => encode(&scope[k]),
             })
             .collect::<Vec<_>>()
-            .join(".");
-
-        Ok(rendered)
+            .join("."))
     }
 
     /// The JSON-Schema fragment contributed by the scheme's scope fields.
@@ -357,6 +384,20 @@ mod tests {
             t.render(&scope(&[("agent", "j.r"), ("user", "a..b")]))
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn scope_components_round_trip_without_collisions() {
+        let scheme = Scheme::parse("<agent>.<user>").unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for agent in ["a", "a.b", "A", "~2e", "中文"] {
+            for user in ["b.c", "c", "C", "~2e", "中文"] {
+                let values = scope(&[("agent", agent), ("user", user)]);
+                let name = scheme.render(&values).unwrap();
+                assert!(seen.insert(name.to_lowercase()));
+                assert_eq!(scheme.decode_scope(&name), Some(values));
+            }
+        }
     }
 
     #[test]

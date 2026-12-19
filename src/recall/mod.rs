@@ -164,6 +164,10 @@ pub(crate) trait BackendIndex: Send {
     /// Persist a batch of upserts/removals. A no-op for backends that mutate in
     /// place; the tantivy backend commits and reloads its reader here.
     fn flush(&mut self) {}
+    fn set_revision(&mut self, _revision: Option<[u8; 32]>) {}
+    fn revision(&self) -> Option<[u8; 32]> {
+        None
+    }
     /// Downcast seam for tests that inspect a concrete backend (e.g. the tantivy
     /// commit counter). `None` for backends with nothing to inspect.
     #[cfg(test)]
@@ -243,6 +247,7 @@ struct RegionIndex {
     region: IndexRegion,
     manifest: BTreeMap<PathBuf, FileMeta>,
     backend: Box<dyn BackendIndex>,
+    catalog_revision: Option<[u8; 32]>,
     last_reconcile: Option<Instant>,
     /// The watcher generation this index last reconciled at.
     seen_generation: u64,
@@ -687,8 +692,7 @@ impl RecallEngine {
             .map(|(score, h)| RecallHit {
                 path: h.clean_path.clone(),
                 score: *score,
-                // Snippets are clean by construction: ingestion strips the
-                // scope's own suffixes (see `read_for_index`).
+                // Managed links were converted to virtual paths during ingestion.
                 snippets: h.snippets.clone(),
                 modified_at: mtimes.get(&h.clean_path).map(|m| format_modified_at(*m)),
             })
@@ -729,6 +733,7 @@ impl RecallEngine {
         RegionIndex {
             region,
             manifest,
+            catalog_revision: backend.revision(),
             backend,
             last_reconcile: None,
             seen_generation: 0,
@@ -747,7 +752,8 @@ impl RecallEngine {
         region: &IndexRegion,
         recovered: Vec<RecoveredDoc>,
     ) -> BTreeMap<PathBuf, FileMeta> {
-        let resolver = self.storage.resolver();
+        let snapshot = self.storage.scan_snapshot();
+        let resolver = snapshot.as_ref().unwrap_or(&self.storage).resolver();
         let scope = match region {
             IndexRegion::Shared | IndexRegion::Channel(..) => "",
             IndexRegion::Scoped(scope) => scope.as_str(),
@@ -774,11 +780,17 @@ impl RecallEngine {
 
     /// Reconcile if the index is stale or the watcher fired since its last one.
     fn refresh(&self, idx: &mut RegionIndex) {
-        let stale = match idx.last_reconcile {
-            None => true,
-            Some(t) => t.elapsed() >= self.config.freshness,
-        };
-        if stale || idx.seen_generation < self.generation.load(Ordering::Acquire) {
+        if idx
+            .last_reconcile
+            .is_none_or(|t| t.elapsed() >= self.config.freshness)
+            || idx.seen_generation < self.generation.load(Ordering::Acquire)
+            || self
+                .storage
+                .scan_snapshot()
+                .ok()
+                .and_then(|s| s.resolver().catalog_revision())
+                != idx.catalog_revision
+        {
             self.reconcile(idx);
         }
     }
@@ -829,14 +841,7 @@ impl RecallEngine {
     }
 }
 
-/// Read a note body the way the index's region should see it. A scoped index
-/// ingests the agent-facing view — the scope's own link suffixes stripped,
-/// identical to the `read_memory_note` transform — so full-text, regex,
-/// property filters, and snippets all evaluate against clean content. The
-/// shared index ingests verbatim: the cross-scope leak guard guarantees shared
-/// files carry no scope suffix. Every ingestion path (warm build, watcher and
-/// stat-diff reconcile, eviction rebuild, synchronous own-write) reads through
-/// this single funnel.
+/// Index the MCP view of managed notes and the original text of personal notes.
 fn read_for_index(
     idx: &RegionIndex,
     physical: &PhysicalPath,
@@ -847,8 +852,8 @@ fn read_for_index(
         IndexRegion::Scoped(scope) => {
             crate::wikilink::strip_links(&body, scope, storage.resolver())
         }
-        // Shared and channel notes are stored verbatim: they carry no scope suffix.
-        IndexRegion::Shared | IndexRegion::Channel(..) => body,
+        IndexRegion::Channel(..) => crate::wikilink::strip_links(&body, "", storage.resolver()),
+        IndexRegion::Shared => body,
     })
 }
 
@@ -877,7 +882,15 @@ fn current_files(idx: &RegionIndex, storage: &Storage) -> Vec<(PhysicalPath, Str
 /// counts the bodies actually read, so a restart over a persisted index can be
 /// asserted to read nothing.
 fn reconcile_with(idx: &mut RegionIndex, storage: &Storage, ingested: &AtomicU64) {
-    let current = current_files(idx, storage);
+    let snapshot = storage.scan_snapshot();
+    let current = match &snapshot {
+        Ok(s) => current_files(idx, s),
+        Err(_) => Vec::new(),
+    };
+    let storage = snapshot.as_ref().unwrap_or(storage);
+    let revision = storage.resolver().catalog_revision();
+    let moved = revision != idx.catalog_revision;
+    idx.catalog_revision = revision;
     let mut seen: BTreeMap<PathBuf, ()> = BTreeMap::new();
 
     for (physical, clean) in &current {
@@ -892,7 +905,7 @@ fn reconcile_with(idx: &mut RegionIndex, storage: &Storage, ingested: &AtomicU64
             .manifest
             .get(&key)
             .is_some_and(|prev| prev.mtime == mtime && prev.size == size);
-        if unchanged {
+        if unchanged && !moved {
             continue;
         }
         if let Ok(body) = read_for_index(idx, physical, storage) {
@@ -906,6 +919,8 @@ fn reconcile_with(idx: &mut RegionIndex, storage: &Storage, ingested: &AtomicU64
                     size,
                 },
             );
+        } else {
+            seen.remove(&key);
         }
     }
 
@@ -917,11 +932,16 @@ fn reconcile_with(idx: &mut RegionIndex, storage: &Storage, ingested: &AtomicU64
         .cloned()
         .collect();
     for key in removed {
-        if let Some(meta) = idx.manifest.remove(&key) {
+        if let Some(meta) = idx.manifest.remove(&key)
+            && !current
+                .iter()
+                .any(|(p, c)| c == &meta.clean_path && seen.contains_key(p.as_path()))
+        {
             idx.backend.remove(&meta.clean_path);
         }
     }
 
+    idx.backend.set_revision(revision);
     idx.backend.flush();
     idx.last_reconcile = Some(Instant::now());
 }
@@ -985,7 +1005,12 @@ fn clean_path_for(idx: &RegionIndex, physical: &PhysicalPath, storage: &Storage)
                 .as_path()
                 .strip_prefix(resolver.vault_root())
                 .ok()?;
-            camino::Utf8Path::from_path(rel).map(|p| p.as_str().to_string())
+            let p = camino::Utf8Path::from_path(rel)?;
+            if matches!(idx.region, IndexRegion::Channel(..)) {
+                resolver.channel_path(p)
+            } else {
+                Some(p.to_string())
+            }
         }
     }
 }
@@ -1049,10 +1074,10 @@ mod tests {
     fn engine() -> (TempDir, RecallEngine) {
         let tmp = TempDir::new().unwrap();
         // jarvis.tony owns a note; jarvis.sam owns a note that also says "borrow".
-        tmp.child("Agents/jarvis.tony/topics/rust.jarvis.tony.md")
+        tmp.child("Agents/@jarvis.tony/topics/rust.fb38eb5891dde5f0.md")
             .write_str("The borrow checker enforces ownership.")
             .unwrap();
-        tmp.child("Agents/jarvis.sam/topics/secret.jarvis.sam.md")
+        tmp.child("Agents/@jarvis.sam/topics/secret.3a1ac0a060ad5bf0.md")
             .write_str("Sam's borrow secret lives here.")
             .unwrap();
         // A shared note outside the agents folder.
@@ -1092,9 +1117,9 @@ mod tests {
     #[test]
     fn a_watcher_event_is_not_consumed_by_another_scopes_query() {
         let tmp = TempDir::new().unwrap();
-        let note = tmp.child("Agents/jarvis.sam/topics/plan.jarvis.sam.md");
+        let note = tmp.child("Agents/@jarvis.sam/topics/plan.6493cb8aa0cf84d7.md");
         note.write_str("old words").unwrap();
-        tmp.child("Agents/jarvis.tony/topics/x.jarvis.tony.md")
+        tmp.child("Agents/@jarvis.tony/topics/x.962d0d3f45a258fb.md")
             .write_str("tony")
             .unwrap();
         let resolver = PathResolver::new(
@@ -1228,7 +1253,7 @@ mod tests {
             .unwrap();
         let paths: Vec<&str> = results.hits.iter().map(|h| h.path.as_str()).collect();
 
-        assert!(paths.contains(&"Agents/topics/rust.md"));
+        assert!(paths.contains(&"Agents/@/topics/rust.md"));
         assert!(paths.contains(&"Actions/release.md"));
         // Structural isolation: sam's note is in a different index and unreachable.
         for hit in &results.hits {
@@ -1251,7 +1276,7 @@ mod tests {
             )
             .unwrap();
         let paths: Vec<&str> = results.hits.iter().map(|h| h.path.as_str()).collect();
-        assert!(paths.contains(&"Agents/topics/rust.md"));
+        assert!(paths.contains(&"Agents/@/topics/rust.md"));
         assert!(!paths.contains(&"Actions/release.md"));
     }
 
@@ -1284,7 +1309,7 @@ mod tests {
     #[test]
     fn tantivy_backend_applies_property_filters_end_to_end() {
         let tmp = TempDir::new().unwrap();
-        tmp.child("Agents/jarvis.tony/topics/rust.jarvis.tony.md")
+        tmp.child("Agents/@jarvis.tony/topics/rust.fb38eb5891dde5f0.md")
             .write_str("---\nstatus: published\n---\nThe borrow checker enforces ownership.")
             .unwrap();
         let resolver = PathResolver::new(
@@ -1320,7 +1345,7 @@ mod tests {
             value: Some("published".into()),
         });
         let hits = engine.recall("jarvis.tony", BOTH, &q).unwrap().hits;
-        assert!(hits.iter().any(|h| h.path == "Agents/topics/rust.md"));
+        assert!(hits.iter().any(|h| h.path == "Agents/@/topics/rust.md"));
 
         // A non-matching property filter excludes the note.
         let mut q2 = query("borrow");
@@ -1343,14 +1368,14 @@ mod tests {
         let (tmp, engine) = engine();
         set_mtime(
             &tmp.path()
-                .join("Agents/jarvis.tony/topics/rust.jarvis.tony.md"),
+                .join("Agents/@jarvis.tony/topics/rust.fb38eb5891dde5f0.md"),
             1_000,
         );
         set_mtime(&tmp.path().join("Actions/release.md"), 3_000);
         // Sam's note is inside the bounds but structurally unreachable.
         set_mtime(
             &tmp.path()
-                .join("Agents/jarvis.sam/topics/secret.jarvis.sam.md"),
+                .join("Agents/@jarvis.sam/topics/secret.3a1ac0a060ad5bf0.md"),
             5_000,
         );
 
@@ -1358,7 +1383,7 @@ mod tests {
             .recall("jarvis.tony", BOTH, &time_query(Some(t(500)), None))
             .unwrap();
         let paths: Vec<&str> = results.hits.iter().map(|h| h.path.as_str()).collect();
-        assert_eq!(paths, vec!["Actions/release.md", "Agents/topics/rust.md"]);
+        assert_eq!(paths, vec!["Actions/release.md", "Agents/@/topics/rust.md"]);
         for hit in &results.hits {
             assert_eq!(hit.score, 1.0);
             assert!(hit.snippets.is_empty());
@@ -1381,7 +1406,7 @@ mod tests {
         let (tmp, engine) = engine();
         set_mtime(
             &tmp.path()
-                .join("Agents/jarvis.tony/topics/rust.jarvis.tony.md"),
+                .join("Agents/@jarvis.tony/topics/rust.fb38eb5891dde5f0.md"),
             1_000,
         );
         set_mtime(&tmp.path().join("Actions/release.md"), 3_000);
@@ -1395,24 +1420,24 @@ mod tests {
             )
             .unwrap();
         let paths: Vec<&str> = results.hits.iter().map(|h| h.path.as_str()).collect();
-        assert_eq!(paths, vec!["Agents/topics/rust.md"]);
+        assert_eq!(paths, vec!["Agents/@/topics/rust.md"]);
     }
 
     #[test]
     fn time_bounds_filter_content_hits_and_keep_score_order() {
         let (tmp, engine) = engine();
         // An older note that matches twice, so score order disagrees with recency.
-        tmp.child("Agents/jarvis.tony/topics/double.jarvis.tony.md")
+        tmp.child("Agents/@jarvis.tony/topics/double.d69c45c96218d023.md")
             .write_str("borrow and borrow again.")
             .unwrap();
         set_mtime(
             &tmp.path()
-                .join("Agents/jarvis.tony/topics/double.jarvis.tony.md"),
+                .join("Agents/@jarvis.tony/topics/double.d69c45c96218d023.md"),
             1_000,
         );
         set_mtime(
             &tmp.path()
-                .join("Agents/jarvis.tony/topics/rust.jarvis.tony.md"),
+                .join("Agents/@jarvis.tony/topics/rust.fb38eb5891dde5f0.md"),
             2_000,
         );
         set_mtime(&tmp.path().join("Actions/release.md"), 9_000);
@@ -1425,7 +1450,7 @@ mod tests {
         // of range.
         assert_eq!(
             paths,
-            vec!["Agents/topics/double.md", "Agents/topics/rust.md"]
+            vec!["Agents/@/topics/double.md", "Agents/@/topics/rust.md"]
         );
         assert!(!results.hits[0].snippets.is_empty());
         assert!(results.hits[0].modified_at.is_some());
@@ -1435,20 +1460,20 @@ mod tests {
     #[test]
     fn tantivy_time_only_recall_matches_simple_semantics() {
         let tmp = TempDir::new().unwrap();
-        tmp.child("Agents/jarvis.tony/topics/old.jarvis.tony.md")
+        tmp.child("Agents/@jarvis.tony/topics/old.8214a2881e5bf4b6.md")
             .write_str("old note")
             .unwrap();
-        tmp.child("Agents/jarvis.tony/topics/new.jarvis.tony.md")
+        tmp.child("Agents/@jarvis.tony/topics/new.4e52db2d81aa9c9b.md")
             .write_str("new note")
             .unwrap();
         set_mtime(
             &tmp.path()
-                .join("Agents/jarvis.tony/topics/old.jarvis.tony.md"),
+                .join("Agents/@jarvis.tony/topics/old.8214a2881e5bf4b6.md"),
             1_000,
         );
         set_mtime(
             &tmp.path()
-                .join("Agents/jarvis.tony/topics/new.jarvis.tony.md"),
+                .join("Agents/@jarvis.tony/topics/new.4e52db2d81aa9c9b.md"),
             3_000,
         );
         let resolver = PathResolver::new(
@@ -1484,7 +1509,7 @@ mod tests {
             )
             .unwrap();
         let paths: Vec<&str> = results.hits.iter().map(|h| h.path.as_str()).collect();
-        assert_eq!(paths, vec!["Agents/topics/old.md"]);
+        assert_eq!(paths, vec!["Agents/@/topics/old.md"]);
         assert_eq!(results.hits[0].score, 1.0);
         assert!(results.hits[0].snippets.is_empty());
     }
@@ -1494,11 +1519,11 @@ mod tests {
         let (tmp, engine) = engine();
         engine.warm();
         // A new own-scope note, then the synchronous own-write hook.
-        let path = tmp.child("Agents/jarvis.tony/topics/async.jarvis.tony.md");
+        let path = tmp.child("Agents/@jarvis.tony/topics/async.f6b71d0a9cd8da6d.md");
         path.write_str("Futures are polled by the executor.")
             .unwrap();
         let resolver = engine.storage.resolver();
-        let vpath = crate::path::VirtualPath::new("Agents/topics/async.md").unwrap();
+        let vpath = crate::path::VirtualPath::new("Agents/@/topics/async.md").unwrap();
         let physical = resolver.resolve("jarvis.tony", &vpath).unwrap();
         engine.on_write("jarvis.tony", Region::InsideAgentsFolder, &physical);
 
@@ -1506,28 +1531,28 @@ mod tests {
             .recall("jarvis.tony", BOTH, &query("futures"))
             .unwrap();
         let paths: Vec<&str> = results.hits.iter().map(|h| h.path.as_str()).collect();
-        assert!(paths.contains(&"Agents/topics/async.md"));
+        assert!(paths.contains(&"Agents/@/topics/async.md"));
     }
 
     #[test]
     fn recall_matches_own_path_end_to_end() {
         let (_tmp, engine) = engine();
-        // "rust" appears only in the path Agents/topics/rust.md, not its body.
+        // "rust" appears only in the path Agents/@/topics/rust.md, not its body.
         let results = engine
             .recall("jarvis.tony", BOTH, &regex_query("rust"))
             .unwrap();
         let hit = results
             .hits
             .iter()
-            .find(|h| h.path == "Agents/topics/rust.md")
+            .find(|h| h.path == "Agents/@/topics/rust.md")
             .expect("path-only hit");
-        assert!(hit.snippets.iter().any(|s| s == "Agents/topics/rust.md"));
+        assert!(hit.snippets.iter().any(|s| s == "Agents/@/topics/rust.md"));
     }
 
     #[test]
     fn path_match_never_leaks_another_scope() {
         let (_tmp, engine) = engine();
-        // "secret" matches jarvis.sam's path (Agents/topics/secret.md) and body, but
+        // "secret" matches jarvis.sam's path (Agents/@/topics/secret.md) and body, but
         // sam lives in a separate index and must never surface for jarvis.tony.
         let results = engine
             .recall("jarvis.tony", BOTH, &regex_query("secret"))
@@ -1541,21 +1566,31 @@ mod tests {
     fn scoped_index_ingests_the_clean_read_view() {
         let (tmp, engine) = engine();
         // The stored form carries the scope suffix, as the write path persists it.
-        tmp.child("Agents/jarvis.tony/topics/links.jarvis.tony.md")
-            .write_str("see [[rust.jarvis.tony]] for ownership")
+        tmp.child("Agents/@jarvis.tony/topics/rust.fb38eb5891dde5f0.md")
+            .write_str("target")
+            .unwrap();
+        tmp.child("Agents/@jarvis.tony/topics/links.854697c83783e439.md")
+            .write_str("see [[rust.fb38eb5891dde5f0]] for ownership")
             .unwrap();
 
         // A regex for the clean link form matches the stripped indexed content,
         // and the snippet is clean without any query-time repair.
         let results = engine
-            .recall("jarvis.tony", BOTH, &regex_query(r"\[\[rust\]\]"))
+            .recall(
+                "jarvis.tony",
+                BOTH,
+                &regex_query(r"\[\[Agents/@/topics/rust\]\]"),
+            )
             .unwrap();
         let hit = results
             .hits
             .iter()
-            .find(|h| h.path == "Agents/topics/links.md")
+            .find(|h| h.path == "Agents/@/topics/links.md")
             .expect("clean-form regex hit");
-        assert_eq!(hit.snippets, vec!["see [[rust]] for ownership"]);
+        assert_eq!(
+            hit.snippets,
+            vec!["see [[Agents/@/topics/rust]] for ownership"]
+        );
 
         // Scope idents occur only in stored link suffixes and are not content.
         let results = engine.recall("jarvis.tony", BOTH, &query("tony")).unwrap();
@@ -1591,10 +1626,13 @@ mod tests {
     #[test]
     fn every_ingestion_path_strips_identically() {
         let tmp = TempDir::new().unwrap();
-        tmp.child("Agents/jarvis.tony/topics/links.jarvis.tony.md")
-            .write_str("see [[rust.jarvis.tony]] for ownership")
+        tmp.child("Agents/@jarvis.tony/topics/rust.fb38eb5891dde5f0.md")
+            .write_str("target")
             .unwrap();
-        tmp.child("Agents/jarvis.sam/topics/other.jarvis.sam.md")
+        tmp.child("Agents/@jarvis.tony/topics/links.854697c83783e439.md")
+            .write_str("see [[rust.fb38eb5891dde5f0]] for ownership")
+            .unwrap();
+        tmp.child("Agents/@jarvis.sam/topics/other.5baae53cb1b4155e.md")
             .write_str("unrelated")
             .unwrap();
         let resolver = PathResolver::new(
@@ -1635,11 +1673,15 @@ mod tests {
                 "scope ident matched as content"
             );
             engine
-                .recall("jarvis.tony", BOTH, &regex_query(r"\[\[rust\]\]"))
+                .recall(
+                    "jarvis.tony",
+                    BOTH,
+                    &regex_query(r"\[\[Agents/@/topics/rust\]\]"),
+                )
                 .unwrap()
                 .hits
                 .iter()
-                .find(|h| h.path == "Agents/topics/links.md")
+                .find(|h| h.path == "Agents/@/topics/links.md")
                 .expect("clean-form hit")
                 .snippets
                 .clone()
@@ -1648,10 +1690,10 @@ mod tests {
         // 1. Startup warm build.
         engine.warm();
         let warm = tony_snippets(&engine);
-        assert_eq!(warm, vec!["see [[rust]] for ownership"]);
+        assert_eq!(warm, vec!["see [[Agents/@/topics/rust]] for ownership"]);
 
         // 2. The synchronous own-write hook re-ingests the same note.
-        let vpath = crate::path::VirtualPath::new("Agents/topics/links.md").unwrap();
+        let vpath = crate::path::VirtualPath::new("Agents/@/topics/links.md").unwrap();
         let physical = engine
             .storage
             .resolver()
@@ -1674,8 +1716,11 @@ mod tests {
     #[test]
     fn tantivy_index_ingests_the_clean_read_view() {
         let tmp = TempDir::new().unwrap();
-        tmp.child("Agents/jarvis.tony/topics/links.jarvis.tony.md")
-            .write_str("see [[rust.jarvis.tony]] for ownership")
+        tmp.child("Agents/@jarvis.tony/topics/rust.fb38eb5891dde5f0.md")
+            .write_str("target")
+            .unwrap();
+        tmp.child("Agents/@jarvis.tony/topics/links.854697c83783e439.md")
+            .write_str("see [[rust.fb38eb5891dde5f0]] for ownership")
             .unwrap();
         let resolver = PathResolver::new(
             tmp.path().canonicalize().unwrap(),
@@ -1704,14 +1749,21 @@ mod tests {
 
         // The clean link form matches under regex, with a clean snippet.
         let results = engine
-            .recall("jarvis.tony", BOTH, &regex_query(r"\[\[rust\]\]"))
+            .recall(
+                "jarvis.tony",
+                BOTH,
+                &regex_query(r"\[\[Agents/@/topics/rust\]\]"),
+            )
             .unwrap();
         let hit = results
             .hits
             .iter()
-            .find(|h| h.path == "Agents/topics/links.md")
+            .find(|h| h.path == "Agents/@/topics/links.md")
             .expect("clean-form regex hit");
-        assert_eq!(hit.snippets, vec!["see [[rust]] for ownership"]);
+        assert_eq!(
+            hit.snippets,
+            vec!["see [[Agents/@/topics/rust]] for ownership"]
+        );
 
         // BM25 never tokenizes scope idents out of stored link suffixes.
         let results = engine.recall("jarvis.tony", BOTH, &query("tony")).unwrap();
@@ -1729,7 +1781,7 @@ mod tests {
         // plus one in the shared region, all upserted without committing, then
         // committed once per touched index — not once per file.
         let tmp = TempDir::new().unwrap();
-        tmp.child("Agents/jarvis.tony/topics/rust.jarvis.tony.md")
+        tmp.child("Agents/@jarvis.tony/topics/rust.fb38eb5891dde5f0.md")
             .write_str("the zyzzyva fact")
             .unwrap();
         let resolver = PathResolver::new(
@@ -1778,9 +1830,9 @@ mod tests {
         let resolver = engine.storage.resolver();
         let mut touched = Touched::default();
         for i in 0..5 {
-            let vpath = crate::path::VirtualPath::new(&format!("Agents/notes/r{i}.md")).unwrap();
+            let vpath = crate::path::VirtualPath::new(&format!("Agents/@/notes/r{i}.md")).unwrap();
             let physical = resolver.resolve("jarvis.tony", &vpath).unwrap();
-            tmp.child(format!("Agents/jarvis.tony/notes/r{i}.jarvis.tony.md"))
+            tmp.child(format!("Agents/@jarvis.tony/notes/r{i}.0{i:015x}.md"))
                 .write_str(&format!("rewritten referrer {i} zyzzyva"))
                 .unwrap();
             touched.merge(engine.upsert_write(
@@ -1823,7 +1875,7 @@ mod tests {
             .unwrap();
         let paths: Vec<&str> = results.hits.iter().map(|h| h.path.as_str()).collect();
         for i in 0..5 {
-            let want = format!("Agents/notes/r{i}.md");
+            let want = format!("Agents/@/notes/r{i}.md");
             assert!(paths.contains(&want.as_str()), "missing {want}");
         }
         assert!(paths.contains(&"Actions/shared-ref.md"));
@@ -1872,13 +1924,13 @@ mod tests {
     #[cfg(feature = "recall-tantivy")]
     fn persistence_vault() -> TempDir {
         let tmp = TempDir::new().unwrap();
-        tmp.child("Agents/jarvis.tony/topics/rust.jarvis.tony.md")
+        tmp.child("Agents/@jarvis.tony/topics/rust.fb38eb5891dde5f0.md")
             .write_str("The borrow checker enforces ownership.")
             .unwrap();
-        tmp.child("Agents/jarvis.tony/topics/async.jarvis.tony.md")
+        tmp.child("Agents/@jarvis.tony/topics/async.f6b71d0a9cd8da6d.md")
             .write_str("Futures are polled by the executor.")
             .unwrap();
-        tmp.child("Agents/jarvis.sam/topics/notes.jarvis.sam.md")
+        tmp.child("Agents/@jarvis.sam/topics/notes.d0d6bec94b803d83.md")
             .write_str("Sam keeps ownership notes.")
             .unwrap();
         tmp.child("Actions/release.md")
@@ -1933,7 +1985,7 @@ mod tests {
         let paths =
             |r: &RecallResults| -> Vec<String> { r.hits.iter().map(|h| h.path.clone()).collect() };
         assert_eq!(paths(&before), paths(&after));
-        assert!(paths(&after).contains(&"Agents/topics/rust.md".to_string()));
+        assert!(paths(&after).contains(&"Agents/@/topics/rust.md".to_string()));
         // Cross-scope isolation survives persistence: sam's note lives in another
         // region directory and is unreachable, though it matches the query.
         for path in paths(&after) {
@@ -1945,7 +1997,7 @@ mod tests {
     /// start, and only that.
     #[cfg(feature = "recall-tantivy")]
     #[test]
-    fn changes_made_while_down_are_reconciled_and_nothing_else_is_reread() {
+    fn membership_changes_while_down_revalidate_links() {
         let vault = persistence_vault();
         let index = TempDir::new().unwrap();
 
@@ -1955,19 +2007,19 @@ mod tests {
 
         // While "down": one note added, one edited, one deleted.
         vault
-            .child("Agents/jarvis.tony/topics/traits.jarvis.tony.md")
+            .child("Agents/@jarvis.tony/topics/traits.383d24a2011d14ac.md")
             .write_str("Traits describe shared behaviour.")
             .unwrap();
         let edited = vault
             .path()
-            .join("Agents/jarvis.tony/topics/rust.jarvis.tony.md");
+            .join("Agents/@jarvis.tony/topics/rust.fb38eb5891dde5f0.md");
         std::fs::write(&edited, "The borrow checker now also mentions lifetimes.").unwrap();
         // An explicit mtime so the change is visible even on a coarse clock.
         set_mtime(&edited, 9_000);
         std::fs::remove_file(
             vault
                 .path()
-                .join("Agents/jarvis.tony/topics/async.jarvis.tony.md"),
+                .join("Agents/@jarvis.tony/topics/async.f6b71d0a9cd8da6d.md"),
         )
         .unwrap();
 
@@ -1975,21 +2027,25 @@ mod tests {
         warm.warm();
         assert_eq!(
             warm.ingested_count(),
-            2,
-            "only the added and the edited note should be read"
+            5,
+            "a changed ID map requires rechecking stored links"
         );
 
         let hits = warm
             .recall("jarvis.tony", BOTH, &query("lifetimes"))
             .unwrap();
         let paths: Vec<&str> = hits.hits.iter().map(|h| h.path.as_str()).collect();
-        assert_eq!(paths, vec!["Agents/topics/rust.md"], "the edit is visible");
+        assert_eq!(
+            paths,
+            vec!["Agents/@/topics/rust.md"],
+            "the edit is visible"
+        );
 
         let hits = warm.recall("jarvis.tony", BOTH, &query("traits")).unwrap();
         assert!(
             hits.hits
                 .iter()
-                .any(|h| h.path == "Agents/topics/traits.md"),
+                .any(|h| h.path == "Agents/@/topics/traits.md"),
             "the addition is visible: {:?}",
             hits.hits
         );
@@ -2017,7 +2073,7 @@ mod tests {
         assert_eq!(before.len(), 1, "one fingerprint directory: {before:?}");
 
         // A different scheme shapes the ingested view, so the fingerprint changes.
-        let second = persisted_engine(vault.path(), Some(index.path()), 256, "<agent>");
+        let second = persisted_engine(vault.path(), Some(index.path()), 256, "<agent>.<person>");
         second.warm();
         let after = fingerprint_dirs(index.path());
         assert_eq!(
@@ -2076,7 +2132,9 @@ mod tests {
             .recall("jarvis.tony", BOTH, &query("ownership"))
             .unwrap();
         assert!(
-            hits.hits.iter().any(|h| h.path == "Agents/topics/rust.md"),
+            hits.hits
+                .iter()
+                .any(|h| h.path == "Agents/@/topics/rust.md"),
             "recall must be correct after the rebuild: {:?}",
             hits.hits
         );
@@ -2111,7 +2169,9 @@ mod tests {
                 .recall("jarvis.tony", BOTH, &query("ownership"))
                 .unwrap();
             assert!(
-                tony.hits.iter().any(|h| h.path == "Agents/topics/rust.md"),
+                tony.hits
+                    .iter()
+                    .any(|h| h.path == "Agents/@/topics/rust.md"),
                 "tony's own note must survive the round trip: {:?}",
                 tony.hits
             );
@@ -2119,7 +2179,9 @@ mod tests {
                 .recall("jarvis.sam", BOTH, &query("ownership"))
                 .unwrap();
             assert!(
-                sam.hits.iter().any(|h| h.path == "Agents/topics/notes.md"),
+                sam.hits
+                    .iter()
+                    .any(|h| h.path == "Agents/@/topics/notes.md"),
                 "sam's own note must survive the round trip: {:?}",
                 sam.hits
             );
@@ -2159,7 +2221,7 @@ mod tests {
     #[test]
     fn the_simple_backend_ignores_a_configured_index_dir() {
         let tmp = TempDir::new().unwrap();
-        tmp.child("Agents/jarvis.tony/topics/rust.jarvis.tony.md")
+        tmp.child("Agents/@jarvis.tony/topics/rust.fb38eb5891dde5f0.md")
             .write_str("The borrow checker enforces ownership.")
             .unwrap();
         let index = TempDir::new().unwrap();
@@ -2227,7 +2289,7 @@ mod tests {
     fn tantivy_matches_path_end_to_end() {
         let tmp = TempDir::new().unwrap();
         // The date appears only in the path, not the body.
-        tmp.child("Agents/jarvis.tony/diary/2026-06-10.jarvis.tony.md")
+        tmp.child("Agents/@jarvis.tony/diary/2026-06-10.2605e774bc583965.md")
             .write_str("Nothing dated in the body.")
             .unwrap();
         let resolver = PathResolver::new(
@@ -2260,12 +2322,12 @@ mod tests {
         let hit = results
             .hits
             .iter()
-            .find(|h| h.path == "Agents/diary/2026-06-10.md")
+            .find(|h| h.path == "Agents/@/diary/2026-06-10.md")
             .expect("path-only hit");
         assert!(
             hit.snippets
                 .iter()
-                .any(|s| s == "Agents/diary/2026-06-10.md")
+                .any(|s| s == "Agents/@/diary/2026-06-10.md")
         );
     }
 }

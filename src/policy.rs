@@ -1,20 +1,14 @@
 //! The server-wide policy and the region permission model.
 //!
-//! A path falls in one of four regions: *inside the agents folder* (scoped,
-//! suffix-applied), *outside the agents folder but inside the vault root* (shared,
-//! no suffix), a configured *channel* (shared by the scopes its ACL lists, no
-//! suffix), or *unconfigured channel space* (under the channels directory but
-//! covered by no channel; always denied). A single [`Policy`] governs the
-//! read/write permissions in each region; a channel's per-scope ACL narrows the
-//! policy further and is enforced by the toolbox.
+//! Policy governs the private channel and the personal vault. Shared channels add their own ACL.
+//! Unconfigured paths inside the managed directory are always denied.
 
 use crate::channels::ChannelId;
 
 /// The region a resolved path falls into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Region {
-    /// Inside the configured agents folder — scoped and (with a non-empty
-    /// scheme) suffix-applied.
+    /// The private channel for this scope.
     InsideAgentsFolder,
     /// Outside the agents folder but still inside the vault root — shared, no
     /// suffix.

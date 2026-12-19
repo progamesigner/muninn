@@ -8,6 +8,9 @@ use muninn::transport;
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    if let Some(command) = &cli.command {
+        return command.run();
+    }
 
     let config = match Config::from_cli_and_env(&cli) {
         Ok(config) => config,

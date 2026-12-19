@@ -9,8 +9,8 @@ guarantee in v1, and how to widen or narrow its visibility.
 |---|---|
 | Claimed scope keys (`agent`, `user`, …) | **Bound to the bearer when `MUNINN_HTTP_TOKENS_FILE` is set** (HTTP transport): each token may only name the scopes its grant covers. Without a tokens file, scope keys are trusted claims, as in v1. |
 | Path traversal (`..`, absolute paths, symlink escape) | **Prevented.** Structurally impossible to escape the vault root. |
-| Cross-scope access inside the agents folder | **Structurally impossible.** The resolver always appends the caller's own scope. |
-| Cross-scope leakage via `[[wikilinks]]` in shared notes | **Prevented.** A shared note linking to the caller's own scoped note is refused with `write_denied`; only the owning scope's suffix is ever persisted, and only in files that scope alone can read. |
+| Private channel access | The resolver maps `Agents/@/` to the caller’s encoded scope. |
+| Cross-scope links | Muninn rejects a link when the source has readers who cannot read the target. |
 | Writes into human-owned regions | **Governed by policy.** Denied unless the active policy permits it. |
 | HTTP endpoint exposure | **Optional static bearer token and/or per-tenant scoped tokens.** Loopback-only by default. |
 
@@ -88,43 +88,18 @@ Every client-supplied virtual path is validated and normalised:
   **symlink escapes** (a symlink inside the vault pointing outside is refused);
 - anything resolving outside the vault root is always denied, regardless of policy.
 
-## Own-scope strictness is structural
+## Private channels and links
 
-Inside the agents folder, with a non-empty scheme, the resolver appends the
-caller's rendered scope as both the first directory segment and the file-stem
-suffix on **every** read, write, edit, and delete. A request for `PERSONA.md` from
-`{agent: jarvis, user: tony}` can only ever resolve to
-`Agents/jarvis.tony/PERSONA.jarvis.tony.md`. There is no virtual path — legitimate
-or crafted — that addresses another scope's file: a crafted path such as
-`Agents/PERSONA.jarvis.sam.md` still resolves under `jarvis.tony` and lands at
-`Agents/jarvis.tony/PERSONA.jarvis.sam.jarvis.tony.md`, never sam's file. Listings
-likewise filter by the caller's own suffix, so other scopes' files are invisible.
+The virtual prefix `Agents/@/` selects the caller's private channel. For example,
+`jarvis` and `tony.work` map to `Agents/@jarvis.tony~2ework/`. Encoding each
+component before joining prevents dots inside values from changing the scope.
+Callers cannot select a different private folder by spelling its physical path.
 
-An empty scheme (`MUNINN_VFS_SCHEME=`) disables suffixing: the agents folder
-degenerates into a plain shared directory governed by the policy's outside-folder
-rules, with no own-scope isolation.
-
-## Cross-note links never leak a scope
-
-`[[wikilink]]` and relative markdown link targets in note content are rewritten on
-the same own-scope boundary as filenames. On read, the caller's own suffix is
-stripped from every target, so an agent only ever sees clean shortest names and
-never another scope's suffix. On write, a link to the caller's own scoped note is
-rewritten to its suffixed physical form — but that form is only ever stored inside
-the caller's own scope, which no other scope can read.
-
-The one direction that could leak is a **shared** note (readable by every scope)
-linking to the caller's **own scoped** note: persisting the suffixed target would
-expose the scope's existence to every reader. This is refused before any bytes are
-written, with code `write_denied` and a message naming the offending target. With
-an empty scheme there are no scopes and the transform is a no-op.
-
-With channels configured, the rule becomes a partial order over reader sets: a note
-may link only to a note whose readers include all of its own readers. A scoped note
-may link to its own scope, to channels it can read, and to the shared region. A
-channel note may link to the same channel and to the shared region. A shared note may
-link only to the shared region. A rename that would retarget an existing link against
-this order is refused the same way.
+A managed note's ID identifies the note across moves. Its current folder controls
+access. Muninn checks the source's readers against the target's readers before
+writing links. An external move can invalidate an existing link. In that case
+Muninn withholds the referring content until the link or permissions are repaired.
+Anyone with direct filesystem access can bypass the MCP policy.
 
 ## The four policies and their guarantees outside the agents folder
 
@@ -147,17 +122,14 @@ the "outside" region is empty and that column has no effect.
 
 ## Channels
 
-A channel (see the README) is a folder under `MUNINN_CHANNELS_DIR` with its own
-per-scope ACL from `MUNINN_CHANNELS_FILE`. The guarantees:
+Shared channels are direct children of `MUNINN_AGENTS_DIR` with per-scope ACLs in `MUNINN_CHANNELS_FILE`.
 
-- **Default deny.** Any path under the channels folder that no configured channel
+- **Default deny.** Any path in the managed folder that no private or shared channel
   covers is unreachable: hidden from listings and recall, and `path_not_permitted`
   on direct access. The channels folder never appears in the shared region, under
   any policy.
 - **The ACL is matched on the scope map.** Entries are compared placeholder by
-  placeholder against the caller's scope parameters, never against the rendered
-  scope string, which can be ambiguous when a value contains the scheme's
-  separator. Write access requires read access.
+  placeholder against the caller's raw scope parameters. Write access requires read access.
 - **No existence leak.** A scope that cannot read a channel gets
   `path_not_permitted` for every path in it, reads and writes alike, so it cannot
   tell a configured channel from a missing folder.
@@ -207,8 +179,7 @@ and `.gitignore`/`.obsidianignore`-excluded notes never enter any index and can
 never surface as a recall hit. The index is held entirely in memory; nothing is
 written to disk, so it never appears in the vault, in git, or in a listing.
 
-Snippets pass through the same own-scope suffix strip as the read path, so a
-returned fragment never exposes another scope's filename suffix.
+Snippets use the same virtual link targets as the read path.
 
 ## Error hygiene
 
