@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 pub(super) static ELECTIONS: AtomicU64 = AtomicU64::new(0);
 pub(super) static DISCONNECTS: AtomicU64 = AtomicU64::new(0);
+pub(super) static CONFLICTS: AtomicU64 = AtomicU64::new(0);
 pub(super) static RETRIES: AtomicU64 = AtomicU64::new(0);
 pub(super) static PUBLISHER: AtomicU64 = AtomicU64::new(0);
 pub(super) static SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -20,6 +21,7 @@ pub(crate) async fn scrape() -> impl axum::response::IntoResponse {
     for (name, kind, value) in [
         ("publisher_elections_total", "counter", &ELECTIONS),
         ("campaign_disconnects_total", "counter", &DISCONNECTS),
+        ("revision_conflicts_total", "counter", &CONFLICTS),
         ("subscription_retries_total", "counter", &RETRIES),
         ("search_publisher", "gauge", &PUBLISHER),
         ("sequence", "gauge", &SEQUENCE),

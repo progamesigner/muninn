@@ -125,6 +125,10 @@ impl State {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("file revision changed")]
+pub(super) struct RevisionChanged;
+
 pub struct Journal {
     root: PathBuf,
     pending: Arc<Mutex<Pending>>,
@@ -288,8 +292,12 @@ impl Journal {
                 pending.paths.insert(self.root.join(path));
                 pending.rescan = pending.paths.len() > LIMIT;
             }
-            read?;
-            anyhow::bail!("file revision changed");
+            if let Err(error) = read
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                return Err(error.into());
+            }
+            return Err(RevisionChanged.into());
         }
         Ok(bytes)
     }

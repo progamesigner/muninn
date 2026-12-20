@@ -77,6 +77,7 @@ Each role serves Prometheus text at `GET /metrics`. API applies the same authent
 | Vault | `muninn_publisher_elections_total` | Initial elections and promotions in automatic mode |
 | Search | `muninn_search_publisher` | 1 on the publisher, 0 on followers |
 | Search | `muninn_campaign_disconnects_total` | Campaign exits, including failed connection attempts |
+| Search | `muninn_revision_conflicts_total` | Sync attempts that found a newer document revision during transfer. Search keeps the subscription open and requests the updated batch. |
 | Search | `muninn_subscription_retries_total` | Subscription retries, including errors while applying changes |
 | Vault, Search | `muninn_sequence` | Last computed journal sequence on Vault or installed sequence on Search. Compare only within a Vault epoch. |
 | Search | `muninn_snapshot_installs_total` | Complete views installed, including local recovery |

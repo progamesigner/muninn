@@ -120,6 +120,9 @@ async fn blocking<T: Send + 'static>(
         .map_err(|_| Status::internal("worker stopped"))?
         .map(Response::new)
         .map_err(|error| {
+            if error.is::<journal::RevisionChanged>() {
+                return Status::aborted("file revision changed");
+            }
             tracing::warn!(%error, "internal request failed");
             Status::internal("internal request failed")
         })

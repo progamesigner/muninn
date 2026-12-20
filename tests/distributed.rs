@@ -457,4 +457,16 @@ async fn slow_subscriber_does_not_revoke_publisher_during_a_write_burst() {
         .unwrap()
         .unwrap()
         .unwrap();
+    let stale = wire::DocumentRequest {
+        path: "burst.md".into(),
+        revision: value["files"][0]["revision"].as_str().unwrap().to_owned(),
+    };
+    std::fs::write(data.join("burst.md"), "edited during fetch").unwrap();
+    let error = client
+        .documents(authorized(wire::DocumentBatch {
+            documents: vec![stale],
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Aborted);
 }

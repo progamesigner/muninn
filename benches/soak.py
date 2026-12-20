@@ -88,7 +88,10 @@ def main() -> None:
                     stats["muninn_campaign_disconnects_total"]
                     or stats["muninn_subscription_retries_total"]
                 ):
-                    raise RuntimeError(f"unexpected disconnect before failover: {stats}")
+                    raise RuntimeError(
+                        f"unexpected disconnect on {peer.name}: {stats}\n"
+                        f"{peer._tail_log()}\n{vault._tail_log()}"
+                    )
 
         def recall(client: McpClient) -> None:
             result = client.call_tool(

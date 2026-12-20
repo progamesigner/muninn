@@ -191,7 +191,18 @@ impl Replica {
             let start = Instant::now();
             let result = tokio::task::block_in_place(|| self.sync());
             metrics::SYNC_MICROS.fetch_add(start.elapsed().as_micros() as u64, Relaxed);
-            result?;
+            if let Err(error) = result {
+                if !error
+                    .downcast_ref::<tonic::Status>()
+                    .is_some_and(|s| s.code() == tonic::Code::Aborted)
+                {
+                    return Err(error);
+                }
+                // Vault requeued this revision and sent a wake. Keep the existing subscription.
+                metrics::CONFLICTS.fetch_add(1, Relaxed);
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
             metrics::LAST_SYNC_MICROS.store(since.elapsed().as_micros() as u64, Relaxed);
         }
     }
