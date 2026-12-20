@@ -39,5 +39,8 @@ jobs:
     - name: Test (all features)
       run: cargo test --all-features
 
+    - name: Verify distributed mTLS and RPC permissions
+      run: python3 tests/mtls.py
+
     - name: Test (default features)
       run: cargo test

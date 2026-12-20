@@ -12,13 +12,16 @@ A minimal multi-arch image (`linux/amd64`, `linux/arm64`) is published to the Gi
 docker pull ghcr.io/progamesigner/muninn:latest
 ```
 
-Pushes to `main` publish only `:sha-<short>` (7 characters). A tag such as
+Pushes to `main` publish `muninn`, `muninn-api`, `muninn-vault` and `muninn-search`
+with only the `:sha-<short>` tag (7 characters). Use the same commit for all
+[distributed roles](distributed.md). A tag such as
 `v1.8.2` must exactly match `Cargo.toml` and a successful `main` publish for the
 same commit. The release promotes the existing digest after verifying its full
 OCI revision. Stable releases update full, minor, major (except 0), and `latest`
 tags without a `v` prefix; prereleases update only their full version.
-The GitHub release includes six binaries: Linux, macOS, and Windows builds with
-both default and `recall-tantivy` features. Tags do not repeat the checks or image builds.
+The GitHub release includes five binaries per platform for Linux, macOS and Windows.
+Each platform gets both standalone builds (default and `recall-tantivy`) and one
+binary for each distributed role. Tags do not repeat the checks or image builds.
 
 The published image is built with the [tantivy recall backend](search.md#recall) and defaults `MUNINN_RECALL_BACKEND=tantivy`, so BM25 recall works out of the box; set `MUNINN_RECALL_BACKEND=simple` (or `off`) to opt out. The lightweight `simple` backend is not published as an image — build it from source (`cargo build`) or use a [release binary](../README.md#install).
 

@@ -20,7 +20,7 @@ jobs:
     uses: ./.github/workflows/checks.yaml
 
   build-image:
-    name: build image linux/${{ matrix.arch }}
+    name: build ${{ matrix.image }} linux/${{ matrix.arch }}
     needs: checks
     if: github.event_name == 'push' && !github.event.deleted && github.ref == 'refs/heads/main'
     permissions:
@@ -30,6 +30,8 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
+        image: [muninn, muninn-api, muninn-vault, muninn-search]
+        arch: [amd64, arm64]
         include:
         - arch: amd64
           runner: ubuntu-26.04
@@ -58,7 +60,7 @@ jobs:
       id: meta
       uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
       with:
-        images: ghcr.io/progamesigner/muninn
+        images: ghcr.io/progamesigner/${{ matrix.image }}
         labels: |
           org.opencontainers.image.authors=Yang Sheng Han <progamesigner@gmail.com>
           org.opencontainers.image.description=MCP server for durable agent memory in a scoped Markdown vault
@@ -71,19 +73,23 @@ jobs:
       with:
         context: .
         build-args: |
+          MUNINN_BINARY=${{ matrix.image }}
           CARGO_FEATURES=recall-tantivy
           MUNINN_RECALL_BACKEND=tantivy
         platforms: linux/${{ matrix.arch }}
         load: true
         tags: muninn:smoke
         labels: ${{ steps.meta.outputs.labels }}
-        cache-from: type=gha,scope=image-${{ matrix.arch }}
-        cache-to: type=gha,mode=max,scope=image-${{ matrix.arch }}
+        cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
+        cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ matrix.arch }}
 
     - name: Smoke test the health endpoint
       run: |
         set -e
-        docker run -d --name smoke -p 8000:8000 muninn:smoke
+        docker run -d --name smoke -p 127.0.0.1:8000:8000 \
+          -e MUNINN_RPC_TOKEN="$(openssl rand -hex 32)" \
+          -e MUNINN_VAULT_URL=http://127.0.0.1:8001 \
+          -e MUNINN_SEARCH_URL=http://127.0.0.1:8002 muninn:smoke
         ok=0
         for _ in $(seq 1 30); do
           if curl -fsS http://127.0.0.1:8000/healthz; then ok=1; break; fi
@@ -100,12 +106,13 @@ jobs:
       with:
         context: .
         build-args: |
+          MUNINN_BINARY=${{ matrix.image }}
           CARGO_FEATURES=recall-tantivy
           MUNINN_RECALL_BACKEND=tantivy
         platforms: linux/${{ matrix.arch }}
         labels: ${{ steps.meta.outputs.labels }}
-        outputs: type=image,name=ghcr.io/progamesigner/muninn,push-by-digest=true,name-canonical=true,push=true
-        cache-from: type=gha,scope=image-${{ matrix.arch }}
+        outputs: type=image,name=ghcr.io/progamesigner/${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
+        cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
 
     - name: Export digest
       run: |
@@ -116,13 +123,17 @@ jobs:
     - name: Upload digest
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        name: digests-${{ matrix.arch }}
+        name: digests-${{ matrix.arch }}-${{ matrix.image }}
+        overwrite: true
         path: ${{ runner.temp }}/digests/*
         if-no-files-found: error
         retention-days: 1
 
   publish-image:
-    name: publish multi-arch image
+    name: publish multi-arch ${{ matrix.image }}
+    strategy:
+      matrix:
+        image: [muninn, muninn-api, muninn-vault, muninn-search]
     needs: build-image
     permissions:
       contents: read
@@ -134,7 +145,7 @@ jobs:
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
         path: ${{ runner.temp }}/digests
-        pattern: digests-*
+        pattern: digests-*-${{ matrix.image }}
         merge-multiple: true
 
     - name: Set up Docker Buildx
@@ -151,7 +162,7 @@ jobs:
       id: meta
       uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
       with:
-        images: ghcr.io/progamesigner/muninn
+        images: ghcr.io/progamesigner/${{ matrix.image }}
         flavor: latest=false
         tags: type=sha
 
@@ -161,9 +172,9 @@ jobs:
         files=(*)
         test "${#files[@]}" -eq 2
         sources=()
-        for file in "${files[@]}"; do sources+=("ghcr.io/progamesigner/muninn@sha256:$file"); done
-        image="ghcr.io/progamesigner/muninn:sha-${GITHUB_SHA:0:7}"
+        for file in "${files[@]}"; do sources+=("ghcr.io/progamesigner/${{ matrix.image }}@sha256:$file"); done
+        image="ghcr.io/progamesigner/${{ matrix.image }}:sha-${GITHUB_SHA:0:7}"
         docker buildx imagetools create --tag "$image" "${sources[@]}"
 
     - name: Inspect the published image
-      run: docker buildx imagetools inspect "ghcr.io/progamesigner/muninn:${{ steps.meta.outputs.version }}"
+      run: docker buildx imagetools inspect "ghcr.io/progamesigner/${{ matrix.image }}:${{ steps.meta.outputs.version }}"
