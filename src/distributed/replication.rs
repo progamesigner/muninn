@@ -1,9 +1,11 @@
 //! Stage complete generations privately. A failed sync never replaces a live view.
+use super::metrics;
+use crate::backlink::BacklinkEngine;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, atomic::Ordering::Relaxed};
+use std::time::{Duration, Instant, SystemTime};
 
 use super::{
     Active, Config, MuninnServer, Peer, Role, Store, View,
@@ -43,6 +45,10 @@ pub(super) fn start(
         Some(url) => url,
         None => std::env::var("MUNINN_VAULT_URL")?,
     };
+    // A transport failure while copying snapshots must not tear down the election stream.
+    let campaign = advertised
+        .map(|name| Peer::new(url.clone(), Role::Search).map(|peer| (name, peer)))
+        .transpose()?;
     let upstream = Peer::new(url, Role::Search)?;
     let mut replica = Replica {
         config,
@@ -60,10 +66,16 @@ pub(super) fn start(
                 if replica.current.is_none() {
                     tokio::task::block_in_place(|| replica.recover())?;
                 }
-                if let Some(url) = &advertised {
-                    replica.run_election(&upstream, url).await
+                if let Some((url, control)) = &campaign {
+                    let result = replica.run_election(control, &upstream, url).await;
+                    metrics::PUBLISHER.store(0, Relaxed);
+                    metrics::DISCONNECTS.fetch_add(1, Relaxed);
+                    result
                 } else {
-                    replica.consume().await
+                    metrics::PUBLISHER.store(u64::from(!follower), Relaxed);
+                    let result = replica.consume().await;
+                    metrics::RETRIES.fetch_add(1, Relaxed);
+                    result
                 }
             }
             .await;
@@ -80,7 +92,7 @@ impl Replica {
     fn recover(&mut self) -> Result<()> {
         if let Some(m) = self.store.current()? {
             match self.stage(Some(&m)) {
-                Ok(work) => self.install(m, work)?,
+                Ok(work) => self.install(m, work, None)?,
                 Err(error) => {
                     tracing::warn!(%error, "repairing incomplete local snapshot from upstream")
                 }
@@ -89,7 +101,7 @@ impl Replica {
         Ok(())
     }
 
-    async fn run_election(&mut self, vault: &Peer, url: &str) -> Result<()> {
+    async fn run_election(&mut self, control: &Peer, vault: &Peer, url: &str) -> Result<()> {
         use tokio_stream::{StreamExt, wrappers::IntervalStream};
         let candidate = Candidate {
             url: url.to_owned(),
@@ -100,20 +112,21 @@ impl Replica {
         let heartbeat = IntervalStream::new(tokio::time::interval(Duration::from_secs(2)))
             .take_while(move |_| live.upgrade().is_some())
             .map(move |_| candidate.clone());
-        let mut stream = vault
+        let mut stream = control
             .client()
-            .campaign(vault.request(heartbeat))
+            .campaign(control.request(heartbeat))
             .await?
             .into_inner();
         let mut leader = stream.message().await?.context("election closed")?;
         loop {
             self.follower = leader.url != url;
+            metrics::PUBLISHER.store(u64::from(!self.follower), Relaxed);
             self.peer = if self.follower {
                 Peer::new(leader.url.clone(), Role::Search)?
             } else {
                 vault.clone()
             };
-            self.assignment = Some((vault.clone(), leader.clone()));
+            self.assignment = Some((control.clone(), leader.clone()));
             tracing::info!(leader=%leader.url,follower=self.follower,"publisher assigned");
             // A publisher disconnect can precede the election update on a different channel.
             loop {
@@ -125,6 +138,7 @@ impl Replica {
                     }
                     result = self.consume() => {
                         if let Err(error) = result {
+                            metrics::RETRIES.fetch_add(1, Relaxed);
                             tracing::warn!(%error, "retrying subscription");
                         }
                         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -148,15 +162,37 @@ impl Replica {
             .subscribe(self.peer.request(Empty {}))
             .await?
             .into_inner();
-        loop {
-            // The audit covers lost filesystem events even when the stream stays silent.
-            if let Ok(next) =
-                tokio::time::timeout(Duration::from_secs(1800), events.message()).await
-            {
-                next?.context("subscription closed")?;
-                tokio::time::sleep(Duration::from_millis(40)).await;
+        // Drain HTTP/2 while the indexer is blocked. Only one pending catch-up is needed.
+        let (wake, mut pending) = tokio::sync::watch::channel(Instant::now());
+        let reader = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = wake.closed() => return Ok(()),
+                    event = events.message() => {
+                        event?.context("subscription closed")?;
+                        wake.send_replace(Instant::now());
+                    }
+                }
             }
-            tokio::task::block_in_place(|| self.sync())?;
+        });
+        loop {
+            let since = if let Ok(next) =
+                tokio::time::timeout(Duration::from_secs(1800), pending.changed()).await
+            {
+                if next.is_err() {
+                    return reader.await?;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                *pending.borrow_and_update()
+            } else {
+                Instant::now()
+            };
+            metrics::ATTEMPTS.fetch_add(1, Relaxed);
+            let start = Instant::now();
+            let result = tokio::task::block_in_place(|| self.sync());
+            metrics::SYNC_MICROS.fetch_add(start.elapsed().as_micros() as u64, Relaxed);
+            result?;
+            metrics::LAST_SYNC_MICROS.store(since.elapsed().as_micros() as u64, Relaxed);
         }
     }
 
@@ -179,7 +215,12 @@ impl Replica {
             {
                 return Ok(());
             }
-            if self.current.as_ref() == Some(&next) {
+            // A newly elected publisher may be catching up to our last complete snapshot.
+            if self
+                .current
+                .as_ref()
+                .is_some_and(|old| next.cursor.precedes(&old.cursor) || old == &next)
+            {
                 return Ok(());
             }
             for hash in self.store.missing(&next)? {
@@ -190,7 +231,7 @@ impl Replica {
             let work = self.stage(Some(&next))?;
             self.verify()?;
             self.store.activate(&next)?;
-            return self.install(next, work);
+            return self.install(next, work, None);
         }
 
         let cursor = self.current.as_ref().map(|m| &m.cursor);
@@ -264,16 +305,10 @@ impl Replica {
             let request = self.peer.request(super::wire::DocumentBatch { documents });
             let bodies = rt.block_on(client.documents(request))?.into_inner().bodies;
             ensure!(
-                !bodies.is_empty() && bodies.len() <= pending.len(),
+                !bodies.is_empty() && bodies.len() <= pending.len().min(128),
                 "invalid batch"
             );
-            for ((doc, modified), bytes) in pending.iter().zip(&bodies) {
-                ensure!(
-                    crate::storage::content_version(bytes) == format!("sha256:{}", doc.revision),
-                    "revision mismatch"
-                );
-                replace(&root.join(&doc.path), bytes, *modified)?;
-            }
+            write_batch(&root, &pending[..bodies.len()], &bodies)?;
             pending = &pending[bodies.len()..];
         }
         if collision {
@@ -281,15 +316,8 @@ impl Replica {
             fs::rename(work.path().join("index"), work.path().join("stale"))?;
             fs::create_dir(work.path().join("index"))?;
         }
-        {
-            let server = self.open(work.path())?;
-            server
-                .toolbox
-                .recall_engine()
-                .context("missing recall engine")?
-                .warm();
-            server.toolbox.backlink_engine().warm();
-        }
+        // Drop the Tantivy writers before packing, but keep this generation's warmed backlinks.
+        let backlinks = self.open(work.path(), None)?.toolbox.backlink_engine();
         self.verify()?;
         let next = match &self.current {
             Some(prior) if !delta.reset => {
@@ -298,7 +326,7 @@ impl Replica {
             }
             _ => self.store.publish(work.path(), delta.cursor)?,
         };
-        self.install(next, work)
+        self.install(next, work, Some(backlinks))
     }
 
     fn stage(&self, manifest: Option<&Manifest>) -> Result<TempDir> {
@@ -322,7 +350,7 @@ impl Replica {
         Ok(work)
     }
 
-    fn open(&self, work: &Path) -> Result<MuninnServer> {
+    fn open(&self, work: &Path, backlinks: Option<Arc<BacklinkEngine>>) -> Result<MuninnServer> {
         let mut cfg = self.config.clone();
         let vault = work.join("vault");
         for path in [
@@ -338,19 +366,35 @@ impl Replica {
         cfg.root_dir = vault;
         cfg.recall.index_dir = Some(work.join("index"));
         cfg.recall.freshness = Duration::MAX;
-        Ok(MuninnServer::new_snapshot(&cfg)?)
-    }
-
-    fn install(&mut self, manifest: Manifest, work: TempDir) -> Result<()> {
-        let server = self.open(work.path())?;
-        // Cold opens and verification must finish off the request path.
+        let reuse = backlinks.is_some();
+        let server = MuninnServer::new_snapshot(&cfg, backlinks)?;
         let engine = server
             .toolbox
             .recall_engine()
             .context("missing recall engine")?;
-        engine.warm();
-        server.toolbox.backlink_engine().warm();
-        tracing::info!(ingested = engine.ingested_count(), "prepared Search view");
+        if reuse {
+            engine.warm();
+        } else {
+            std::thread::scope(|scope| {
+                scope.spawn(|| server.toolbox.backlink_engine().warm());
+                engine.warm();
+            });
+        }
+        tracing::info!(
+            ingested = engine.ingested_count(),
+            reuse,
+            "prepared Search view"
+        );
+        Ok(server)
+    }
+
+    fn install(
+        &mut self,
+        manifest: Manifest,
+        work: TempDir,
+        backlinks: Option<Arc<BacklinkEngine>>,
+    ) -> Result<()> {
+        let server = self.open(work.path(), backlinks)?;
         let view = Arc::new(View {
             server,
             cursor: Some(manifest.cursor.clone()),
@@ -360,12 +404,46 @@ impl Replica {
         self.wake.send_replace(());
         drop(old);
         tracing::info!(sequence = manifest.cursor.sequence, "search view ready");
+        metrics::SEQUENCE.store(manifest.cursor.sequence, Relaxed);
+        metrics::SYNCS.fetch_add(1, Relaxed);
         self.current = Some(manifest);
         Ok(())
     }
 }
 
-fn replace(path: &Path, bytes: &[u8], modified: std::time::SystemTime) -> Result<()> {
+fn write_batch(
+    root: &Path,
+    batch: &[(DocumentRequest, SystemTime)],
+    bodies: &[Vec<u8>],
+) -> Result<()> {
+    let write = |docs: &[(DocumentRequest, SystemTime)], data: &[Vec<u8>]| -> Result<()> {
+        for ((doc, modified), bytes) in docs.iter().zip(data) {
+            ensure!(
+                crate::storage::content_version(bytes) == format!("sha256:{}", doc.revision),
+                "revision mismatch"
+            );
+            replace(&root.join(&doc.path), bytes, *modified)?;
+        }
+        Ok(())
+    };
+    if batch.len() < 8 {
+        return write(batch, bodies);
+    }
+    // Overlap disk writes on cold builds without spawning a thread per document.
+    std::thread::scope(|scope| {
+        let size = batch.len().div_ceil(4);
+        let workers: Vec<_> = batch
+            .chunks(size)
+            .zip(bodies.chunks(size))
+            .map(|(docs, data)| scope.spawn(move || write(docs, data)))
+            .collect();
+        workers
+            .into_iter()
+            .try_for_each(|w| w.join().expect("document writer panicked"))
+    })
+}
+
+fn replace(path: &Path, bytes: &[u8], modified: SystemTime) -> Result<()> {
     let parent = path.parent().context("no parent")?;
     fs::create_dir_all(parent)?;
     // Replacing the inode also isolates mtime-only changes from active readers.
@@ -374,4 +452,38 @@ fn replace(path: &Path, bytes: &[u8], modified: std::time::SystemTime) -> Result
     temp.as_file().set_modified(modified)?;
     temp.persist(path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_batch_checks_each_revision_before_replacing_the_file() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let modified = SystemTime::now();
+        let mut bodies: Vec<_> = (0..13).map(|i| vec![i]).collect();
+        let docs: Vec<_> = bodies
+            .iter()
+            .enumerate()
+            .map(|(i, bytes)| {
+                let revision = crate::storage::content_version(bytes);
+                (
+                    DocumentRequest {
+                        path: format!("folder/{i}.md"),
+                        revision: revision.strip_prefix("sha256:").unwrap().to_owned(),
+                    },
+                    modified,
+                )
+            })
+            .collect();
+        write_batch(root.path(), &docs, &bodies)?;
+        for ((doc, _), body) in docs.iter().zip(&bodies) {
+            assert_eq!(fs::read(root.path().join(&doc.path))?, *body);
+        }
+        bodies[12] = vec![42];
+        assert!(write_batch(root.path(), &docs, &bodies).is_err());
+        assert_eq!(fs::read(root.path().join("folder/12.md"))?, [12]);
+        Ok(())
+    }
 }

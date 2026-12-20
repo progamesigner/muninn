@@ -66,6 +66,27 @@ Run `python3 tests/mtls.py` with OpenSSL and the debug binaries to check certifi
 - Search publishes a versioned manifest and content-addressed chunks on its own disk. Followers fetch missing chunks over gRPC, verify them and switch views after staging. The old view remains usable during transfer. Staging hard-links unchanged documents where possible and replaces edited files atomically. Index files remain private. Each generation still walks local metadata and warms the indexes before switching. Allow room for current and previous chunks on the Search PVC. Mount a writable Pod-local temporary volume at `/tmp` (or set `TMPDIR`) for both active and staging trees. These temporary files can be discarded on Pod replacement. Individual gRPC messages are limited to 128 MiB, including manifests and individual Vault documents.
 - A publisher outage pauses new generations. If a local snapshot is corrupt, preserve that directory for diagnosis and restart the affected Search with a fresh private directory and its upstream available. Markdown and Obsidian state require independent backups. Search storage is disposable.
 
+## Monitor replication
+
+Vault sends one notification per pending batch. Search keeps reading the subscription while it builds an index and checks for more changes after each build. Campaign heartbeats use a separate HTTP/2 connection. A follower keeps its current view if a newly elected publisher is behind in the same Vault epoch.
+
+Each role serves Prometheus text at `GET /metrics`. API applies the same authentication as `/mcp`. Vault and Search serve metrics on their internal HTTP probe ports even when gRPC uses mTLS. Restrict access to those ports. Counters reset on restart. Each process exports the same names and leaves unrelated metrics at zero.
+
+| Role | Metric | Meaning |
+| --- | --- | --- |
+| Vault | `muninn_publisher_elections_total` | Initial elections and promotions in automatic mode |
+| Search | `muninn_search_publisher` | 1 on the publisher, 0 on followers |
+| Search | `muninn_campaign_disconnects_total` | Campaign exits, including failed connection attempts |
+| Search | `muninn_subscription_retries_total` | Subscription retries, including errors while applying changes |
+| Vault, Search | `muninn_sequence` | Last computed journal sequence on Vault or installed sequence on Search. Compare only within a Vault epoch. |
+| Search | `muninn_snapshot_installs_total` | Complete views installed, including local recovery |
+| Search | `muninn_sync_attempts_total`, `muninn_sync_seconds_total` | Attempts and cumulative time in sync, including failures and checks with no changes |
+| Search | `muninn_last_sync_seconds` | Time from the latest local notification to a successful sync, or the duration of a periodic check. This excludes upstream delay. |
+| API | `muninn_stale_reads_total` | Reads served from Search after Vault became unavailable |
+| API | `muninn_unknown_writes_total` | Writes whose outcome API could not confirm |
+
+Run `python3 -B benches/soak.py --bin-dir target/debug` to test three Search replicas with automatic election. The test spends 30 minutes idle and 30 minutes writing in bursts. It checks all three replicas for each marker, stops the publisher, tests the promoted replica and checks that all three sequences match after the old publisher rejoins. Use `--seconds 100` for a shorter run per phase.
+
 ## Measure the effect of a new diary entry
 
 Run the following after building the debug binaries. Allow space for the source vault, the live views and temporary staging trees.
@@ -89,3 +110,25 @@ These are single debug runs on a shared Linux host. The RBD run started before t
 On RBD, starting all four processes in sequence took 285 seconds from empty storage and 17.7 seconds with retained snapshots. Keep a ready reader online during rollouts. Use a separate fast Pod-local volume for temporary Search trees and allow the startup probe enough time for a cold rebuild.
 
 A smaller run used 100 managed topic notes plus a persona, 20 reads, 20 recalls and three edits on tmpfs. Compared with the earlier distributed prototype, median read latency went from 50.8 to 5.4 ms, median recall from 57.1 to 5.8 ms, and median time from edit to visibility from 2.13 to 0.59 seconds. Warm startup increased from 112 to 377 ms because Search now warms its indexes before becoming ready.
+
+### Replication changes in 1.10.0-dev
+
+For a smaller comparison, run the same workload on both checkouts after building debug binaries.
+
+```sh
+python3 benches/distributed.py --bin-dir target/debug --sizes 200 --shared 500 \
+  --create-diary --repeats 3 --warmup 2 --read-samples 15 --recall-samples 15 \
+  --edit-samples 3 --propagation-timeout 90
+```
+
+These medians cover 701 initial files on a shared RBD host. Other jobs ran during the measurements. Both builds served every existing query during diary creation.
+
+| Operation | 1.9.0 | 1.10.0-dev |
+| --- | ---: | ---: |
+| Cold start, all four processes | 35.95 s | 20.51 s |
+| Cold start, publisher alone | 31.26 s | 16.46 s |
+| Warm restart, all four processes | 3.38 s | 3.66 s |
+| Diary creation to follower visibility | 7.81 s | 6.32 s |
+| API edit to follower visibility | 8.39 s | 8.38 s |
+
+Cold startup improved the most. Warm restarts took slightly longer and existing note edits still took about eight seconds to reach the follower.

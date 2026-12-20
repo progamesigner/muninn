@@ -228,6 +228,20 @@ async fn follower_serves_during_outages_and_catches_up_after_vault_epoch_change(
         .env("MUNINN_VAULT_URL", &vault.url)
         .env("MUNINN_HTTP_TOKENS_FILE", grants);
     let _second = extra.start(&http).await;
+    let metrics = format!("{}/metrics", extra.url);
+    assert_eq!(http.get(&metrics).send().await.unwrap().status(), 401);
+    let body = http
+        .get(metrics)
+        .bearer_auth("scoped-test")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.lines().any(|l| l == "muninn_unknown_writes_total 0"));
     for (user, status) in [("tony", 200), ("other", 403)] {
         let result = http
             .get(format!("{}/v1/context?agent=jarvis&user={user}", extra.url))
@@ -338,4 +352,109 @@ async fn publisher_failover_and_rejoin() {
         .await;
     assert_ne!(result["isError"], true, "{result}");
     observe.wait_for_hit(&http, "pelican").await;
+    let stats = http
+        .get(format!("{}/metrics", vault.url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        stats
+            .lines()
+            .any(|l| l == "muninn_publisher_elections_total 2"),
+        "{stats}"
+    );
+}
+
+mod wire {
+    tonic::include_proto!("muninn.v1");
+}
+
+fn authorized<T>(message: T) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    request
+        .metadata_mut()
+        .insert("x-muninn-token", "test-service-token".parse().unwrap());
+    request
+}
+
+#[tokio::test]
+async fn slow_subscriber_does_not_revoke_publisher_during_a_write_burst() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("vault");
+    std::fs::create_dir(&data).unwrap();
+    let mut vault = Role::new(env!("CARGO_BIN_EXE_muninn-vault"), tmp.path());
+    let url = "http://search.test:8000";
+    vault
+        .command
+        .env("MUNINN_ROOT_DIR", &data)
+        .env("MUNINN_SEARCH_PEERS", url);
+    let _vault = vault.start(&Client::new()).await;
+    let channel = tonic::transport::Endpoint::from_shared(vault.url)
+        .unwrap()
+        .initial_connection_window_size(65535)
+        .connect()
+        .await
+        .unwrap();
+    let mut client = wire::cluster_client::ClusterClient::new(channel);
+    let beat = tokio_stream::StreamExt::map(
+        tokio_stream::wrappers::IntervalStream::new(tokio::time::interval(Duration::from_millis(
+            200,
+        ))),
+        move |_| wire::Candidate { url: url.into() },
+    );
+    let mut campaign = client
+        .campaign(authorized(beat))
+        .await
+        .unwrap()
+        .into_inner();
+    let leader = campaign.message().await.unwrap().unwrap();
+    let mut events = client
+        .subscribe(authorized(wire::Empty {}))
+        .await
+        .unwrap()
+        .into_inner();
+    events.message().await.unwrap().unwrap();
+    // Index construction keeps the subscriber from polling while the watcher receives edits.
+    use std::io::Write;
+    let mut note = std::fs::File::create(data.join("burst.md")).unwrap();
+    for _ in 0..400 {
+        note.write_all(b"x").unwrap();
+        sleep(Duration::from_millis(4)).await;
+    }
+    drop(note);
+    sleep(Duration::from_millis(100)).await;
+    if let Err(err) = client.verify(authorized(leader)).await {
+        panic!(
+            "verify: {err}, campaign: {:?}",
+            tokio::time::timeout(Duration::from_secs(2), campaign.message()).await
+        );
+    }
+    tokio::time::timeout(Duration::from_secs(3), events.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), events.message())
+            .await
+            .is_err()
+    );
+    let delta = client
+        .changes(authorized(wire::Payload {
+            data: b"null".to_vec(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let value: Value = serde_json::from_slice(&delta.data).unwrap();
+    assert_eq!(value["files"][0]["path"], "burst.md");
+    std::fs::write(data.join("next.md"), "second batch").unwrap();
+    tokio::time::timeout(Duration::from_secs(3), events.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }

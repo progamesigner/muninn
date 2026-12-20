@@ -57,6 +57,7 @@ impl Election {
         };
         members.push_back(member.clone());
         if members.len() == 1 {
+            super::metrics::ELECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.current.send_replace(member.clone());
         }
         Ok(member)
@@ -67,6 +68,9 @@ impl Election {
         let was_leader = members.front() == Some(member);
         members.retain(|m| m != member);
         if was_leader {
+            if !members.is_empty() {
+                super::metrics::ELECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             self.current
                 .send_replace(members.front().cloned().unwrap_or_default());
         }

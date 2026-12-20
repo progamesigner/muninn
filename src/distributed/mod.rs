@@ -2,6 +2,7 @@
 mod api;
 mod election;
 mod journal;
+pub(crate) mod metrics;
 mod security;
 use security::Role;
 use tokio::sync::watch;
@@ -318,6 +319,7 @@ async fn serve(config: Config, node: Node) -> Result<()> {
         .max_decoding_message_size(MAX_RPC)
         .max_encoding_message_size(MAX_RPC);
     let probes = Router::new()
+        .route("/metrics", get(metrics::scrape))
         .route("/healthz", get(|| async { "ok" }))
         .route(
             "/readyz",

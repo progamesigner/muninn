@@ -20,6 +20,12 @@ pub struct Cursor {
     pub sequence: u64,
 }
 
+impl Cursor {
+    pub fn precedes(&self, other: &Self) -> bool {
+        self.epoch == other.epoch && self.sequence < other.sequence
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Entry {
     pub path: String,
@@ -41,6 +47,10 @@ struct Pending {
 }
 
 impl Pending {
+    fn is_empty(&self) -> bool {
+        !self.rescan && self.paths.is_empty()
+    }
+
     fn record(&mut self, event: notify::Result<notify::Event>) {
         if self.rescan {
             return;
@@ -134,8 +144,10 @@ impl Journal {
         let mut watcher = RecommendedWatcher::new(
             move |event| {
                 let mut pending = queue.lock().unwrap();
+                // One wake covers all edits until changes() takes this batch.
+                let idle = pending.is_empty();
                 pending.record(event);
-                if pending.rescan || !pending.paths.is_empty() {
+                if idle && !pending.is_empty() {
                     notify.send_replace(());
                 }
             },
@@ -180,13 +192,18 @@ impl Journal {
         };
         for path in paths {
             if let Err(error) = self.refresh(&mut state, &path) {
-                self.pending.lock().unwrap().rescan = true;
+                let mut pending = self.pending.lock().unwrap();
+                if pending.is_empty() {
+                    self.wake.send_replace(());
+                }
+                pending.rescan = true;
                 return Err(error);
             }
         }
         if scan {
             state.last_scan = Some(Instant::now());
         }
+        super::metrics::SEQUENCE.store(state.cursor.sequence, std::sync::atomic::Ordering::Relaxed);
         Ok(state.delta(after))
     }
 
@@ -264,6 +281,9 @@ impl Journal {
         if read.is_err() || revision_of(&bytes) != revision {
             // Repair a missed notification before the consumer retries this revision.
             let mut pending = self.pending.lock().unwrap();
+            if pending.is_empty() {
+                self.wake.send_replace(());
+            }
             if !pending.rescan {
                 pending.paths.insert(self.root.join(path));
                 pending.rescan = pending.paths.len() > LIMIT;
@@ -411,7 +431,9 @@ mod tests {
         let first = journal.changes(None).unwrap();
         journal._watcher.unwatch(root.path()).unwrap();
         fs::write(root.path().join("lost.md"), "v2").unwrap();
+        let wake = journal.wake.subscribe();
         assert!(journal.fetch("lost.md", &revision_of(b"v1")).is_err());
+        assert!(wake.has_changed().unwrap());
         let updated = journal.changes(Some(first.cursor)).unwrap();
         assert_eq!(updated.files[0].revision, Some(revision_of(b"v2")));
     }

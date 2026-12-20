@@ -105,12 +105,18 @@ pub async fn serve(
         .route("/readyz", get(readyz))
         .with_state(server.clone());
 
-    let mut gated = Router::new()
+    let gated = Router::new()
         .route_service("/mcp", mcp_service)
         .route("/v1/context", get(context))
         .route("/v1/bootstrap", get(bootstrap))
-        .route("/v1/layout", get(layout))
-        .with_state(server);
+        .route("/v1/layout", get(layout));
+    #[cfg(feature = "distributed")]
+    let gated = if server.remote.is_some() {
+        gated.route("/metrics", get(crate::distributed::metrics::scrape))
+    } else {
+        gated
+    };
+    let mut gated = gated.with_state(server);
     if bearer.is_some() || tokens.is_some() {
         let auth = Arc::new(HttpAuth {
             static_bearer: bearer,

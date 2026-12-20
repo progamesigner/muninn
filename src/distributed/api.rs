@@ -122,6 +122,7 @@ impl Remote {
                         return Ok(result);
                     }
                     if route == Route::Write {
+                        super::metrics::UNKNOWN_WRITES.fetch_add(1, Ordering::Relaxed);
                         return Ok(failure(
                             "write_outcome_unknown",
                             "The write may have completed. Check the note before retrying.",
@@ -158,6 +159,7 @@ impl Remote {
             ));
         };
         if route == Route::Fresh {
+            super::metrics::FALLBACKS.fetch_add(1, Ordering::Relaxed);
             result.content.push(ContentBlock::text(
                 "Vault unavailable. This snapshot may be stale.",
             ));

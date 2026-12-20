@@ -350,11 +350,7 @@ impl Store {
             ensure!(previous.as_ref() == Some(prior), "stale snapshot base");
         }
         if let Some(old) = &previous {
-            ensure!(
-                old.cursor.epoch != manifest.cursor.epoch
-                    || old.cursor.sequence <= manifest.cursor.sequence,
-                "snapshot rollback"
-            );
+            ensure!(!manifest.cursor.precedes(&old.cursor), "snapshot rollback");
         }
         sync_dir(&self.chunks)?;
         atomic_file(&self.root, "CURRENT", &serde_json::to_vec(manifest)?)?;
@@ -407,11 +403,18 @@ impl Store {
         );
         fs::create_dir(work.join("vault"))?;
         fs::create_dir(work.join("index"))?;
+        let mut last_parent = None;
         let mut cached_hash = "";
         let mut data = Vec::new();
         for (name, record) in &manifest.files {
             let path = work.join(name);
-            fs::create_dir_all(path.parent().context("missing snapshot parent")?)?;
+            let parent = Path::new(name)
+                .parent()
+                .context("missing snapshot parent")?;
+            if last_parent != Some(parent) {
+                fs::create_dir_all(work.join(parent))?;
+                last_parent = Some(parent);
+            }
             if let Some((prior, root)) = previous
                 && name.starts_with("vault/")
                 && prior.files.get(name) == Some(record)
@@ -518,6 +521,9 @@ mod tests {
         let store = Store::new(dir.path().join("store"))?;
         let first = store.publish(&work, cursor(1))?;
         let mut invalid = first.clone();
+        invalid.cursor = cursor(0);
+        assert!(store.activate(&invalid).is_err());
+        invalid.cursor = first.cursor.clone();
         let hash = digest(b"document");
         invalid.files.insert(
             "vault/note.md".into(),
