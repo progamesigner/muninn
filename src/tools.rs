@@ -1746,6 +1746,12 @@ impl Toolbox {
         recall_guard.upsert(&scope, src_region, &src_physical);
         self.backlinks_on_delete(&scope, src_region, &src_physical);
         drop(recall_guard);
+        if src_region != Region::OutsideAgentsFolder || dest_region != Region::OutsideAgentsFolder {
+            if let Some(engine) = &self.recall {
+                engine.mark_dirty();
+            }
+            self.backlinks.mark_dirty();
+        }
         let removed_dirs = self.prune_empty_parents(&scope, &src_physical);
 
         Ok(ok_json(json!({

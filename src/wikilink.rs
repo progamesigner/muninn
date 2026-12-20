@@ -134,12 +134,28 @@ pub fn expand_links(
 
 /// Render managed IDs and vault paths in the MCP view.
 pub fn strip_links(content: &str, rendered_scope: &str, resolver: &PathResolver) -> String {
+    strip_links_with_ids(content, rendered_scope, resolver).0
+}
+
+/// Render managed IDs and vault paths while collecting referenced managed note IDs.
+pub(crate) fn strip_links_with_ids(
+    content: &str,
+    rendered_scope: &str,
+    resolver: &PathResolver,
+) -> (String, Vec<String>) {
+    let mut ids = Vec::new();
     // strip_links never errors: an unrecognised target is simply left as-is.
-    rewrite_links(content, |kind, target| {
+    let stripped = rewrite_links(content, |kind, target| {
+        if let Some(id) = crate::notes::link_id(target) {
+            ids.push(id.to_string());
+        }
         Ok::<_, MuninnError>(strip_target(kind, target, rendered_scope, resolver))
     })
     // The closure is infallible, so unwrap is safe.
-    .unwrap_or_else(|_| content.to_string())
+    .unwrap_or_else(|_| content.to_string());
+    ids.sort();
+    ids.dedup();
+    (stripped, ids)
 }
 
 /// Expand every link occurrence in every string leaf of `value` to its on-disk

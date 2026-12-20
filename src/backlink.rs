@@ -116,6 +116,8 @@ struct FileMeta {
     vpath: String,
     mtime: SystemTime,
     size: u64,
+    // None when loaded from an older snapshot that did not store link IDs.
+    referenced_ids: Option<Vec<String>>,
 }
 
 /// One rendered scope's reverse index plus its reconcile bookkeeping. Indexes
@@ -139,6 +141,7 @@ struct ScopeBacklinks {
     /// physical path → last-processed stat, for the stat-diff reconcile.
     manifest: BTreeMap<PathBuf, FileMeta>,
     catalog_revision: Option<[u8; 32]>,
+    catalog_paths: Option<HashMap<String, camino::Utf8PathBuf>>,
     last_reconcile: Option<Instant>,
     /// The watcher generation this index last reconciled at.
     seen_generation: u64,
@@ -156,6 +159,7 @@ impl ScopeBacklinks {
             forward: LinkIndex::default(),
             manifest: BTreeMap::new(),
             catalog_revision: None,
+            catalog_paths: None,
             last_reconcile: None,
             seen_generation: 0,
             last_access: Instant::now(),
@@ -217,6 +221,7 @@ pub(crate) fn compute_out_edges(
         resolver,
         index,
     )
+    .0
     .targets
 }
 
@@ -228,10 +233,14 @@ fn compute_link_edges(
     from: Region,
     resolver: &PathResolver,
     index: &LinkIndex,
-) -> ReferrerEdges {
+) -> (ReferrerEdges, Vec<String>) {
     let mut edges = ReferrerEdges::default();
+    let mut referenced_ids = Vec::new();
     // Collector mode: the callback never rewrites and never errors.
     let _ = wikilink::rewrite_links(content, |kind, target| {
+        if let Some(id) = crate::notes::link_id(target) {
+            referenced_ids.push(id.to_string());
+        }
         let stripped = wikilink::strip_target(kind, target, rendered_scope, resolver);
         let clean = stripped.as_deref().unwrap_or(target);
         edges.basenames.insert(link_target_basename(clean));
@@ -240,7 +249,9 @@ fn compute_link_edges(
         }
         Ok::<_, MuninnError>(None)
     });
-    edges
+    referenced_ids.sort();
+    referenced_ids.dedup();
+    (edges, referenced_ids)
 }
 
 /// The region of a referrer note, by its clean virtual path.
@@ -512,9 +523,8 @@ impl BacklinkEngine {
         self.regions.clone()
     }
 
-    /// Simulate a watcher event.
-    #[cfg(test)]
-    fn mark_dirty(&self) {
+    /// Force resident scope indexes to reconcile on their next query.
+    pub(crate) fn mark_dirty(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -542,12 +552,6 @@ impl BacklinkEngine {
             .last_reconcile
             .is_none_or(|t| t.elapsed() >= self.freshness)
             || sb.seen_generation < self.generation.load(Ordering::Acquire)
-            || self
-                .storage
-                .scan_snapshot()
-                .ok()
-                .and_then(|s| s.resolver().catalog_revision())
-                != sb.catalog_revision
         {
             self.reconcile_scope(sb);
             #[cfg(feature = "recall-tantivy")]
@@ -598,8 +602,21 @@ impl BacklinkEngine {
             .unwrap_or_default();
         let storage = snapshot.as_ref().unwrap_or(&self.storage);
         let revision = storage.resolver().catalog_revision();
-        let moved = revision != sb.catalog_revision;
+        let new_paths = storage.resolver().catalog_paths();
+        let revision_changed = revision != sb.catalog_revision;
+        let catalog_diff = if revision_changed {
+            sb.catalog_paths
+                .as_ref()
+                .zip(new_paths.as_ref())
+                .map(|(old, new)| crate::notes::CatalogDiff::between(old, new))
+        } else {
+            None
+        };
+        let full_rescan = revision_changed && catalog_diff.is_none();
         sb.catalog_revision = revision;
+        if let Some(paths) = new_paths {
+            sb.catalog_paths = Some(paths);
+        }
         let resolver = storage.resolver();
 
         // The current visible set as the scope's fresh forward index (paths
@@ -647,17 +664,20 @@ impl BacklinkEngine {
             };
             let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             let size = meta.len();
-            let unchanged = sb
-                .manifest
-                .get(&key)
-                .is_some_and(|prev| prev.mtime == mtime && prev.size == size);
-            if unchanged && !moved {
+            let prev = sb.manifest.get(&key);
+            let unchanged = prev.is_some_and(|p| p.mtime == mtime && p.size == size);
+            let affected = full_rescan
+                || catalog_diff
+                    .as_ref()
+                    .is_some_and(|d| d.affects(prev.and_then(|p| p.referenced_ids.as_deref())));
+            if unchanged && !affected {
                 continue;
             }
             if let Ok(body) = storage.read(physical) {
                 self.ingested.fetch_add(1, Ordering::AcqRel);
                 let from = referrer_region(resolver, vpath);
-                let edges = compute_link_edges(&body, &sb.scope, from, resolver, &sb.forward);
+                let (edges, ids) =
+                    compute_link_edges(&body, &sb.scope, from, resolver, &sb.forward);
                 sb.apply_referrer(vpath, Some(edges));
                 sb.manifest.insert(
                     key,
@@ -665,6 +685,7 @@ impl BacklinkEngine {
                         vpath: vpath.clone(),
                         mtime,
                         size,
+                        referenced_ids: Some(ids),
                     },
                 );
                 processed.insert(vpath.clone());
@@ -729,8 +750,12 @@ impl BacklinkEngine {
             if let Ok(body) = self.storage.read(&physical) {
                 self.ingested.fetch_add(1, Ordering::AcqRel);
                 let from = resolver.detect_region(&vpath);
-                let edges = compute_link_edges(&body, &sb.scope, from, resolver, &sb.forward);
+                let (edges, ids) =
+                    compute_link_edges(&body, &sb.scope, from, resolver, &sb.forward);
                 sb.apply_referrer(&referrer, Some(edges));
+                if let Some(meta) = sb.manifest.get_mut(physical.as_path()) {
+                    meta.referenced_ids = Some(ids);
+                }
             }
         }
     }
@@ -775,7 +800,8 @@ impl BacklinkEngine {
                 }
                 if let Ok(body) = self.storage.read(physical) {
                     self.ingested.fetch_add(1, Ordering::AcqRel);
-                    let edges = compute_link_edges(&body, &sb.scope, region, resolver, &sb.forward);
+                    let (edges, ids) =
+                        compute_link_edges(&body, &sb.scope, region, resolver, &sb.forward);
                     sb.apply_referrer(&vpath, Some(edges));
                     sb.manifest.insert(
                         key,
@@ -783,6 +809,7 @@ impl BacklinkEngine {
                             vpath: vpath.clone(),
                             mtime,
                             size,
+                            referenced_ids: Some(ids),
                         },
                     );
                 }
@@ -856,6 +883,8 @@ struct NoteRecord {
     targets: Vec<String>,
     /// Raw link-target basenames (shift-detection keys).
     basenames: Vec<String>,
+    #[serde(default)]
+    referenced_ids: Option<Vec<String>>,
 }
 
 #[cfg(feature = "recall-tantivy")]
@@ -973,6 +1002,7 @@ impl BacklinkEngine {
                             mtime: SystemTime::UNIX_EPOCH
                                 + Duration::new(rec.mtime_secs, rec.mtime_nanos),
                             size: rec.size,
+                            referenced_ids: rec.referenced_ids,
                         },
                     );
                 }
@@ -1017,6 +1047,7 @@ impl BacklinkEngine {
                 size: meta.size,
                 targets: edges.targets.iter().cloned().collect(),
                 basenames: edges.basenames.iter().cloned().collect(),
+                referenced_ids: meta.referenced_ids.clone(),
             });
         }
         let snap = ScopeSnapshot {
@@ -1307,7 +1338,7 @@ mod tests {
         );
         // ...but the dangling basename is still a shift key, so a later
         // membership change recomputes this note.
-        let edges = compute_link_edges(
+        let (edges, _) = compute_link_edges(
             "[[ghost]]",
             "jarvis.tony",
             Region::InsideAgentsFolder,
@@ -2124,6 +2155,71 @@ mod tests {
             walk_files(vault.path()).len(),
             8,
             "the vault holds exactly its fixture notes — no index artifacts"
+        );
+    }
+
+    #[test]
+    fn adding_a_managed_note_does_not_reparse_unrelated_notes() {
+        let vault = fixture_vault();
+        let engine = engine_over(&vault, Duration::from_secs(3600), 256);
+        engine.warm();
+        let before = engine.ingested_count();
+
+        vault
+            .child("Agents/@jarvis.tony/diary/2026-12-20.1111222233334444.md")
+            .write_str("Fresh diary entry.")
+            .unwrap();
+        engine.mark_dirty();
+
+        let _ = engine.backlinks("jarvis.tony", "Agents/@/topics/rust");
+        assert_eq!(
+            engine.ingested_count() - before,
+            1,
+            "adding one managed note must only parse that note, not the entire vault"
+        );
+    }
+
+    #[test]
+    fn renaming_a_managed_note_only_reparses_its_referrers() {
+        let vault = TempDir::new().unwrap();
+        vault
+            .child("Agents/@jarvis.tony/topics/target.fb38eb5891dde5f0.md")
+            .write_str("Target content.")
+            .unwrap();
+        vault
+            .child("Agents/@jarvis.tony/topics/referrer.f6b71d0a9cd8da6d.md")
+            .write_str("See [[target.fb38eb5891dde5f0]].")
+            .unwrap();
+        vault
+            .child("Agents/@jarvis.tony/topics/unrelated.d0d6bec94b803d83.md")
+            .write_str("No links here.")
+            .unwrap();
+        vault
+            .child("Actions/shared.md")
+            .write_str("Personal note outside Agents.")
+            .unwrap();
+
+        let engine = engine_over(&vault, Duration::from_secs(3600), 256);
+        engine.warm();
+        let before = engine.ingested_count();
+
+        std::fs::rename(
+            vault
+                .path()
+                .join("Agents/@jarvis.tony/topics/target.fb38eb5891dde5f0.md"),
+            vault
+                .path()
+                .join("Agents/@jarvis.tony/topics/moved.fb38eb5891dde5f0.md"),
+        )
+        .unwrap();
+        engine.mark_dirty();
+
+        let links = engine.backlinks("jarvis.tony", "Agents/@/topics/moved");
+        assert_eq!(links, vec!["Agents/@/topics/referrer.md"]);
+        assert_eq!(
+            engine.ingested_count() - before,
+            2,
+            "renaming one managed note must only reparse the moved note and its referrer"
         );
     }
 }

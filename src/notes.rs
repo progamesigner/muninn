@@ -98,6 +98,17 @@ impl Catalog {
         (!self.duplicate_ids.contains(id) && !self.duplicate_paths.contains(key)).then_some(key)
     }
 
+    pub fn effective_paths(&self) -> HashMap<String, Utf8PathBuf> {
+        self.ids
+            .iter()
+            .filter(|(id, path)| {
+                !self.duplicate_ids.contains(id.as_str())
+                    && !self.duplicate_paths.contains(path.as_path())
+            })
+            .map(|(id, path)| (id.clone(), path.clone()))
+            .collect()
+    }
+
     pub fn resolve(&mut self, key: &Utf8Path) -> Result<Utf8PathBuf, MuninnError> {
         if self.duplicate_paths.contains(key) {
             return Err(MuninnError::DuplicateVirtualPath);
@@ -122,5 +133,41 @@ impl Catalog {
     pub fn move_to(&mut self, src: &Utf8Path, dest: &Utf8Path) {
         let id = self.paths[src].clone();
         self.paths.insert(dest.to_owned(), id);
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct CatalogDiff {
+    pub added: HashSet<String>,
+    pub changed_or_removed: HashSet<String>,
+}
+
+impl CatalogDiff {
+    pub(crate) fn between(
+        old: &HashMap<String, Utf8PathBuf>,
+        new: &HashMap<String, Utf8PathBuf>,
+    ) -> Self {
+        let mut diff = Self::default();
+        for (id, old_path) in old {
+            if new.get(id) != Some(old_path) {
+                diff.changed_or_removed.insert(id.clone());
+            }
+        }
+        for id in new.keys() {
+            if !old.contains_key(id) {
+                diff.added.insert(id.clone());
+            }
+        }
+        diff
+    }
+
+    pub(crate) fn affects(&self, referenced_ids: Option<&[String]>) -> bool {
+        match referenced_ids {
+            Some(ids) => ids
+                .iter()
+                .any(|id| self.changed_or_removed.contains(id) || self.added.contains(id)),
+            // Persisted entries without recorded IDs rescan only when an existing ID moved or vanished.
+            None => !self.changed_or_removed.is_empty(),
+        }
     }
 }

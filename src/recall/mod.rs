@@ -184,6 +184,8 @@ struct FileMeta {
     clean_path: String,
     mtime: SystemTime,
     size: u64,
+    // None when seeded from a persisted index without reading the body.
+    referenced_ids: Option<Vec<String>>,
 }
 
 /// Which region an index covers.
@@ -247,6 +249,7 @@ struct RegionIndex {
     manifest: BTreeMap<PathBuf, FileMeta>,
     backend: Box<dyn BackendIndex>,
     catalog_revision: Option<[u8; 32]>,
+    catalog_paths: Option<HashMap<String, camino::Utf8PathBuf>>,
     last_reconcile: Option<Instant>,
     /// The watcher generation this index last reconciled at.
     seen_generation: u64,
@@ -729,10 +732,14 @@ impl RecallEngine {
             RecallBackendKind::Tantivy => Box::new(simple::SimpleIndex::default()),
             RecallBackendKind::Off => unreachable!("engine is None when recall is off"),
         };
+        let catalog_revision = uses_catalog(&region)
+            .then(|| backend.revision())
+            .flatten();
         RegionIndex {
             region,
             manifest,
-            catalog_revision: backend.revision(),
+            catalog_revision,
+            catalog_paths: None,
             backend,
             last_reconcile: None,
             seen_generation: 0,
@@ -751,8 +758,12 @@ impl RecallEngine {
         region: &IndexRegion,
         recovered: Vec<RecoveredDoc>,
     ) -> BTreeMap<PathBuf, FileMeta> {
-        let snapshot = self.storage.scan_snapshot();
-        let resolver = snapshot.as_ref().unwrap_or(&self.storage).resolver();
+        let snapshot = uses_catalog(region).then(|| self.storage.scan_snapshot());
+        let resolver = snapshot
+            .as_ref()
+            .and_then(|res| res.as_ref().ok())
+            .unwrap_or(&self.storage)
+            .resolver();
         let scope = match region {
             IndexRegion::Shared | IndexRegion::Channel(..) => "",
             IndexRegion::Scoped(scope) => scope.as_str(),
@@ -771,6 +782,7 @@ impl RecallEngine {
                     clean_path: doc.clean_path,
                     mtime: doc.meta.mtime,
                     size: doc.meta.size,
+                    referenced_ids: None,
                 },
             );
         }
@@ -783,12 +795,6 @@ impl RecallEngine {
             .last_reconcile
             .is_none_or(|t| t.elapsed() >= self.config.freshness)
             || idx.seen_generation < self.generation.load(Ordering::Acquire)
-            || self
-                .storage
-                .scan_snapshot()
-                .ok()
-                .and_then(|s| s.resolver().catalog_revision())
-                != idx.catalog_revision
         {
             self.reconcile(idx);
         }
@@ -800,9 +806,8 @@ impl RecallEngine {
         reconcile_with(idx, &self.storage, &self.ingested);
     }
 
-    /// Simulate a watcher event.
-    #[cfg(test)]
-    fn mark_dirty(&self) {
+    /// Force resident indexes to reconcile on their next query.
+    pub(crate) fn mark_dirty(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -840,19 +845,25 @@ impl RecallEngine {
     }
 }
 
+fn uses_catalog(region: &IndexRegion) -> bool {
+    !matches!(region, IndexRegion::Shared)
+}
+
 /// Index the MCP view of managed notes and the original text of personal notes.
 fn read_for_index(
     idx: &RegionIndex,
     physical: &PhysicalPath,
     storage: &Storage,
-) -> Result<String, MuninnError> {
+) -> Result<(String, Vec<String>), MuninnError> {
     let body = storage.read(physical)?;
     Ok(match &idx.region {
         IndexRegion::Scoped(scope) => {
-            crate::wikilink::strip_links(&body, scope, storage.resolver())
+            crate::wikilink::strip_links_with_ids(&body, scope, storage.resolver())
         }
-        IndexRegion::Channel(..) => crate::wikilink::strip_links(&body, "", storage.resolver()),
-        IndexRegion::Shared => body,
+        IndexRegion::Channel(..) => {
+            crate::wikilink::strip_links_with_ids(&body, "", storage.resolver())
+        }
+        IndexRegion::Shared => (body, Vec::new()),
     })
 }
 
@@ -881,16 +892,33 @@ fn current_files(idx: &RegionIndex, storage: &Storage) -> Vec<(PhysicalPath, Str
 /// counts the bodies actually read, so a restart over a persisted index can be
 /// asserted to read nothing.
 fn reconcile_with(idx: &mut RegionIndex, storage: &Storage, ingested: &AtomicU64) {
-    let snapshot = storage.scan_snapshot();
-    let current = match &snapshot {
-        Ok(s) => current_files(idx, s),
-        Err(_) => Vec::new(),
+    let tracks_catalog = uses_catalog(&idx.region);
+    let snapshot = tracks_catalog.then(|| storage.scan_snapshot());
+    let (current, storage) = match &snapshot {
+        Some(Ok(s)) => (current_files(idx, s), s),
+        Some(Err(_)) => (Vec::new(), storage),
+        None => (current_files(idx, storage), storage),
     };
-    let storage = snapshot.as_ref().unwrap_or(storage);
-    let revision = storage.resolver().catalog_revision();
-    let moved = revision != idx.catalog_revision;
-    idx.catalog_revision = revision;
+    let (revision, new_paths) = if tracks_catalog {
+        (
+            storage.resolver().catalog_revision(),
+            storage.resolver().catalog_paths(),
+        )
+    } else {
+        (None, None)
+    };
+    let revision_changed = tracks_catalog && revision != idx.catalog_revision;
+    let catalog_diff = if revision_changed {
+        idx.catalog_paths
+            .as_ref()
+            .zip(new_paths.as_ref())
+            .map(|(old, new)| crate::notes::CatalogDiff::between(old, new))
+    } else {
+        None
+    };
+    let full_rescan = revision_changed && catalog_diff.is_none();
     let mut seen: BTreeMap<PathBuf, ()> = BTreeMap::new();
+    let mut dirty = false;
 
     for (physical, clean) in &current {
         let key = physical.as_path().to_path_buf();
@@ -900,14 +928,16 @@ fn reconcile_with(idx: &mut RegionIndex, storage: &Storage, ingested: &AtomicU64
             Ok(m) => (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()),
             Err(_) => continue,
         };
-        let unchanged = idx
-            .manifest
-            .get(&key)
-            .is_some_and(|prev| prev.mtime == mtime && prev.size == size);
-        if unchanged && !moved {
+        let prev = idx.manifest.get(&key);
+        let unchanged = prev.is_some_and(|p| p.mtime == mtime && p.size == size);
+        let affected = full_rescan
+            || catalog_diff
+                .as_ref()
+                .is_some_and(|d| d.affects(prev.and_then(|p| p.referenced_ids.as_deref())));
+        if unchanged && !affected {
             continue;
         }
-        if let Ok(body) = read_for_index(idx, physical, storage) {
+        if let Ok((body, ids)) = read_for_index(idx, physical, storage) {
             ingested.fetch_add(1, Ordering::AcqRel);
             idx.backend.upsert(clean, &body, SourceMeta { mtime, size });
             idx.manifest.insert(
@@ -916,8 +946,10 @@ fn reconcile_with(idx: &mut RegionIndex, storage: &Storage, ingested: &AtomicU64
                     clean_path: clean.clone(),
                     mtime,
                     size,
+                    referenced_ids: Some(ids),
                 },
             );
+            dirty = true;
         } else {
             seen.remove(&key);
         }
@@ -937,11 +969,20 @@ fn reconcile_with(idx: &mut RegionIndex, storage: &Storage, ingested: &AtomicU64
                 .any(|(p, c)| c == &meta.clean_path && seen.contains_key(p.as_path()))
         {
             idx.backend.remove(&meta.clean_path);
+            dirty = true;
         }
     }
 
-    idx.backend.set_revision(revision);
-    idx.backend.flush();
+    if tracks_catalog {
+        idx.catalog_revision = revision;
+        if let Some(paths) = new_paths {
+            idx.catalog_paths = Some(paths);
+        }
+        idx.backend.set_revision(revision);
+    }
+    if dirty || revision_changed {
+        idx.backend.flush();
+    }
     idx.last_reconcile = Some(Instant::now());
 }
 
@@ -967,7 +1008,9 @@ fn apply_path_with(
                 .get(&key)
                 .map(|meta| meta.clean_path.clone())
                 .or_else(|| clean_path_for(idx, physical, storage));
-            if let (Some(clean), Ok(body)) = (clean, read_for_index(idx, physical, storage)) {
+            if let (Some(clean), Ok((body, ids))) =
+                (clean, read_for_index(idx, physical, storage))
+            {
                 ingested.fetch_add(1, Ordering::AcqRel);
                 idx.backend
                     .upsert(&clean, &body, SourceMeta { mtime, size });
@@ -977,6 +1020,7 @@ fn apply_path_with(
                         clean_path: clean,
                         mtime,
                         size,
+                        referenced_ids: Some(ids),
                     },
                 );
             }
@@ -1831,9 +1875,12 @@ mod tests {
         for i in 0..5 {
             let vpath = crate::path::VirtualPath::new(&format!("Agents/@/notes/r{i}.md")).unwrap();
             let physical = resolver.resolve("jarvis.tony", &vpath).unwrap();
-            tmp.child(format!("Agents/@jarvis.tony/notes/r{i}.0{i:015x}.md"))
-                .write_str(&format!("rewritten referrer {i} zyzzyva"))
-                .unwrap();
+            std::fs::create_dir_all(physical.as_path().parent().unwrap()).unwrap();
+            std::fs::write(
+                physical.as_path(),
+                format!("rewritten referrer {i} zyzzyva"),
+            )
+            .unwrap();
             touched.merge(engine.upsert_write(
                 "jarvis.tony",
                 Region::InsideAgentsFolder,
@@ -2026,8 +2073,8 @@ mod tests {
         warm.warm();
         assert_eq!(
             warm.ingested_count(),
-            5,
-            "a changed ID map requires rechecking stored links"
+            3,
+            "a changed ID map rechecks managed notes without re-indexing shared notes"
         );
 
         let hits = warm
@@ -2327,6 +2374,122 @@ mod tests {
             hit.snippets
                 .iter()
                 .any(|s| s == "Agents/@/diary/2026-06-10.md")
+        );
+    }
+
+    #[cfg(feature = "recall-tantivy")]
+    #[test]
+    fn adding_a_managed_note_does_not_reindex_unrelated_or_shared_notes() {
+        let vault = persistence_vault();
+        let engine = persisted_engine(vault.path(), None, 256, "<agent>.<user>");
+        engine.warm();
+        let before = engine.ingested_count();
+
+        vault
+            .child("Agents/@jarvis.tony/diary/2026-12-20.1111222233334444.md")
+            .write_str("Fresh diary entry.")
+            .unwrap();
+        engine.mark_dirty();
+
+        let hits = engine
+            .recall("jarvis.tony", BOTH, &query("diary"))
+            .unwrap();
+        assert!(
+            hits.hits
+                .iter()
+                .any(|h| h.path == "Agents/@/diary/2026-12-20.md")
+        );
+        assert_eq!(
+            engine.ingested_count() - before,
+            1,
+            "adding one managed note must only ingest that note, not unrelated or shared notes"
+        );
+    }
+
+    #[cfg(feature = "recall-tantivy")]
+    #[test]
+    fn renaming_a_managed_note_only_reindexes_its_referrers() {
+        let vault = TempDir::new().unwrap();
+        vault
+            .child("Agents/@jarvis.tony/topics/target.fb38eb5891dde5f0.md")
+            .write_str("Target content.")
+            .unwrap();
+        vault
+            .child("Agents/@jarvis.tony/topics/referrer.f6b71d0a9cd8da6d.md")
+            .write_str("See [[target.fb38eb5891dde5f0]].")
+            .unwrap();
+        vault
+            .child("Agents/@jarvis.tony/topics/unrelated.d0d6bec94b803d83.md")
+            .write_str("Completely unrelated note.")
+            .unwrap();
+        vault
+            .child("Actions/shared.md")
+            .write_str("Personal note outside Agents.")
+            .unwrap();
+
+        let engine = persisted_engine(vault.path(), None, 256, "<agent>.<user>");
+        engine.warm();
+        let before = engine.ingested_count();
+
+        std::fs::rename(
+            vault
+                .path()
+                .join("Agents/@jarvis.tony/topics/target.fb38eb5891dde5f0.md"),
+            vault
+                .path()
+                .join("Agents/@jarvis.tony/topics/moved.fb38eb5891dde5f0.md"),
+        )
+        .unwrap();
+        engine.mark_dirty();
+
+        let hits = engine
+            .recall("jarvis.tony", BOTH, &query("moved"))
+            .unwrap();
+        assert!(
+            hits.hits
+                .iter()
+                .any(|h| h.path == "Agents/@/topics/referrer.md"),
+            "referrer must be re-indexed with the moved target path: {:?}",
+            hits.hits
+        );
+        assert_eq!(
+            engine.ingested_count() - before,
+            2,
+            "renaming one managed note must only re-ingest the moved note and its referrer"
+        );
+    }
+
+    #[cfg(feature = "recall-tantivy")]
+    #[test]
+    fn persisted_restart_then_new_managed_note_reindexes_only_the_new_note() {
+        let vault = persistence_vault();
+        let index = TempDir::new().unwrap();
+        {
+            let engine = persisted_engine(vault.path(), Some(index.path()), 256, "<agent>.<user>");
+            engine.warm();
+        }
+        let engine = persisted_engine(vault.path(), Some(index.path()), 256, "<agent>.<user>");
+        engine.warm();
+        assert_eq!(engine.ingested_count(), 0);
+
+        vault
+            .child("Agents/@jarvis.tony/diary/2026-12-20.1111222233334444.md")
+            .write_str("Post-restart diary note.")
+            .unwrap();
+        engine.mark_dirty();
+
+        let hits = engine
+            .recall("jarvis.tony", BOTH, &query("diary"))
+            .unwrap();
+        assert!(
+            hits.hits
+                .iter()
+                .any(|h| h.path == "Agents/@/diary/2026-12-20.md")
+        );
+        assert_eq!(
+            engine.ingested_count(),
+            1,
+            "creating a new managed note after restart must not re-index persisted notes"
         );
     }
 }
