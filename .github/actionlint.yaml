@@ -1,0 +1,9 @@
+# actionlint 1.7.12 predates GitHub's concurrency queue.
+self-hosted-runner:
+  labels:
+  - ubuntu-26.04
+  - ubuntu-26.04-arm
+paths:
+  .github/workflows/ci.yml:
+    ignore:
+    - 'unexpected key "queue" for "concurrency" section'

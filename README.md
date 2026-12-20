@@ -11,7 +11,8 @@ To work on one plan together, configure a [shared channel](docs/configuration.md
 ## Install
 
 Download a [release binary](https://github.com/progamesigner/muninn/releases/latest)
-and put `muninn` on your PATH. From a checkout with Rust 1.95 or newer, run
+for your platform. Rename it to `muninn` (`muninn.exe` on Windows) and put it on
+your PATH. On Linux and macOS, run `chmod +x muninn` first. From a checkout with Rust 1.95 or newer, run
 `cargo install --locked --path .`. You can also [run the container](docs/deployment.md).
 
 **Upgrading a v1.7 vault?** [Migrate the files and permissions](docs/deployment.md#upgrading-from-v170)
