@@ -100,7 +100,7 @@ the change, then update the linked guide if a user would see a difference.
 | [Vault upgrades](deployment.md#upgrading-from-v170) | [Migration](../src/migration.rs) | `migrate` |
 
 For example, run `cargo test --test channels` to check access rules.
-[CI](../.github/workflows/ci.yml) checks both default and optional features.
+[CI](../.github/workflows/checks.yaml) checks both default and optional features.
 
 ```sh
 cargo fmt --all -- --check

@@ -6,13 +6,19 @@ v1.7 layout, [migrate it offline](#upgrading-from-v170) before starting v1.8.
 
 ## Container image
 
-A minimal multi-arch image (`linux/amd64`, `linux/arm64`) is published to the GitHub Container Registry on every tagged release. It is a statically linked binary on `scratch` (no shell or OS userland) running as a non-root user.
+A minimal multi-arch image (`linux/amd64`, `linux/arm64`) is published to the GitHub Container Registry after checks pass on `main`. It is a statically linked binary on `scratch` (no shell or OS userland) running as a non-root user.
 
 ```sh
 docker pull ghcr.io/progamesigner/muninn:latest
 ```
 
-Tags per release: `:<version>` (e.g. `:0.1.0`), the moving `:latest`, and an immutable `:sha-<gitsha>`.
+Pushes to `main` publish only `:sha-<short>` (7 characters). A tag such as
+`v1.8.2` must exactly match `Cargo.toml` and a successful `main` publish for the
+same commit. The release promotes the existing digest after verifying its full
+OCI revision. Stable releases update full, minor, major (except 0), and `latest`
+tags without a `v` prefix; prereleases update only their full version.
+The GitHub release includes six binaries: Linux, macOS, and Windows builds with
+both default and `recall-tantivy` features. Tags do not repeat the checks or image builds.
 
 The published image is built with the [tantivy recall backend](search.md#recall) and defaults `MUNINN_RECALL_BACKEND=tantivy`, so BM25 recall works out of the box; set `MUNINN_RECALL_BACKEND=simple` (or `off`) to opt out. The lightweight `simple` backend is not published as an image — build it from source (`cargo build`) or use a [release binary](../README.md#install).
 

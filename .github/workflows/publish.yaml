@@ -1,105 +1,32 @@
-name: CI
+name: Publish
 
 on:
   push:
     branches:
     - main
-    tags:
-    - 'v*'
-  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  queue: max
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
-    name: fmt + clippy + test
-    runs-on: ubuntu-26.04
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+  checks:
+    uses: ./.github/workflows/checks.yaml
 
-    - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
-      with:
-        toolchain: stable
-        components: rustfmt, clippy
-
-    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-    - name: Format check
-      run: cargo fmt --all -- --check
-
-    - name: Clippy
-      run: cargo clippy --all-targets --all-features -- -D warnings
-
-    - name: Clippy (default features)
-      run: cargo clippy --all-targets -- -D warnings
-
-    - name: Test (all features)
-      run: cargo test --all-features
-
-    - name: Test (default features)
-      run: cargo test
-
-  release-binaries:
-    name: release ${{ matrix.target }}${{ matrix.features && format(' (+{0})', matrix.features) || '' }}
-    if: startsWith(github.ref, 'refs/tags/')
-    needs: check
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        # Ship both the default `simple` backend and the opt-in tantivy recall
-        # variant for every target.
-        features:
-        - ''
-        - recall-tantivy
-        target:
-        - x86_64-unknown-linux-gnu
-        - aarch64-apple-darwin
-        - x86_64-pc-windows-msvc
-        include:
-        - target: x86_64-unknown-linux-gnu
-          os: ubuntu-26.04
-        - target: aarch64-apple-darwin
-          os: macos-latest
-        - target: x86_64-pc-windows-msvc
-          os: windows-latest
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-    - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
-      with:
-        toolchain: stable
-        targets: ${{ matrix.target }}
-
-    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-    - name: Build release binary
-      run: cargo build --release --target ${{ matrix.target }} ${{ matrix.features && format('--features {0}', matrix.features) || '' }}
-
-    - name: Upload artifact
-      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-      with:
-        name: muninn-${{ matrix.target }}${{ matrix.features && format('-{0}', matrix.features) || '' }}
-        path: |
-          target/${{ matrix.target }}/release/muninn
-          target/${{ matrix.target }}/release/muninn.exe
-        if-no-files-found: ignore
-
-  # Each arch builds on its own native runner (no QEMU, no cross linker),
-  # smoke-tests the image it just built, then pushes it by digest only. The
-  # merge job below stitches the digests into one multi-arch tag set, so no tag
-  # moves unless every arch passed its smoke test.
   build-image:
     name: build image linux/${{ matrix.arch }}
-    if: startsWith(github.ref, 'refs/tags/')
-    needs: check
-    runs-on: ${{ matrix.runner }}
+    needs: checks
+    if: github.event_name == 'push' && !github.event.deleted && github.ref == 'refs/heads/main'
     permissions:
       contents: read
       packages: write
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: true
       matrix:
@@ -121,13 +48,11 @@ jobs:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
 
-    # Source the OCI labels that metadata-action does not generate from the
-    # crate manifest, so they stay in sync with Cargo.toml.
-    - name: Read authors and documentation from Cargo.toml
+    - id: crate
+      name: Read version from Cargo.toml
       run: |
         meta=$(cargo metadata --no-deps --format-version 1)
-        echo "IMAGE_AUTHORS=$(echo "$meta" | jq -r '.packages[0].authors | join(", ")')" >> "$GITHUB_ENV"
-        echo "IMAGE_DOCUMENTATION=$(echo "$meta" | jq -r '.packages[0].documentation')" >> "$GITHUB_ENV"
+        echo "version=$(echo "$meta" | jq -r '.packages[0].version')" >> "$GITHUB_OUTPUT"
 
     - name: Compute labels
       id: meta
@@ -135,9 +60,11 @@ jobs:
       with:
         images: ghcr.io/progamesigner/muninn
         labels: |
-          org.opencontainers.image.authors=${{ env.IMAGE_AUTHORS }}
-          org.opencontainers.image.documentation=${{ env.IMAGE_DOCUMENTATION }}
+          org.opencontainers.image.authors=Yang Sheng Han <progamesigner@gmail.com>
+          org.opencontainers.image.description=MCP server for durable agent memory in a scoped Markdown vault
+          org.opencontainers.image.url=https://github.com/${{ github.repository }}
           org.opencontainers.image.vendor=progamesigner
+          org.opencontainers.image.version=${{ steps.crate.outputs.version }}
 
     - name: Build image for smoke test
       uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -196,13 +123,13 @@ jobs:
 
   publish-image:
     name: publish multi-arch image
-    if: startsWith(github.ref, 'refs/tags/')
     needs: build-image
-    runs-on: ubuntu-26.04
     permissions:
       contents: read
       packages: write
+    runs-on: ubuntu-26.04
     steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - name: Download digests
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
@@ -225,19 +152,18 @@ jobs:
       uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
       with:
         images: ghcr.io/progamesigner/muninn
-        tags: |
-          type=semver,pattern={{version}}
-          type=raw,value=latest
-          type=sha,prefix=sha-
+        flavor: latest=false
+        tags: type=sha
 
     - name: Create and push the multi-arch manifest
       working-directory: ${{ runner.temp }}/digests
       run: |
-        # Word splitting is intended: each jq/printf result is a list of args.
-        # shellcheck disable=SC2046
-        docker buildx imagetools create \
-          $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
-          $(printf 'ghcr.io/progamesigner/muninn@sha256:%s ' *)
+        files=(*)
+        test "${#files[@]}" -eq 2
+        sources=()
+        for file in "${files[@]}"; do sources+=("ghcr.io/progamesigner/muninn@sha256:$file"); done
+        image="ghcr.io/progamesigner/muninn:sha-${GITHUB_SHA:0:7}"
+        docker buildx imagetools create --tag "$image" "${sources[@]}"
 
     - name: Inspect the published image
       run: docker buildx imagetools inspect "ghcr.io/progamesigner/muninn:${{ steps.meta.outputs.version }}"
