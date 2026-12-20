@@ -39,13 +39,17 @@ fn check<T>(request: &Request<T>, role: Role) -> Result<(), Status> {
     }
 }
 
-fn config(root: Option<&std::path::Path>) -> Result<Config> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let mut cli = Cli::parse();
+fn parse_cli() -> Result<Cli> {
+    let cli = Cli::parse();
     ensure!(
         cli.command.is_none(),
         "use standalone for migration commands"
     );
+    Ok(cli)
+}
+
+fn config(mut cli: Cli, root: Option<&std::path::Path>) -> Result<Config> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     if let Some(path) = root {
         cli.root_dir = Some(path.to_owned());
     }
@@ -353,7 +357,7 @@ async fn serve(config: Config, node: Node) -> Result<()> {
 }
 
 pub async fn vault() -> Result<()> {
-    let mut config = config(None)?;
+    let mut config = config(parse_cli()?, None)?;
     config.recall.backend = RecallBackendKind::Off;
     config.recall.freshness = Duration::ZERO;
     let journal = Journal::new(config.root_dir.clone())?;
@@ -376,12 +380,15 @@ pub async fn vault() -> Result<()> {
 }
 
 pub async fn search() -> Result<()> {
-    let dir = std::path::PathBuf::from(std::env::var("MUNINN_SEARCH_DIR")?);
+    let cli = parse_cli()?;
+    let dir = std::path::PathBuf::from(
+        std::env::var("MUNINN_SEARCH_DIR").context("set MUNINN_SEARCH_DIR")?,
+    );
     ensure!(dir.is_absolute(), "MUNINN_SEARCH_DIR must be absolute");
     std::fs::create_dir_all(&dir)?;
     let lock = std::fs::File::create(dir.join("publisher.lock"))?;
     lock.try_lock().context("search directory already in use")?;
-    let config = config(Some(&dir))?;
+    let config = config(cli, Some(&dir))?;
     let store = Arc::new(Store::new(dir.join("snapshots"))?);
     let active = Active::default();
     let wake = watch::Sender::new(());

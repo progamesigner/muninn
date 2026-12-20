@@ -13,6 +13,31 @@ use tokio::time::sleep;
 
 const PERSONA: &str = "Agents/@/PERSONA.md";
 
+#[test]
+fn role_info_works_without_runtime_configuration() {
+    for bin in [
+        env!("CARGO_BIN_EXE_muninn"),
+        env!("CARGO_BIN_EXE_muninn-api"),
+        env!("CARGO_BIN_EXE_muninn-vault"),
+        env!("CARGO_BIN_EXE_muninn-search"),
+    ] {
+        for flag in ["--version", "--help"] {
+            let output = std::process::Command::new(bin)
+                .env_remove("MUNINN_SEARCH_DIR")
+                .arg(flag)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{bin} {flag}: {output:?}");
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert!(text.contains(if flag == "--version" {
+                env!("CARGO_PKG_VERSION")
+            } else {
+                "Usage:"
+            }));
+        }
+    }
+}
+
 struct Role {
     command: Command,
     url: String,

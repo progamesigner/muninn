@@ -170,10 +170,11 @@ impl Remote {
 }
 
 pub async fn api() -> Result<()> {
+    let cli = super::parse_cli()?;
     let scratch = tempfile::tempdir()?;
     let root = scratch.path().join("schema");
     std::fs::create_dir(&root)?;
-    let mut config = config(Some(&root))?;
+    let mut config = config(cli, Some(&root))?;
     config.lock_dir = scratch.path().join("locks");
     let mut server = MuninnServer::new(&config)?;
     server.remote = Some(Remote {
