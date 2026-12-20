@@ -732,9 +732,7 @@ impl RecallEngine {
             RecallBackendKind::Tantivy => Box::new(simple::SimpleIndex::default()),
             RecallBackendKind::Off => unreachable!("engine is None when recall is off"),
         };
-        let catalog_revision = uses_catalog(&region)
-            .then(|| backend.revision())
-            .flatten();
+        let catalog_revision = uses_catalog(&region).then(|| backend.revision()).flatten();
         RegionIndex {
             region,
             manifest,
@@ -1008,8 +1006,7 @@ fn apply_path_with(
                 .get(&key)
                 .map(|meta| meta.clean_path.clone())
                 .or_else(|| clean_path_for(idx, physical, storage));
-            if let (Some(clean), Ok((body, ids))) =
-                (clean, read_for_index(idx, physical, storage))
+            if let (Some(clean), Ok((body, ids))) = (clean, read_for_index(idx, physical, storage))
             {
                 ingested.fetch_add(1, Ordering::AcqRel);
                 idx.backend
@@ -2391,9 +2388,7 @@ mod tests {
             .unwrap();
         engine.mark_dirty();
 
-        let hits = engine
-            .recall("jarvis.tony", BOTH, &query("diary"))
-            .unwrap();
+        let hits = engine.recall("jarvis.tony", BOTH, &query("diary")).unwrap();
         assert!(
             hits.hits
                 .iter()
@@ -2442,9 +2437,7 @@ mod tests {
         .unwrap();
         engine.mark_dirty();
 
-        let hits = engine
-            .recall("jarvis.tony", BOTH, &query("moved"))
-            .unwrap();
+        let hits = engine.recall("jarvis.tony", BOTH, &query("moved")).unwrap();
         assert!(
             hits.hits
                 .iter()
@@ -2478,9 +2471,7 @@ mod tests {
             .unwrap();
         engine.mark_dirty();
 
-        let hits = engine
-            .recall("jarvis.tony", BOTH, &query("diary"))
-            .unwrap();
+        let hits = engine.recall("jarvis.tony", BOTH, &query("diary")).unwrap();
         assert!(
             hits.hits
                 .iter()

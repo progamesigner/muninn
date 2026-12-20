@@ -138,9 +138,7 @@ impl PathResolver {
         self.catalog.as_ref().map(|c| c.lock().unwrap().revision)
     }
 
-    pub(crate) fn catalog_paths(
-        &self,
-    ) -> Option<std::collections::HashMap<String, Utf8PathBuf>> {
+    pub(crate) fn catalog_paths(&self) -> Option<std::collections::HashMap<String, Utf8PathBuf>> {
         self.catalog
             .as_ref()
             .map(|c| c.lock().unwrap().effective_paths())
