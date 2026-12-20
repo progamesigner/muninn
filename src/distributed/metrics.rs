@@ -7,6 +7,9 @@ pub(super) static DISCONNECTS: AtomicU64 = AtomicU64::new(0);
 pub(super) static CONFLICTS: AtomicU64 = AtomicU64::new(0);
 pub(super) static RETRIES: AtomicU64 = AtomicU64::new(0);
 pub(super) static PUBLISHER: AtomicU64 = AtomicU64::new(0);
+pub(super) static CHECKPOINT: AtomicU64 = AtomicU64::new(0);
+pub(super) static CHECKPOINT_FAILURES: AtomicU64 = AtomicU64::new(0);
+pub(super) static PENDING: AtomicU64 = AtomicU64::new(0);
 pub(super) static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 pub(super) static SYNCS: AtomicU64 = AtomicU64::new(0);
 pub(super) static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
@@ -24,6 +27,9 @@ pub(crate) async fn scrape() -> impl axum::response::IntoResponse {
         ("revision_conflicts_total", "counter", &CONFLICTS),
         ("subscription_retries_total", "counter", &RETRIES),
         ("search_publisher", "gauge", &PUBLISHER),
+        ("checkpoint_sequence", "gauge", &CHECKPOINT),
+        ("checkpoint_pending", "gauge", &PENDING),
+        ("checkpoint_failures_total", "counter", &CHECKPOINT_FAILURES),
         ("sequence", "gauge", &SEQUENCE),
         ("sync_attempts_total", "counter", &ATTEMPTS),
         ("snapshot_installs_total", "counter", &SYNCS),

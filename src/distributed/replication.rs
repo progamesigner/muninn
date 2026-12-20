@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use super::{
     Active, Config, MuninnServer, Peer, Role, Store, View,
+    checkpoint::Checkpoints,
     journal::Delta,
     snapshot::Manifest,
     wire::{Candidate, ChunkRequest, DocumentRequest, Empty, Leader, Payload},
@@ -22,8 +23,9 @@ struct Replica {
     store: Arc<Store>,
     peer: Peer,
     follower: bool,
-    current: Option<Manifest>,
-    retired: Option<(Manifest, TempDir)>,
+    current: Option<Arc<Manifest>>,
+    checkpoints: Checkpoints,
+    retired: Option<(Arc<Manifest>, TempDir)>,
     wake: tokio::sync::watch::Sender<()>,
     assignment: Option<(Peer, Leader)>,
 }
@@ -33,7 +35,8 @@ pub(super) fn start(
     active: Active,
     store: Arc<Store>,
     wake: tokio::sync::watch::Sender<()>,
-) -> Result<()> {
+    checkpoints: Checkpoints,
+) -> Result<tokio::task::JoinHandle<()>> {
     let indexer = std::env::var("MUNINN_INDEXER_URL").ok();
     let advertised = std::env::var("MUNINN_ADVERTISE_URL").ok();
     ensure!(
@@ -57,16 +60,17 @@ pub(super) fn start(
         peer: upstream.clone(),
         follower,
         current: None,
+        checkpoints,
         retired: None,
         wake,
         assignment: None,
     };
-    tokio::spawn(async move {
+    Ok(tokio::spawn(async move {
+        if let Err(error) = tokio::task::block_in_place(|| replica.recover()) {
+            tracing::warn!(%error, "repairing incomplete local snapshot from upstream");
+        }
         loop {
             let result = async {
-                if replica.current.is_none() {
-                    tokio::task::block_in_place(|| replica.recover())?;
-                }
                 if let Some((url, control)) = &campaign {
                     let result = replica.run_election(control, &upstream, url).await;
                     metrics::PUBLISHER.store(0, Relaxed);
@@ -85,22 +89,15 @@ pub(super) fn start(
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-    });
-    Ok(())
+    }))
 }
 
 impl Replica {
     fn recover(&mut self) -> Result<()> {
-        if let Some(m) = self.store.current()? {
-            match self.stage(Some(&m), None) {
-                Ok(work) => {
-                    let server = self.open(work.path())?;
-                    self.install(m, work, server);
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "repairing incomplete local snapshot from upstream")
-                }
-            }
+        if let Some(m) = self.checkpoints.recover(&self.store)? {
+            let work = self.stage(Some(&m), None)?;
+            let server = self.open(work.path())?;
+            self.install(m, work, server, true);
         }
         Ok(())
     }
@@ -234,7 +231,7 @@ impl Replica {
             if self
                 .current
                 .as_ref()
-                .is_some_and(|old| next.cursor.precedes(&old.cursor) || old == &next)
+                .is_some_and(|old| next.cursor.precedes(&old.cursor) || old.as_ref() == &next)
             {
                 return Ok(());
             }
@@ -247,8 +244,7 @@ impl Replica {
             let work = self.stage(Some(&next), retired)?;
             let server = self.open(work.path())?;
             self.verify()?;
-            self.store.activate(&next)?;
-            self.install(next, work, server);
+            self.install(next, work, server, false);
             return Ok(());
         }
 
@@ -258,11 +254,15 @@ impl Replica {
         });
         let bytes = rt.block_on(client.changes(request))?.into_inner().data;
         let delta: Delta = serde_json::from_slice(&bytes)?;
+        ensure!(
+            !cursor.is_some_and(|old| delta.cursor.precedes(old)),
+            "snapshot rollback"
+        );
         if !delta.reset && cursor == Some(&delta.cursor) {
             return Ok(());
         }
         let retired = self.retired.take();
-        let work = self.stage(self.current.as_ref(), retired)?;
+        let work = self.stage(self.current.as_deref(), retired)?;
         let root = work.path().join("vault");
         if delta.reset
             && let Some(old) = &self.current
@@ -336,22 +336,22 @@ impl Replica {
             fs::create_dir(work.path().join("index"))?;
         }
         let server = self.open(work.path())?;
-        self.verify()?;
         let next = match &self.current {
             Some(prior) if !delta.reset => {
                 self.store
-                    .publish_incremental(work.path(), delta.cursor, prior, &changed)?
+                    .prepare_incremental(work.path(), delta.cursor, prior, &changed)?
             }
-            _ => self.store.publish(work.path(), delta.cursor)?,
+            _ => self.store.prepare(work.path(), delta.cursor)?,
         };
-        self.install(next, work, server);
+        self.verify()?;
+        self.install(next, work, server, false);
         Ok(())
     }
 
     fn stage(
         &self,
         manifest: Option<&Manifest>,
-        retired: Option<(Manifest, TempDir)>,
+        retired: Option<(Arc<Manifest>, TempDir)>,
     ) -> Result<TempDir> {
         let work = tempfile::Builder::new().prefix("view-").tempdir()?;
         if let Some(m) = manifest {
@@ -418,23 +418,34 @@ impl Replica {
         Ok(server)
     }
 
-    fn install(&mut self, manifest: Manifest, work: TempDir, server: MuninnServer) {
+    fn install(
+        &mut self,
+        manifest: Manifest,
+        work: TempDir,
+        server: MuninnServer,
+        recovered: bool,
+    ) {
+        let manifest = Arc::new(manifest);
         let view = Arc::new(View {
             server,
-            cursor: Some(manifest.cursor.clone()),
+            manifest: Some(manifest.clone()),
             _work: Some(work),
         });
         let old = {
             let mut active = self.active.write().unwrap();
+            let old = active.replace(view);
+            self.checkpoints.submit(manifest.clone(), recovered);
             metrics::SEQUENCE.store(manifest.cursor.sequence, Relaxed);
             metrics::SYNCS.fetch_add(1, Relaxed);
-            active.replace(view)
+            old
         };
         self.wake.send_replace(());
         tracing::info!(sequence = manifest.cursor.sequence, "search view ready");
         // Never recycle a directory while an earlier request still holds its view.
         let work = old.and_then(Arc::into_inner).and_then(|view| view._work);
-        self.retired = self.current.replace(manifest).zip(work);
+        let previous = self.current.replace(manifest);
+        self.checkpoints.prune(&self.store, previous.clone());
+        self.retired = previous.zip(work);
     }
 }
 

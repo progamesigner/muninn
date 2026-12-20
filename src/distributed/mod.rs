@@ -1,5 +1,6 @@
 //! One Vault, one publishing Search, and any number of independent readers.
 mod api;
+mod checkpoint;
 mod election;
 mod journal;
 pub(crate) mod metrics;
@@ -98,7 +99,7 @@ impl Peer {
 
 struct View {
     server: MuninnServer,
-    cursor: Option<Cursor>,
+    manifest: Option<Arc<snapshot::Manifest>>,
     _work: Option<tempfile::TempDir>,
 }
 
@@ -273,19 +274,14 @@ impl Cluster for Arc<Node> {
         let node = self.clone();
         blocking(move || {
             let known: Option<Cursor> = serde_json::from_slice(&request.into_inner().data)?;
-            if known.is_some()
-                && node
-                    .active
-                    .read()
-                    .unwrap()
-                    .as_ref()
-                    .is_some_and(|v| v.cursor == known)
-            {
-                return Ok(Payload {
-                    data: b"null".to_vec(),
-                });
-            }
-            let manifest = node.store.as_ref().context("not Search")?.current()?;
+            node.store.as_ref().context("not Search")?;
+            let manifest = node
+                .active
+                .read()
+                .unwrap()
+                .as_ref()
+                .and_then(|view| view.manifest.clone())
+                .filter(|m| Some(&m.cursor) != known.as_ref());
             Ok(Payload {
                 data: serde_json::to_vec(&manifest)?,
             })
@@ -367,7 +363,7 @@ pub async fn vault() -> Result<()> {
     config.recall.freshness = Duration::ZERO;
     let journal = Journal::new(config.root_dir.clone())?;
     let view = View {
-        cursor: None,
+        manifest: None,
         server: MuninnServer::new(&config)?,
         _work: None,
     };
@@ -394,11 +390,19 @@ pub async fn search() -> Result<()> {
     let lock = std::fs::File::create(dir.join("publisher.lock"))?;
     lock.try_lock().context("search directory already in use")?;
     let config = config(cli, Some(&dir))?;
-    let store = Arc::new(Store::new(dir.join("snapshots"))?);
+    let durable = Arc::new(Store::new(dir.join("snapshots"))?);
+    let store = Arc::new(Store::scratch()?);
+    let (checkpoints, worker) = checkpoint::start(store.clone(), durable, lock);
     let active = Active::default();
     let wake = watch::Sender::new(());
-    replication::start(config.clone(), active.clone(), store.clone(), wake.clone())?;
-    serve(
+    let replication = replication::start(
+        config.clone(),
+        active.clone(),
+        store.clone(),
+        wake.clone(),
+        checkpoints,
+    )?;
+    let result = serve(
         config,
         Node {
             active,
@@ -408,5 +412,9 @@ pub async fn search() -> Result<()> {
             journal: None,
         },
     )
-    .await
+    .await;
+    replication.abort();
+    let _ = replication.await;
+    worker.await?;
+    result
 }

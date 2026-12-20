@@ -45,7 +45,7 @@ Only expose API to clients. Configure its usual HTTP host allowlist and bearer o
 
 Give each Search StatefulSet Pod a stable, unique address via a headless Service. Put the exact URLs in a comma-separated `MUNINN_SEARCH_PEERS` on Vault. On each candidate, set `MUNINN_ADVERTISE_URL` to its own URL and `MUNINN_VAULT_URL` to Vault. Leave `MUNINN_INDEXER_URL` unset. For example, two candidates can advertise `https://muninn-search-0.muninn-search.default.svc:8443` and `https://muninn-search-1.muninn-search.default.svc:8443`. Register new candidate addresses before scaling out.
 
-Vault assigns publication to the first connected candidate and promotes the next on disconnect or after ten seconds without a heartbeat. Each candidate sends a heartbeat every two seconds. The publisher and followers check the assignment with Vault before committing snapshots to their private disks. After a Vault restart, candidates register again and reconcile a new journal epoch. Readers continue serving their last complete generation during recovery. Only Search publication fails over. Vault remains the sole writer and election coordinator.
+Vault assigns publication to the first connected candidate and promotes the next on disconnect or after ten seconds without a heartbeat. Each candidate sends a heartbeat every two seconds. The publisher and followers check the assignment with Vault before serving a new view. After a Vault restart, candidates register again and reconcile a new journal epoch. Readers continue serving their last complete generation during recovery. Only Search publication fails over. Vault remains the sole writer and election coordinator.
 
 API reuses one HTTP/2 channel per configured endpoint. Set `MUNINN_SEARCH_URL` to a comma-separated list of reader URLs for round-robin requests and failover on gRPC Unavailable. A single Kubernetes Service address can pin a long-lived connection to one Pod. Search requests have a 30-second total budget. Direct reads allow Vault five seconds before fallback. Writes allow 30 seconds after dispatch.
 
@@ -63,16 +63,19 @@ Run `python3 tests/mtls.py` with OpenSSL and the debug binaries to check certifi
 - If Vault cannot answer a direct read, API tries Search and marks the response as potentially stale. A successful Vault response, including a domain error such as a missing note, takes precedence. Search handles listing, recall, context, prompts and resources. These can lag behind writes. Remove stale readers from service before relying on a sensitive deletion or access change.
 - Vault watches the local tree through notify (inotify on Linux). It tracks the last 10,000 changes in RAM. A new epoch, an expired cursor or an overflow causes a manifest comparison or rescan. A gRPC subscription wakes the publisher on changes. Followers subscribe to the publisher. Each subscription starts with a catch-up check, coalesces events for 40 ms and checks again after 30 minutes of silence. Vault audits the tree every 30 minutes when handling changes. The log tracks final file state. Intermediate edits can coalesce.
 - Search mirrors lowercase `.md` files and the three ignore files. It skips symlinks, `.git`, `.trash` and `.obsidian`. A replica contains raw documents, including files hidden from tool results. Protect every replica as carefully as the Vault. Keep credentials outside the root.
-- Search publishes a versioned manifest and content-addressed chunks on its own disk. Followers fetch missing chunks over gRPC, verify them and switch views after staging. The old view remains usable during transfer. Staging hard-links unchanged documents where possible and replaces edited files atomically. Index files remain private. Each generation still walks local metadata and warms the indexes before switching. Allow room for current and previous chunks on the Search PVC. Mount a writable Pod-local temporary volume at `/tmp` (or set `TMPDIR`) for both active and staging trees. These temporary files can be discarded on Pod replacement. Individual gRPC messages are limited to 128 MiB, including manifests and individual Vault documents.
+- Search switches queries and the snapshot RPC to the same complete view. Followers fetch missing chunks over gRPC, verify them and open the index before switching. Existing queries can finish on the old view. Individual RPC messages, including manifests and individual Vault documents, must fit within 128 MiB.
+- Each Search runs one background writer. It finishes the checkpoint in progress and then saves the newest pending view. If a write fails, it retries after one second. Queries and replication continue while the checkpoint volume is unavailable, provided the temporary volume remains usable.
+- After a crash, Search can initially serve older results than it did before restarting. It opens the last complete checkpoint and catches up from upstream. Without a usable checkpoint it needs upstream to become ready. Startup still needs access to the Search directory and its exclusive lock. Vault write acknowledgements are unchanged.
+- Allow room on the Search PVC for the current and previous checkpoints plus an incoming checkpoint. Mount a writable Pod-local volume at `/tmp` or set `TMPDIR`. Size it for the active and staging trees, temporary chunks for two generations and any older views held by readers or the checkpoint writer. Staging can hard-link unchanged documents. Index files stay private. The temporary volume can be discarded on Pod replacement.
 - A publisher outage pauses new generations. If a local snapshot is corrupt, preserve that directory for diagnosis and restart the affected Search with a fresh private directory and its upstream available. Markdown and Obsidian state require independent backups. Search storage is disposable.
 
 ## Incremental indexing
 
 Search records the managed note IDs each document references, including unresolved links. The next build compares their previous targets with the new catalog. Adding a note updates that note and any referrers whose links now resolve. Renaming or deleting a note updates the affected links. An older index without this information can still open. Its first catalog change triggers a conservative scan to collect the missing references.
 
-The publisher waits for Tantivy writers and merges to finish, then serves the same readers it prepared for publication. Temporary index files under `TMPDIR` are disposable. The snapshot store compares small index files with their previous bytes and reuses unchanged chunks. It syncs new chunks, the chunk directory and the temporary manifest before replacing `CURRENT`. Standalone indexes keep their usual disk sync behavior.
+The publisher waits for Tantivy writers and merges to finish, then serves the same readers it prepared for publication. Temporary index files under `TMPDIR` are disposable. The snapshot store compares small index files with their previous bytes and reuses unchanged chunks. The background writer syncs new chunks, the chunk directory and the temporary manifest before replacing `CURRENT`. Standalone indexes keep their usual disk sync behavior.
 
-Search can reuse one retired document tree once its last reader releases it. This avoids recreating unchanged hard links when the set of paths stays the same. If the paths differ or a reader still holds the previous view, Search starts with a fresh tree. Each replica still checks file metadata and opens the index. Large vaults and slow volume syncs can delay visibility even when only one document needs indexing. Check the `ingested` and `backlinks` counts in the `prepared Search view` log line. They count documents read for indexing in that generation.
+Search can reuse one retired document tree once its last reader releases it. This avoids recreating unchanged hard links when the set of paths stays the same. If the paths differ or a reader still holds the previous view, Search starts with a fresh tree. Each replica still checks file metadata and opens the index. Large vaults and slow temporary storage can delay visibility even when only one document needs indexing. Check the `ingested` and `backlinks` counts in the `prepared Search view` log line. They count documents read for indexing in that generation.
 
 ## Monitor replication
 
@@ -88,6 +91,9 @@ Each role serves Prometheus text at `GET /metrics`. API applies the same authent
 | Search | `muninn_revision_conflicts_total` | Sync attempts that found a newer document revision during transfer. Search keeps the subscription open and requests the updated batch. |
 | Search | `muninn_subscription_retries_total` | Subscription retries, including errors while applying changes |
 | Vault, Search | `muninn_sequence` | Last computed journal sequence on Vault or installed sequence on Search. Compare only within a Vault epoch. |
+| Search | `muninn_checkpoint_sequence` | Sequence of the last successful checkpoint or recovery. Sequences can repeat across Vault epochs. |
+| Search | `muninn_checkpoint_pending` | 1 while the live view awaits a successful checkpoint, including retries. Use this gauge across epoch changes. |
+| Search | `muninn_checkpoint_failures_total` | Failed checkpoint attempts, counted separately from subscription retries |
 | Search | `muninn_snapshot_installs_total` | Complete views installed, including local recovery |
 | Search | `muninn_sync_attempts_total`, `muninn_sync_seconds_total` | Attempts and cumulative time in sync, including failures and checks with no changes |
 | Search | `muninn_last_sync_seconds` | Time from the latest local notification to a successful sync, or the duration of a periodic check. This excludes upstream delay. |
@@ -105,7 +111,14 @@ python3 -B benches/soak.py --bin-dir target/debug --seconds 15 --notes 2883 \
 
 `all_replicas_edit_ms` starts before the API write and ends when each of three APIs pinned to different Search replicas has found the marker. The checks run sequentially and include polling delay. `failover_ms` includes the time to find a new marker after stopping the publisher.
 
-For an optimized build, run `cargo build --release --locked --features distributed --bins` and change `--bin-dir` to `target/release`. On a shared RBD host with this workload, the three API edits took 5.22 to 7.24 seconds to reach all three readers, with a median of 5.40 seconds. After stopping the publisher, the promoted replica found the next marker in 7.18 seconds. All three replicas caught up to the same Vault sequence after rejoin. This short run covers failover and visibility. Use the full soak duration to check stability.
+For an optimized build, run `cargo build --release --locked --features distributed --bins` and change `--bin-dir` to `target/release`. These short runs used the same workload on a shared RBD host. Each run sampled three API edits, three bursts and one publisher failover.
+
+| Checkpoint timing | All replicas, median edit (range) | Median burst | Failover |
+| --- | --- | --- | --- |
+| Before serving the view (`bb585fa`) | 5.40 s (5.22–7.24 s) | 6.23 s | 7.18 s |
+| In the background | 4.07 s (3.56–4.28 s) | 5.03 s | 6.35 s |
+
+All three replicas caught up to the same Vault sequence after rejoin in both runs. These samples measure visibility under this workload. Use the full soak duration to check stability.
 
 ## Measure the effect of a new diary entry
 

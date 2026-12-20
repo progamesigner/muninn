@@ -1,4 +1,4 @@
-//! A private, single-publisher store. Only CURRENT makes staged chunks visible to readers.
+//! Content-addressed chunks. CURRENT identifies the last checkpoint that survived a restart.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
@@ -136,6 +136,7 @@ pub struct Store {
     root: PathBuf,
     chunks: PathBuf,
     synced: std::sync::Mutex<HashSet<String>>,
+    scratch: Option<tempfile::TempDir>,
 }
 
 impl Store {
@@ -150,7 +151,24 @@ impl Store {
             root,
             chunks,
             synced: Default::default(),
+            scratch: None,
         })
+    }
+
+    pub fn scratch() -> Result<Self> {
+        let dir = tempfile::Builder::new()
+            .prefix("search-chunks-")
+            .tempdir()?;
+        let mut store = Self::new(dir.path().to_owned())?;
+        store.scratch = Some(dir);
+        Ok(store)
+    }
+
+    pub fn copy_from(&self, source: &Store, manifest: &Manifest) -> Result<()> {
+        for hash in self.missing(manifest)? {
+            self.put(&hash, &source.fetch(&hash)?)?;
+        }
+        Ok(())
     }
 
     pub fn current(&self) -> Result<Option<Manifest>> {
@@ -206,7 +224,7 @@ impl Store {
     }
 
     /// The caller must quiesce both the mirror and index writers for the duration of publication.
-    pub fn publish(&self, work: &Path, cursor: Cursor) -> Result<Manifest> {
+    pub fn prepare(&self, work: &Path, cursor: Cursor) -> Result<Manifest> {
         let mut manifest = Manifest {
             format: FORMAT,
             cursor,
@@ -222,12 +240,11 @@ impl Store {
         }
         self.pack(work, &mut manifest, None)?;
         manifest.validate()?;
-        self.commit(&manifest, None)?;
         Ok(manifest)
     }
 
     /// Include every added, edited, touched or deleted vault path since the current snapshot.
-    pub fn publish_incremental(
+    pub fn prepare_incremental(
         &self,
         work: &Path,
         cursor: Cursor,
@@ -261,6 +278,25 @@ impl Store {
             }
         }
         manifest.validate()?;
+        Ok(manifest)
+    }
+
+    #[cfg(test)]
+    fn publish(&self, work: &Path, cursor: Cursor) -> Result<Manifest> {
+        let manifest = self.prepare(work, cursor)?;
+        self.activate(&manifest)?;
+        Ok(manifest)
+    }
+
+    #[cfg(test)]
+    fn publish_incremental(
+        &self,
+        work: &Path,
+        cursor: Cursor,
+        prior: &Manifest,
+        changed: &HashSet<String>,
+    ) -> Result<Manifest> {
+        let manifest = self.prepare_incremental(work, cursor, prior, changed)?;
         self.commit(&manifest, Some(prior))?;
         Ok(manifest)
     }
@@ -421,6 +457,18 @@ impl Store {
         if let Some(old) = &previous {
             keep.extend(old.hashes());
         }
+        self.prune(keep)
+    }
+
+    pub fn retain_live<'a>(&self, manifests: impl Iterator<Item = &'a Manifest>) -> Result<()> {
+        ensure!(
+            self.scratch.is_some(),
+            "cannot prune a durable store as scratch"
+        );
+        self.prune(manifests.flat_map(Manifest::hashes).collect())
+    }
+
+    fn prune(&self, keep: BTreeSet<&str>) -> Result<()> {
         for entry in fs::read_dir(&self.chunks)?.flatten() {
             let name = entry.file_name();
             if let Some(hash) = name.to_str()
@@ -559,6 +607,62 @@ mod tests {
         }
         to.activate(snapshot)?;
         Ok(missing.len())
+    }
+
+    #[test]
+    fn stalled_checkpoint_pins_its_chunks_and_skips_superseded_views() -> Result<()> {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_time()
+            .build()?;
+        let _entered = runtime.enter();
+        let root = tempfile::tempdir()?;
+        let work = root.path();
+        fs::create_dir(work.join("vault"))?;
+        fs::create_dir(work.join("index"))?;
+        let live = Arc::new(Store::scratch()?);
+        let durable = Arc::new(Store::new(work.join("snapshots"))?);
+        let (mut checkpoints, worker) = crate::distributed::checkpoint::start(
+            live.clone(),
+            durable.clone(),
+            File::create(work.join("lock"))?,
+        );
+        let prepare = |sequence| -> Result<_> {
+            fs::write(work.join("vault/note.md"), format!("generation {sequence}"))?;
+            Ok(Arc::new(live.prepare(work, cursor(sequence))?))
+        };
+        let stall = durable.synced.lock().unwrap();
+        let first = prepare(1)?;
+        let hash = first.hashes().pop_first().unwrap().to_owned();
+        checkpoints.submit(first.clone(), false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(&first) < 3 {
+            assert!(
+                Instant::now() < deadline,
+                "writer did not pick up first view"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut current = first;
+        for sequence in 2..=5 {
+            let next = prepare(sequence)?;
+            checkpoints.submit(next.clone(), false);
+            checkpoints.prune(&live, Some(current));
+            current = next;
+        }
+        assert!(durable.current()?.is_none());
+        assert_eq!(live.fetch(&hash)?, b"generation 1");
+        assert!(live.missing(&current)?.is_empty());
+        drop(checkpoints);
+        drop(stall);
+        runtime.block_on(worker)?;
+        assert_eq!(durable.current()?.as_ref(), Some(current.as_ref()));
+        // The durable store keeps the last two commits, so no intermediate view was committed.
+        assert_eq!(durable.fetch(&hash)?, b"generation 1");
+        Ok(())
     }
 
     #[test]

@@ -108,6 +108,22 @@ impl Role {
         body["result"].clone()
     }
 
+    async fn metric(&self, http: &Client, name: &str) -> u64 {
+        let body = http
+            .get(format!("{}/metrics", self.url))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        body.lines()
+            .find_map(|l| l.strip_prefix(&format!("muninn_{name} ")))
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
     async fn wait_for_hit(&self, http: &Client, word: &str) {
         let deadline = Instant::now() + Duration::from_secs(90);
         loop {
@@ -180,8 +196,66 @@ async fn follower_serves_during_outages_and_catches_up_after_vault_epoch_change(
     let note = data
         .join("Agents/@jarvis.tony")
         .join(format!("{}.md", common::stem(&data, "PERSONA")));
-    std::fs::write(&note, "cormorant").unwrap();
-    api.wait_for_hit(&http, "cormorant").await;
+    let dirs = [
+        root.join("indexer/snapshots"),
+        root.join("reader/snapshots"),
+    ];
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let first = reader.metric(&http, "sequence").await;
+    for (role, dir) in [&indexer, &reader].into_iter().zip(&dirs) {
+        loop {
+            if role.metric(&http, "checkpoint_pending").await == 0
+                && role.metric(&http, "checkpoint_sequence").await == first
+                && let Ok(bytes) = std::fs::read(dir.join("CURRENT"))
+                && serde_json::from_slice::<Value>(&bytes).unwrap()["cursor"]["sequence"] == first
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "initial checkpoint did not finish"
+            );
+            sleep(Duration::from_millis(100)).await;
+        }
+        std::fs::rename(dir.join("chunks"), dir.join("saved")).unwrap();
+        std::fs::write(
+            dir.join("chunks"),
+            "simulate unavailable checkpoint storage",
+        )
+        .unwrap();
+    }
+    for marker in ["petrel", "cormorant"] {
+        std::fs::write(&note, marker).unwrap();
+        tokio::time::timeout(Duration::from_secs(20), api.wait_for_hit(&http, marker))
+            .await
+            .expect("replication blocked on checkpoint storage");
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let latest = reader.metric(&http, "sequence").await;
+    assert!(latest > first);
+    for role in [&reader, &indexer] {
+        assert_eq!(role.metric(&http, "sequence").await, latest);
+        while role.metric(&http, "checkpoint_failures_total").await == 0 {
+            assert!(Instant::now() < deadline, "checkpoint failure not observed");
+            sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(role.metric(&http, "checkpoint_pending").await, 1);
+        assert_eq!(role.metric(&http, "checkpoint_sequence").await, first);
+        assert_eq!(role.metric(&http, "subscription_retries_total").await, 0);
+    }
+    for dir in &dirs {
+        std::fs::remove_file(dir.join("chunks")).unwrap();
+        std::fs::rename(dir.join("saved"), dir.join("chunks")).unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    for role in [&reader, &indexer] {
+        while role.metric(&http, "checkpoint_pending").await != 0 {
+            assert!(Instant::now() < deadline, "checkpoint retry stalled");
+            sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(role.metric(&http, "checkpoint_sequence").await, latest);
+        assert!(role.metric(&http, "checkpoint_failures_total").await > 0);
+    }
 
     writer.kill().await.unwrap();
     publisher.kill().await.unwrap();
