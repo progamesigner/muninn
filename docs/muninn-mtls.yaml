@@ -1,0 +1,116 @@
+# Optional cert-manager setup for Muninn internal gRPC mTLS in namespace `default`.
+# A self-signed Issuer bootstraps a private CA; that CA issues one certificate per role.
+# Each Secret holds ca.crt, tls.crt and tls.key. Mount the role's Secret and set
+# MUNINN_RPC_TLS_CA, MUNINN_RPC_TLS_CERT and MUNINN_RPC_TLS_KEY to those files.
+# Vault and Search also set MUNINN_RPC_TLS_BIND; API only dials out with its client certificate.
+# Add a dnsName for every Service or Pod name that clients put in their https:// URLs.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: muninn-selfsigned
+  namespace: default
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: muninn-ca
+  namespace: default
+spec:
+  isCA: true
+  commonName: muninn-internal-ca
+  secretName: muninn-ca
+  duration: 87600h
+  renewBefore: 720h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: muninn-selfsigned
+    kind: Issuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: muninn-ca
+  namespace: default
+spec:
+  ca:
+    secretName: muninn-ca
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: muninn-vault
+  namespace: default
+spec:
+  secretName: muninn-vault-tls
+  commonName: muninn-vault.default.svc
+  duration: 2160h
+  renewBefore: 360h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  usages:
+    - digital signature
+    - server auth
+    - client auth
+  dnsNames:
+    - muninn-vault.default.svc
+  issuerRef:
+    name: muninn-ca
+    kind: Issuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: muninn-search
+  namespace: default
+spec:
+  secretName: muninn-search-tls
+  commonName: muninn-search-0.muninn-search.default.svc
+  duration: 2160h
+  renewBefore: 360h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  usages:
+    - digital signature
+    - server auth
+    - client auth
+  dnsNames:
+    - "*.muninn-search.default.svc"
+    - muninn-search.default.svc
+  issuerRef:
+    name: muninn-ca
+    kind: Issuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: muninn-api
+  namespace: default
+spec:
+  secretName: muninn-api-tls
+  commonName: muninn-api.default.svc
+  duration: 2160h
+  renewBefore: 360h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  usages:
+    - digital signature
+    - client auth
+  dnsNames:
+    - muninn-api.default.svc
+  issuerRef:
+    name: muninn-ca
+    kind: Issuer
+    group: cert-manager.io

@@ -1,0 +1,400 @@
+//! One Vault, one publishing Search, and any number of independent readers.
+mod api;
+mod election;
+mod journal;
+mod security;
+use security::Role;
+use tokio::sync::watch;
+mod replication;
+mod snapshot;
+mod wire {
+    tonic::include_proto!("muninn.v1");
+}
+
+use crate::MuninnServer;
+use crate::config::{Cli, Config, Grant, RecallBackendKind, Transport};
+use anyhow::{Context, Result, ensure};
+pub(crate) use api::Remote;
+pub use api::api;
+use axum::{Router, http::StatusCode, routing::get};
+use clap::Parser;
+use journal::{Cursor, Journal};
+use snapshot::Store;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use tonic::{Request, Response, Status, transport::Channel};
+use wire::{
+    cluster_client::ClusterClient,
+    cluster_server::{Cluster, ClusterServer},
+    *,
+};
+
+const MAX_RPC: usize = 128 * 1024 * 1024;
+
+fn check<T>(request: &Request<T>, role: Role) -> Result<(), Status> {
+    if security::authorize(request, &[role]) {
+        Ok(())
+    } else {
+        Err(Status::permission_denied("RPC role denied"))
+    }
+}
+
+fn config(root: Option<&std::path::Path>) -> Result<Config> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut cli = Cli::parse();
+    ensure!(
+        cli.command.is_none(),
+        "use standalone for migration commands"
+    );
+    if let Some(path) = root {
+        cli.root_dir = Some(path.to_owned());
+    }
+    let mut config = Config::from_cli_and_env(&cli)?;
+    config.recall.backend = RecallBackendKind::Tantivy;
+    config.recall.index_dir = None;
+    crate::telemetry::init(&config.log_filter).map_err(anyhow::Error::msg)?;
+    Ok(config)
+}
+
+#[derive(Clone)]
+struct Peer {
+    channel: Channel,
+    token: tonic::metadata::MetadataValue<tonic::metadata::Ascii>,
+}
+
+impl Peer {
+    fn new(url: String, role: Role) -> Result<Self> {
+        let mut secret: tonic::metadata::MetadataValue<_> = security::token(role)?.parse()?;
+        secret.set_sensitive(true);
+        Ok(Self {
+            channel: security::endpoint(url)?
+                .connect_timeout(Duration::from_secs(1))
+                .http2_keep_alive_interval(Duration::from_secs(10))
+                .keep_alive_timeout(Duration::from_secs(5))
+                .keep_alive_while_idle(true)
+                .timeout(Duration::from_secs(120))
+                .connect_lazy(),
+            token: secret,
+        })
+    }
+    fn request<T>(&self, data: T) -> Request<T> {
+        let mut request = Request::new(data);
+        request
+            .metadata_mut()
+            .insert("x-muninn-token", self.token.clone());
+        request
+    }
+    fn client(&self) -> ClusterClient<Channel> {
+        ClusterClient::new(self.channel.clone())
+            .max_decoding_message_size(MAX_RPC)
+            .max_encoding_message_size(MAX_RPC)
+    }
+}
+
+struct View {
+    server: MuninnServer,
+    cursor: Option<Cursor>,
+    _work: Option<tempfile::TempDir>,
+}
+
+type Active = Arc<RwLock<Option<Arc<View>>>>;
+
+struct Node {
+    wake: watch::Sender<()>,
+    election: Option<Arc<election::Election>>,
+    active: Active,
+    journal: Option<Journal>,
+    store: Option<Arc<Store>>,
+}
+
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<Response<T>, Status> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|_| Status::internal("worker stopped"))?
+        .map(Response::new)
+        .map_err(|error| {
+            tracing::warn!(%error, "internal request failed");
+            Status::internal("internal request failed")
+        })
+}
+
+#[tonic::async_trait]
+impl Cluster for Arc<Node> {
+    async fn probe(&self, request: Request<Empty>) -> Result<Response<Empty>, Status> {
+        check(&request, Role::Api)?;
+        self.journal
+            .as_ref()
+            .ok_or_else(|| Status::failed_precondition("not Vault"))?;
+        Ok(Response::new(Empty {}))
+    }
+    type SubscribeStream =
+        std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<Empty, Status>> + Send>>;
+    async fn subscribe(
+        &self,
+        request: Request<Empty>,
+    ) -> Result<Response<Self::SubscribeStream>, Status> {
+        use tokio_stream::{StreamExt, wrappers::WatchStream};
+        check(&request, Role::Search)?;
+        // The initial wake closes the race between subscribing and requesting the first delta.
+        let stream = WatchStream::new(self.wake.subscribe()).map(|_| Ok(Empty {}));
+        Ok(Response::new(Box::pin(stream)))
+    }
+    type CampaignStream = election::Events;
+    async fn campaign(
+        &self,
+        request: Request<tonic::Streaming<Candidate>>,
+    ) -> Result<Response<Self::CampaignStream>, Status> {
+        check(&request, Role::Search)?;
+        let election = self
+            .election
+            .clone()
+            .ok_or_else(|| Status::failed_precondition("not Vault"))?;
+        Ok(Response::new(
+            election.campaign(request.into_inner()).await?,
+        ))
+    }
+    async fn verify(&self, request: Request<Leader>) -> Result<Response<Empty>, Status> {
+        check(&request, Role::Search)?;
+        if !self
+            .election
+            .as_ref()
+            .is_some_and(|e| e.valid(request.get_ref()))
+        {
+            return Err(Status::failed_precondition("expired leader"));
+        }
+        Ok(Response::new(Empty {}))
+    }
+
+    async fn execute(&self, request: Request<Call>) -> Result<Response<Reply>, Status> {
+        check(&request, Role::Api)?;
+        let call = request.into_inner();
+        let view = self
+            .active
+            .read()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| Status::unavailable("warming"))?;
+        let vault = self.journal.is_some();
+        blocking(move || {
+            let grant: Grant = serde_json::from_slice(&call.grant)?;
+            let tools = &view.server.toolbox;
+            let result = match call.tool.as_str() {
+                "layout" | "context" | "bootstrap" if !vault => {
+                    let scope = serde_json::from_slice(&call.arguments)?;
+                    if call.tool == "layout" {
+                        serde_json::to_vec(&tools.render_layout(&scope, &grant)?)?
+                    } else {
+                        use crate::session_context::RenderKind;
+                        let kind = if call.tool == "bootstrap" {
+                            RenderKind::Bootstrap
+                        } else {
+                            RenderKind::Context
+                        };
+                        serde_json::to_vec(&tools.render_session_context(&scope, &grant, kind)?)?
+                    }
+                }
+                name => {
+                    let route = api::route(name).context("unknown tool")?;
+                    ensure!(vault || route != api::Route::Write, "read-only node");
+                    let args = serde_json::from_slice(&call.arguments)?;
+                    let result = tools
+                        .call(name, &args, &grant)
+                        .context("unsupported tool")?
+                        .unwrap_or_else(|e| e.into_tool_result());
+                    serde_json::to_vec(&result)?
+                }
+            };
+            Ok(Reply { result })
+        })
+        .await
+    }
+
+    async fn changes(&self, request: Request<Payload>) -> Result<Response<Payload>, Status> {
+        check(&request, Role::Search)?;
+        let node = self.clone();
+        blocking(move || {
+            let after: Option<Cursor> = serde_json::from_slice(&request.into_inner().data)?;
+            let delta = node.journal.as_ref().context("not Vault")?.changes(after)?;
+            Ok(Payload {
+                data: serde_json::to_vec(&delta)?,
+            })
+        })
+        .await
+    }
+    async fn documents(&self, request: Request<DocumentBatch>) -> Result<Response<Bodies>, Status> {
+        check(&request, Role::Search)?;
+        let node = self.clone();
+        blocking(move || {
+            let journal = node.journal.as_ref().context("not Vault")?;
+            let mut bodies = Vec::new();
+            let mut total = 0;
+            for doc in request.into_inner().documents.into_iter().take(128) {
+                let data = journal.fetch(&doc.path, &doc.revision)?;
+                total += data.len();
+                if total > 2 * 1024 * 1024 && !bodies.is_empty() {
+                    break;
+                }
+                bodies.push(data);
+            }
+            Ok(Bodies { bodies })
+        })
+        .await
+    }
+
+    async fn document(
+        &self,
+        request: Request<DocumentRequest>,
+    ) -> Result<Response<Payload>, Status> {
+        check(&request, Role::Search)?;
+        let node = self.clone();
+        blocking(move || {
+            let doc = request.into_inner();
+            let data = node
+                .journal
+                .as_ref()
+                .context("not Vault")?
+                .fetch(&doc.path, &doc.revision)?;
+            Ok(Payload { data })
+        })
+        .await
+    }
+    async fn snapshot(&self, request: Request<Payload>) -> Result<Response<Payload>, Status> {
+        check(&request, Role::Search)?;
+        let node = self.clone();
+        blocking(move || {
+            let known: Option<Cursor> = serde_json::from_slice(&request.into_inner().data)?;
+            if known.is_some()
+                && node
+                    .active
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|v| v.cursor == known)
+            {
+                return Ok(Payload {
+                    data: b"null".to_vec(),
+                });
+            }
+            let manifest = node.store.as_ref().context("not Search")?.current()?;
+            Ok(Payload {
+                data: serde_json::to_vec(&manifest)?,
+            })
+        })
+        .await
+    }
+    async fn chunk(&self, request: Request<ChunkRequest>) -> Result<Response<Payload>, Status> {
+        check(&request, Role::Search)?;
+        let node = self.clone();
+        blocking(move || {
+            let data = node
+                .store
+                .as_ref()
+                .context("not Search")?
+                .fetch(&request.into_inner().hash)?;
+            Ok(Payload { data })
+        })
+        .await
+    }
+}
+
+async fn serve(config: Config, node: Node) -> Result<()> {
+    let Transport::Http { bind, .. } = config.transport else {
+        anyhow::bail!("internal roles require HTTP")
+    };
+    security::token(Role::Search)?;
+    let tls = security::server_tls()?;
+    ensure!(
+        tls.is_some() || std::env::var_os("MUNINN_RPC_TLS_CA").is_none(),
+        "set MUNINN_RPC_TLS_BIND when using certificates"
+    );
+    let active = node.active.clone();
+    let service = ClusterServer::new(Arc::new(node))
+        .max_decoding_message_size(MAX_RPC)
+        .max_encoding_message_size(MAX_RPC);
+    let probes = Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .route(
+            "/readyz",
+            get(move || async move {
+                if active.read().unwrap().is_some() {
+                    StatusCode::OK
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            }),
+        );
+    use axum::serve::ListenerExt;
+    let listener = tokio::net::TcpListener::bind(bind).await?.tap_io(|socket| {
+        // Send small HTTP/2 frames without waiting for a delayed ACK.
+        if let Err(error) = socket.set_nodelay(true) {
+            tracing::warn!(%error, "could not enable TCP_NODELAY");
+        }
+    });
+    if let Some((address, tls)) = tls {
+        let mut server = tonic::transport::Server::builder().tls_config(tls)?;
+        let grpc = server
+            .add_service(service)
+            .serve_with_shutdown(address, crate::transport::shutdown_signal());
+        tokio::select! {
+            result=grpc=>result?,
+            result=axum::serve(listener,probes).with_graceful_shutdown(crate::transport::shutdown_signal())=>result?,
+        }
+        return Ok(());
+    }
+    let app = tonic::service::Routes::new(service)
+        .into_axum_router()
+        .merge(probes);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(crate::transport::shutdown_signal())
+        .await?;
+    Ok(())
+}
+
+pub async fn vault() -> Result<()> {
+    let mut config = config(None)?;
+    config.recall.backend = RecallBackendKind::Off;
+    config.recall.freshness = Duration::ZERO;
+    let journal = Journal::new(config.root_dir.clone())?;
+    let view = View {
+        cursor: None,
+        server: MuninnServer::new(&config)?,
+        _work: None,
+    };
+    serve(
+        config,
+        Node {
+            active: Arc::new(RwLock::new(Some(Arc::new(view)))),
+            wake: journal.wake.clone(),
+            election: Some(election::Election::new(journal.epoch())),
+            journal: Some(journal),
+            store: None,
+        },
+    )
+    .await
+}
+
+pub async fn search() -> Result<()> {
+    let dir = std::path::PathBuf::from(std::env::var("MUNINN_SEARCH_DIR")?);
+    ensure!(dir.is_absolute(), "MUNINN_SEARCH_DIR must be absolute");
+    std::fs::create_dir_all(&dir)?;
+    let lock = std::fs::File::create(dir.join("publisher.lock"))?;
+    lock.try_lock().context("search directory already in use")?;
+    let config = config(Some(&dir))?;
+    let store = Arc::new(Store::new(dir.join("snapshots"))?);
+    let active = Active::default();
+    let wake = watch::Sender::new(());
+    replication::start(config.clone(), active.clone(), store.clone(), wake.clone())?;
+    serve(
+        config,
+        Node {
+            active,
+            wake,
+            election: None,
+            store: Some(store),
+            journal: None,
+        },
+    )
+    .await
+}

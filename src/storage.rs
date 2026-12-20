@@ -195,6 +195,13 @@ impl Storage {
     }
 
     pub(crate) fn snapshot(&mut self, read: bool) -> Result<std::fs::File, MuninnError> {
+        #[cfg(feature = "distributed")]
+        if !read && self.resolver.is_read_view() {
+            return Err(MuninnError::Io {
+                kind: std::io::ErrorKind::ReadOnlyFilesystem,
+                context: "writing a search snapshot",
+            });
+        }
         let lock = self.locks.catalog_lock(read)?;
         self.resolver.snapshot()?;
         Ok(lock)
@@ -974,6 +981,57 @@ mod tests {
 
     fn vp(s: &str) -> VirtualPath {
         VirtualPath::new(s).unwrap()
+    }
+
+    #[cfg(feature = "distributed")]
+    #[test]
+    fn generation_reuses_catalog_while_live_storage_refreshes() {
+        let tmp = TempDir::new().unwrap();
+        let mut live = storage(&tmp, "Agents", "", true, false);
+        let existing = tmp.child("Agents/@s/old.1111111111111111.md");
+        existing.write_str("old").unwrap();
+        let mut generation = live.clone();
+        generation.resolver = generation.resolver.into_read_view().unwrap();
+        let revision = generation.resolver.catalog_revision().unwrap();
+        tmp.child("Agents/@s/new.0123456789abcdef.md")
+            .write_str("new")
+            .unwrap();
+
+        drop(generation.snapshot(true).unwrap());
+        let scan = generation.scan_snapshot().unwrap();
+        assert_eq!(generation.resolver.catalog_revision(), Some(revision));
+        assert_eq!(scan.resolver.catalog_revision(), Some(revision));
+        drop(live.snapshot(true).unwrap());
+        assert_ne!(live.resolver.catalog_revision(), Some(revision));
+        assert_eq!(
+            live.resolver.link_path("s", "0123456789abcdef").as_deref(),
+            Some("Agents/@/new.md")
+        );
+        assert!(generation.snapshot(false).is_err());
+        assert_eq!(
+            scan.resolver
+                .resolve("s", &vp("Agents/@/old.md"))
+                .unwrap()
+                .as_path(),
+            existing.path().canonicalize().unwrap()
+        );
+    }
+
+    #[cfg(feature = "distributed")]
+    #[test]
+    fn missing_reads_do_not_reserve_note_ids() {
+        let tmp = TempDir::new().unwrap();
+        let mut scan = storage(&tmp, "Agents", "", true, false);
+        scan.resolver = scan.resolver.into_read_view().unwrap();
+        for i in 0..64 {
+            let path = scan
+                .resolver
+                .resolve("s", &vp(&format!("Agents/@/{i}.md")))
+                .unwrap();
+            let (_, id) =
+                crate::notes::split(path.as_path().file_name().unwrap().to_str().unwrap()).unwrap();
+            assert_eq!(scan.resolver.link_path("s", id), None);
+        }
     }
 
     #[test]

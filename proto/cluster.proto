@@ -1,0 +1,30 @@
+syntax = "proto3";
+package muninn.v1;
+
+service Cluster {
+  rpc Probe(Empty) returns (Empty);
+  rpc Subscribe(Empty) returns (stream Empty);
+  rpc Campaign(stream Candidate) returns (stream Leader);
+  rpc Verify(Leader) returns (Empty);
+  rpc Execute(Call) returns (Reply);
+  rpc Changes(Payload) returns (Payload);
+  rpc Documents(DocumentBatch) returns (Bodies);
+  rpc Document(DocumentRequest) returns (Payload);
+  rpc Snapshot(Payload) returns (Payload);
+  rpc Chunk(ChunkRequest) returns (Payload);
+}
+message Payload { bytes data = 1; }
+message DocumentRequest { string path = 1; string revision = 2; }
+message ChunkRequest { string hash = 1; }
+message Call {
+  string tool = 1;
+  bytes arguments = 2;
+  bytes grant = 3;
+}
+message Reply { bytes result = 1; }
+
+message Empty {}
+message Candidate { string url = 1; }
+message Leader { string url = 1; string term = 2; string epoch = 3; }
+message DocumentBatch { repeated DocumentRequest documents = 1; }
+message Bodies { repeated bytes bodies = 1; }

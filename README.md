@@ -87,6 +87,7 @@ can also launch Muninn itself over stdio.
 | Set paths, scope keys, policies and channel access | [Configuration](docs/configuration.md) |
 | Restrict which users a client can act as | [Security and trust](docs/security.md) |
 | Deploy, share locks or migrate a vault | [Deployment and upgrades](docs/deployment.md) |
+| Scale API and Search independently of Vault | [Distributed roles](docs/distributed.md) |
 | Trace a request or change the implementation | [Architecture, trade-offs and tests](docs/architecture.md) |
 
 For agents, call `tools/list` to discover the active scope keys and argument

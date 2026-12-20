@@ -127,6 +127,7 @@ Root core files support `read_memory_note`, `write_memory_note`, `edit_memory_no
 
 /// The rendered session-context plus the foundational files that were absent.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "distributed", derive(serde::Serialize, serde::Deserialize))]
 pub struct SessionContext {
     pub rendered: String,
     pub missing: Vec<String>,
