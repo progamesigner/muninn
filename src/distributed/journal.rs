@@ -183,6 +183,14 @@ impl Journal {
     }
 
     pub fn changes(&self, after: Option<Cursor>) -> Result<Delta> {
+        Ok(self.refreshed()?.delta(after))
+    }
+
+    pub fn head(&self) -> Result<Cursor> {
+        Ok(self.refreshed()?.cursor.clone())
+    }
+
+    fn refreshed(&self) -> Result<std::sync::MutexGuard<'_, State>> {
         let mut state = self.state.lock().unwrap();
         let pending = std::mem::take(&mut *self.pending.lock().unwrap());
         let scan = pending.rescan
@@ -208,7 +216,7 @@ impl Journal {
             state.last_scan = Some(Instant::now());
         }
         super::metrics::SEQUENCE.store(state.cursor.sequence, std::sync::atomic::Ordering::Relaxed);
-        Ok(state.delta(after))
+        Ok(state)
     }
 
     fn refresh(&self, state: &mut State, path: &Path) -> Result<()> {

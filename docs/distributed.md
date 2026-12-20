@@ -22,7 +22,7 @@ MUNINN_HTTP_BIND=127.0.0.1:8100 MUNINN_SEARCH_URL=http://127.0.0.1:8103 \
   MUNINN_VAULT_URL=http://127.0.0.1:8101 target/debug/muninn-api
 ```
 
-Connect the MCP client to `http://127.0.0.1:8100/mcp`. Each process exposes HTTP `/healthz` and `/readyz`. Search becomes ready after opening a complete local view. Vault starts its watcher before serving requests and builds the first manifest on demand. API readiness reports whether it can accept requests. It stays ready when either backend is offline.
+Connect the MCP client to `http://127.0.0.1:8100/mcp`. Each process exposes HTTP `/healthz` and `/readyz`. Search becomes ready after opening a complete view that reaches its startup target. Vault starts its watcher before serving requests and builds the first manifest on demand. API readiness reports whether it can accept requests. It stays ready when either backend is offline.
 
 Run `cargo test --locked --features distributed --test distributed` to exercise the four processes, external edits, fallback reads, failed writes and restart recovery.
 
@@ -37,9 +37,17 @@ Each release build produces a binary and a GHCR image under `ghcr.io/progamesign
 | `muninn-search` publisher | One fixed instance | Set `MUNINN_VAULT_URL`. Give it a private, persistent `MUNINN_SEARCH_DIR`. |
 | `muninn-search` followers | One or more replicas | Set `MUNINN_INDEXER_URL` to the publisher alone. Give each replica a separate search directory. |
 
-Use a dedicated RBD volume per persistent instance. Keep the publisher behind a separate Service from the read pool. The presence of `MUNINN_INDEXER_URL` selects follower mode. These examples use a fixed publisher. For automatic failover use the settings below. Keep at least one ready reader available across rollouts. A follower with an empty disk needs a running publisher to start. A reader with a valid saved generation can restart without either upstream.
+Use a dedicated RBD volume per persistent instance. Keep the publisher behind a separate Service from the read pool. The presence of `MUNINN_INDEXER_URL` selects follower mode. These examples use a fixed publisher. For automatic failover use the settings below. Keep at least one ready reader available across rollouts. Upgrade Vault first so that it can answer the new Search-only `Head` RPC. In fixed mode, upgrade the publisher before its followers. A fixed follower asks the publisher to relay its startup check to Vault.
 
 Only expose API to clients. Configure its usual HTTP host allowlist and bearer or token grants. Use matching versions, channel definitions, scheme, policy, timezone and visibility settings across the roles. Mount custom external templates at the same paths on Search replicas.
+
+## Startup and peer recovery
+
+Vault processes pending file events and reports its journal epoch and sequence. Search takes that sequence as a fixed minimum for its first query. Later edits do not move the target. If Vault restarts while Search is warming, Search obtains a new target for the new epoch. Until the target is met, `/healthz` stays available, `/readyz` returns 503 and query RPCs return `Unavailable`. Election and replication can proceed during warmup. The first StatefulSet Pod can start with Vault alone.
+
+With automatic election, Vault lists connected candidates whose addresses it has approved. On startup or promotion, a Search with an outdated or missing checkpoint probes the other candidates in parallel. It tries the newest available view in the current epoch first, fetches missing chunks and verifies their digests. If a peer is unavailable or its view changes during transfer, Search can try another peer or resume normal replication. A publisher can use a snapshot below the startup target as a private base for Vault changes. A follower waits for a view that meets the target.
+
+Keep at least one ready replica online during maintenance. Existing replicas can serve their last view during a Vault outage. A restarting replica needs Vault to confirm its target even if its local checkpoint is intact. The startup check does not guarantee read-after-write consistency across replicas once they are serving traffic.
 
 ## Automatic Search failover
 
@@ -65,7 +73,7 @@ Run `python3 tests/mtls.py` with OpenSSL and the debug binaries to check certifi
 - Search mirrors lowercase `.md` files and the three ignore files. It skips symlinks, `.git`, `.trash` and `.obsidian`. A replica contains raw documents, including files hidden from tool results. Protect every replica as carefully as the Vault. Keep credentials outside the root.
 - Search switches queries and the snapshot RPC to the same complete view. Followers fetch missing chunks over gRPC, verify them and open the index before switching. Existing queries can finish on the old view. Individual RPC messages, including manifests and individual Vault documents, must fit within 128 MiB.
 - Each Search runs one background writer. It finishes the checkpoint in progress and then saves the newest pending view. If a write fails, it retries after one second. Queries and replication continue while the checkpoint volume is unavailable, provided the temporary volume remains usable.
-- After a crash, Search can initially serve older results than it did before restarting. It opens the last complete checkpoint and catches up from upstream. Without a usable checkpoint it needs upstream to become ready. Startup still needs access to the Search directory and its exclusive lock. Vault write acknowledgements are unchanged.
+- A restart can discard uncheckpointed Search data. Search recovers from its last complete checkpoint, a peer or Vault before accepting queries. Startup still needs access to the Search directory and its exclusive lock. Vault write acknowledgements are unchanged.
 - Allow room on the Search PVC for the current and previous checkpoints plus an incoming checkpoint. Mount a writable Pod-local volume at `/tmp` or set `TMPDIR`. Size it for the active and staging trees, temporary chunks for two generations and any older views held by readers or the checkpoint writer. Staging can hard-link unchanged documents. Index files stay private. The temporary volume can be discarded on Pod replacement.
 - A publisher outage pauses new generations. If a local snapshot is corrupt, preserve that directory for diagnosis and restart the affected Search with a fresh private directory and its upstream available. Markdown and Obsidian state require independent backups. Search storage is disposable.
 
@@ -91,6 +99,7 @@ Each role serves Prometheus text at `GET /metrics`. API applies the same authent
 | Search | `muninn_revision_conflicts_total` | Sync attempts that found a newer document revision during transfer. Search keeps the subscription open and requests the updated batch. |
 | Search | `muninn_subscription_retries_total` | Subscription retries, including errors while applying changes |
 | Vault, Search | `muninn_sequence` | Last computed journal sequence on Vault or installed sequence on Search. Compare only within a Vault epoch. |
+| Search | `muninn_peer_recoveries_total` | Peer snapshots accepted on startup or promotion, including private bases for catch-up |
 | Search | `muninn_checkpoint_sequence` | Sequence of the last successful checkpoint or recovery. Sequences can repeat across Vault epochs. |
 | Search | `muninn_checkpoint_pending` | 1 while the live view awaits a successful checkpoint, including retries. Use this gauge across epoch changes. |
 | Search | `muninn_checkpoint_failures_total` | Failed checkpoint attempts, counted separately from subscription retries |

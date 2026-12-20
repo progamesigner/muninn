@@ -35,6 +35,15 @@ impl Election {
         })
     }
 
+    pub fn peers(&self) -> Vec<String> {
+        self.members
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|m| m.url.clone())
+            .collect()
+    }
+
     pub fn valid(&self, leader: &Leader) -> bool {
         !leader.term.is_empty() && *self.current.borrow() == *leader
     }

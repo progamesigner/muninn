@@ -106,6 +106,7 @@ struct View {
 type Active = Arc<RwLock<Option<Arc<View>>>>;
 
 struct Node {
+    authority: Option<Peer>,
     wake: watch::Sender<()>,
     election: Option<Arc<election::Election>>,
     active: Active,
@@ -216,6 +217,44 @@ impl Cluster for Arc<Node> {
                 }
             };
             Ok(Reply { result })
+        })
+        .await
+    }
+
+    async fn head(&self, request: Request<HeadRequest>) -> Result<Response<HeadReply>, Status> {
+        check(&request, Role::Search)?;
+        if request.get_ref().local {
+            let active = self.active.read().unwrap();
+            let manifest = active
+                .as_ref()
+                .and_then(|v| v.manifest.as_ref())
+                .ok_or_else(|| Status::unavailable("no local view"))?;
+            return Ok(Response::new(HeadReply {
+                epoch: manifest.cursor.epoch.clone(),
+                sequence: manifest.cursor.sequence,
+                peers: Vec::new(),
+            }));
+        }
+        // Fixed followers only know their publisher. Limit forwarding to a single hop.
+        if !request.get_ref().vault_only
+            && let Some(vault) = &self.authority
+        {
+            return vault
+                .client()
+                .head(vault.request(HeadRequest {
+                    vault_only: true,
+                    local: false,
+                }))
+                .await;
+        }
+        let node = self.clone();
+        blocking(move || {
+            let cursor = node.journal.as_ref().context("not Vault")?.head()?;
+            Ok(HeadReply {
+                epoch: cursor.epoch,
+                sequence: cursor.sequence,
+                peers: node.election.as_ref().context("not Vault")?.peers(),
+            })
         })
         .await
     }
@@ -370,6 +409,7 @@ pub async fn vault() -> Result<()> {
     serve(
         config,
         Node {
+            authority: None,
             active: Arc::new(RwLock::new(Some(Arc::new(view)))),
             wake: journal.wake.clone(),
             election: Some(election::Election::new(journal.epoch())),
@@ -405,6 +445,13 @@ pub async fn search() -> Result<()> {
     let result = serve(
         config,
         Node {
+            authority: if std::env::var_os("MUNINN_INDEXER_URL").is_none()
+                && std::env::var_os("MUNINN_ADVERTISE_URL").is_none()
+            {
+                Some(Peer::new(std::env::var("MUNINN_VAULT_URL")?, Role::Search)?)
+            } else {
+                None
+            },
             active,
             wake,
             election: None,

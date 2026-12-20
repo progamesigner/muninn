@@ -7,6 +7,7 @@ service Cluster {
   rpc Campaign(stream Candidate) returns (stream Leader);
   rpc Verify(Leader) returns (Empty);
   rpc Execute(Call) returns (Reply);
+  rpc Head(HeadRequest) returns (HeadReply);
   rpc Changes(Payload) returns (Payload);
   rpc Documents(DocumentBatch) returns (Bodies);
   rpc Document(DocumentRequest) returns (Payload);
@@ -28,3 +29,5 @@ message Candidate { string url = 1; }
 message Leader { string url = 1; string term = 2; string epoch = 3; }
 message DocumentBatch { repeated DocumentRequest documents = 1; }
 message Bodies { repeated bytes bodies = 1; }
+message HeadRequest { bool local = 1; bool vault_only = 2; }
+message HeadReply { string epoch = 1; uint64 sequence = 2; repeated string peers = 3; }

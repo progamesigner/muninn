@@ -9,9 +9,11 @@ use std::time::{Duration, Instant, SystemTime};
 use super::{
     Active, Config, MuninnServer, Peer, Role, Store, View,
     checkpoint::Checkpoints,
-    journal::Delta,
+    journal::{Cursor, Delta},
     snapshot::Manifest,
-    wire::{Candidate, ChunkRequest, DocumentRequest, Empty, Leader, Payload},
+    wire::{
+        Candidate, ChunkRequest, DocumentRequest, Empty, HeadReply, HeadRequest, Leader, Payload,
+    },
 };
 use anyhow::{Context, Result, ensure};
 use tempfile::TempDir;
@@ -24,6 +26,9 @@ struct Replica {
     peer: Peer,
     follower: bool,
     current: Option<Arc<Manifest>>,
+    target: Option<Cursor>,
+    advertised: Option<String>,
+    promoted: bool,
     checkpoints: Checkpoints,
     retired: Option<(Arc<Manifest>, TempDir)>,
     wake: tokio::sync::watch::Sender<()>,
@@ -50,6 +55,7 @@ pub(super) fn start(
     };
     // A transport failure while copying snapshots must not tear down the election stream.
     let campaign = advertised
+        .clone()
         .map(|name| Peer::new(url.clone(), Role::Search).map(|peer| (name, peer)))
         .transpose()?;
     let upstream = Peer::new(url, Role::Search)?;
@@ -60,6 +66,9 @@ pub(super) fn start(
         peer: upstream.clone(),
         follower,
         current: None,
+        target: None,
+        advertised,
+        promoted: false,
         checkpoints,
         retired: None,
         wake,
@@ -95,9 +104,7 @@ pub(super) fn start(
 impl Replica {
     fn recover(&mut self) -> Result<()> {
         if let Some(m) = self.checkpoints.recover(&self.store)? {
-            let work = self.stage(Some(&m), None)?;
-            let server = self.open(work.path())?;
-            self.install(m, work, server, true);
+            self.current = Some(Arc::new(m));
         }
         Ok(())
     }
@@ -121,6 +128,7 @@ impl Replica {
         let mut leader = stream.message().await?.context("election closed")?;
         loop {
             self.follower = leader.url != url;
+            self.promoted = !self.follower;
             metrics::PUBLISHER.store(u64::from(!self.follower), Relaxed);
             self.peer = if self.follower {
                 Peer::new(leader.url.clone(), Role::Search)?
@@ -149,14 +157,150 @@ impl Replica {
         }
     }
 
-    fn verify(&self) -> Result<()> {
+    async fn head(&self) -> Result<HeadReply> {
+        let authority = self
+            .assignment
+            .as_ref()
+            .map_or(&self.peer, |(vault, _)| vault);
+        let reply = authority
+            .client()
+            .head(authority.request(HeadRequest::default()))
+            .await?
+            .into_inner();
+        ensure!(!reply.epoch.is_empty(), "missing Vault epoch");
+        if let Some((_, leader)) = &self.assignment {
+            ensure!(leader.epoch == reply.epoch, "Vault epoch changed");
+        }
+        Ok(reply)
+    }
+
+    fn verify(&self, cursor: &Cursor) -> Result<()> {
+        if let Some(target) = &self.target {
+            ensure!(
+                cursor.epoch == target.epoch && cursor.sequence >= target.sequence,
+                "startup target not reached"
+            );
+            if self.assignment.is_none() {
+                let head = Handle::current().block_on(self.head())?;
+                ensure!(
+                    head.epoch == cursor.epoch && head.sequence >= cursor.sequence,
+                    "Vault changed during startup"
+                );
+            }
+        }
         if let Some((vault, leader)) = &self.assignment {
+            ensure!(cursor.epoch == leader.epoch, "publisher epoch changed");
             Handle::current().block_on(vault.client().verify(vault.request(leader.clone())))?;
         }
         Ok(())
     }
 
+    async fn bootstrap(&mut self) -> Result<()> {
+        let warming = self.active.read().unwrap().is_none();
+        if !warming && !self.promoted {
+            return Ok(());
+        }
+        let head = self.head().await?;
+        let cursor = Cursor {
+            epoch: head.epoch,
+            sequence: head.sequence,
+        };
+        if warming && self.target.as_ref().is_none_or(|t| t.epoch != cursor.epoch) {
+            self.target = Some(cursor.clone());
+            tracing::info!(epoch=%cursor.epoch, sequence=cursor.sequence, "Search startup target");
+        }
+        self.promoted = false;
+        if let Some(current) = &self.current {
+            ensure!(!cursor.precedes(&current.cursor), "Vault behind local view");
+            if current.cursor == cursor {
+                if warming {
+                    let manifest = self.current.take().unwrap();
+                    tokio::task::block_in_place(|| {
+                        self.accept(Arc::unwrap_or_clone(manifest), true)
+                    })?;
+                }
+                return Ok(());
+            }
+        }
+        if let Some(url) = &self.advertised {
+            let candidates = candidates(head.peers, url, &cursor, self.current.as_deref()).await;
+            for (address, peer) in candidates {
+                let result = tokio::task::block_in_place(|| self.seed(&peer, &cursor));
+                match result {
+                    Ok(()) => {
+                        metrics::PEER_RECOVERIES.fetch_add(1, Relaxed);
+                        tracing::info!(%address, "recovered Search from peer");
+                        break;
+                    }
+                    Err(error) => tracing::warn!(%error, %address, "skipping peer snapshot"),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn seed(&mut self, peer: &Peer, head: &Cursor) -> Result<()> {
+        let next = self.snapshot(peer)?.context("peer no longer ahead")?;
+        ensure!(
+            next.cursor.epoch == head.epoch && next.cursor.sequence <= head.sequence,
+            "peer outside Vault head"
+        );
+        ensure!(
+            self.current
+                .as_ref()
+                .is_none_or(|old| old.cursor.epoch != next.cursor.epoch
+                    || old.cursor.sequence < next.cursor.sequence),
+            "peer behind local view"
+        );
+        let behind = self
+            .target
+            .as_ref()
+            .is_some_and(|target| next.cursor.precedes(target));
+        ensure!(!behind || !self.follower, "peer below startup target");
+        self.download(peer, &next)?;
+        if behind {
+            // An incomplete catch-up is a private base for Vault deltas, never a serving view.
+            self.current = Some(Arc::new(next));
+            return Ok(());
+        }
+        self.accept(next, false)
+    }
+
+    fn snapshot(&self, peer: &Peer) -> Result<Option<Manifest>> {
+        let request = peer.request(Payload {
+            data: serde_json::to_vec(&self.current.as_ref().map(|m| &m.cursor))?,
+        });
+        let bytes = Handle::current()
+            .block_on(peer.client().snapshot(request))?
+            .into_inner()
+            .data;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    fn download(&self, peer: &Peer, next: &Manifest) -> Result<()> {
+        let mut client = peer.client();
+        for hash in self.store.missing(next)? {
+            let request = peer.request(ChunkRequest { hash: hash.clone() });
+            let data = Handle::current()
+                .block_on(client.chunk(request))?
+                .into_inner()
+                .data;
+            self.store.put(&hash, &data)?;
+        }
+        Ok(())
+    }
+
+    fn accept(&mut self, next: Manifest, recovered: bool) -> Result<()> {
+        let retired = self.retired.take();
+        let work = self.stage(Some(&next), retired)?;
+        let server = self.open(work.path())?;
+        self.verify(&next.cursor)?;
+        self.install(next, work, server, recovered);
+        Ok(())
+    }
+
     async fn consume(&mut self) -> Result<()> {
+        self.bootstrap().await?;
         let mut events = self
             .peer
             .client()
@@ -212,13 +356,18 @@ impl Replica {
         let rt = Handle::current();
         let mut client = self.peer.client();
         if self.follower {
-            let request = self.peer.request(Payload {
-                data: serde_json::to_vec(&self.current.as_ref().map(|m| &m.cursor))?,
-            });
-            let bytes = rt.block_on(client.snapshot(request))?.into_inner().data;
-            let Some(next) = serde_json::from_slice::<Option<Manifest>>(&bytes)? else {
+            let Some(next) = self.snapshot(&self.peer)? else {
                 return Ok(());
             };
+            if let Some(target) = &self.target {
+                ensure!(
+                    next.cursor.epoch == target.epoch,
+                    "waiting for publisher epoch"
+                );
+                if next.cursor.precedes(target) {
+                    return Ok(());
+                }
+            }
             // A newly promoted replica may still serve a saved view from a previous Vault.
             if self
                 .assignment
@@ -235,17 +384,8 @@ impl Replica {
             {
                 return Ok(());
             }
-            for hash in self.store.missing(&next)? {
-                let request = self.peer.request(ChunkRequest { hash: hash.clone() });
-                let data = rt.block_on(client.chunk(request))?.into_inner().data;
-                self.store.put(&hash, &data)?;
-            }
-            let retired = self.retired.take();
-            let work = self.stage(Some(&next), retired)?;
-            let server = self.open(work.path())?;
-            self.verify()?;
-            self.install(next, work, server, false);
-            return Ok(());
+            self.download(&self.peer, &next)?;
+            return self.accept(next, false);
         }
 
         let cursor = self.current.as_ref().map(|m| &m.cursor);
@@ -343,7 +483,7 @@ impl Replica {
             }
             _ => self.store.prepare(work.path(), delta.cursor)?,
         };
-        self.verify()?;
+        self.verify(&next.cursor)?;
         self.install(next, work, server, false);
         Ok(())
     }
@@ -425,6 +565,7 @@ impl Replica {
         server: MuninnServer,
         recovered: bool,
     ) {
+        self.target = None;
         let manifest = Arc::new(manifest);
         let view = Arc::new(View {
             server,
@@ -447,6 +588,46 @@ impl Replica {
         self.checkpoints.prune(&self.store, previous.clone());
         self.retired = previous.zip(work);
     }
+}
+
+async fn candidates(
+    peers: Vec<String>,
+    local: &str,
+    head: &Cursor,
+    current: Option<&Manifest>,
+) -> Vec<(String, Peer)> {
+    let mut probes = tokio::task::JoinSet::new();
+    for url in peers.into_iter().filter(|url| url != local) {
+        probes.spawn(async move {
+            let peer = Peer::new(url.clone(), Role::Search).ok()?;
+            let request = peer.request(HeadRequest {
+                local: true,
+                vault_only: false,
+            });
+            let reply = tokio::time::timeout(Duration::from_secs(1), peer.client().head(request))
+                .await
+                .ok()?
+                .ok()?
+                .into_inner();
+            Some((reply, url, peer))
+        });
+    }
+    let mut valid = Vec::new();
+    while let Some(result) = probes.join_next().await {
+        if let Ok(Some((reply, url, peer))) = result
+            && reply.epoch == head.epoch
+            && reply.sequence <= head.sequence
+            && current
+                .is_none_or(|m| m.cursor.epoch != head.epoch || m.cursor.sequence < reply.sequence)
+        {
+            valid.push((reply.sequence, url, peer));
+        }
+    }
+    valid.sort_unstable_by_key(|(seq, _, _)| std::cmp::Reverse(*seq));
+    valid
+        .into_iter()
+        .map(|(_, url, peer)| (url, peer))
+        .collect()
 }
 
 fn write_batch(

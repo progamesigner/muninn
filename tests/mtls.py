@@ -35,9 +35,9 @@ SEARCH_NAME = "muninn-search-0.muninn-search.default.svc"
 
 # Expected access matrix: which caller token each gRPC method admits on each server role.
 ACCESS = {
-    "vault": {"Probe": "api", "Execute": "api", "Changes": "search", "Document": "search",
+    "vault": {"Probe": "api", "Execute": "api", "Head": "search", "Changes": "search", "Document": "search",
               "Documents": "search", "Subscribe": "search"},
-    "search": {"Execute": "api", "Snapshot": "search", "Chunk": "search", "Subscribe": "search"},
+    "search": {"Execute": "api", "Head": "search", "Snapshot": "search", "Chunk": "search", "Subscribe": "search"},
 }
 TOKENS = {"api": API_TOKEN, "search": SEARCH_TOKEN}
 
@@ -401,6 +401,11 @@ def main():
         reqs["Document"] = proto((1, note.relative_to(data).as_posix().encode()),
                                  (2, hashlib.sha256(note.read_bytes()).hexdigest().encode()))
         reqs["Documents"] = proto((1, reqs["Document"]))
+        deadline = time.monotonic() + 60
+        while "muninn_checkpoint_pending 0" not in get(indexer.url + "/metrics")[1].splitlines():
+            if time.monotonic() > deadline:
+                raise TimeoutError("indexer checkpoint did not finish")
+            time.sleep(0.1)
         manifest = json.loads((tmp / "indexer" / "snapshots" / "CURRENT").read_bytes())
         chunk = next(h for rec in manifest["files"].values() for h in rec["chunks"])
         reqs["Chunk"] = proto((1, chunk.encode()))
@@ -409,6 +414,7 @@ def main():
         # Token matrix over a valid mTLS session; a reply message means the token was admitted.
         for role, proc in (("vault", vault), ("search", indexer)):
             port = tls_port(proc)
+            reqs["Head"] = b"\x08\x01" if role == "search" else b""
             for method, allowed in ACCESS[role].items():
                 for caller, token in TOKENS.items():
                     rpc = grpc(port, method, reqs[method], token, cert_for[role], ca)

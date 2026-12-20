@@ -71,13 +71,18 @@ impl Role {
 
     async fn start(&mut self, http: &Client) -> Child {
         let mut child = self.command.spawn().unwrap();
+        self.wait_ready(http, &mut child).await;
+        child
+    }
+
+    async fn wait_ready(&self, http: &Client, child: &mut Child) {
         let deadline = Instant::now() + Duration::from_secs(90);
         loop {
             assert_eq!(child.try_wait().unwrap(), None, "{} exited", self.url);
             if let Ok(response) = http.get(format!("{}/readyz", self.url)).send().await
                 && response.status().is_success()
             {
-                return child;
+                return;
             }
             assert!(
                 Instant::now() < deadline,
@@ -345,13 +350,48 @@ async fn follower_serves_during_outages_and_catches_up_after_vault_epoch_change(
     assert!(start.elapsed() >= Duration::from_secs(4));
     assert_eq!(std::fs::read_to_string(&note).unwrap(), "cormorant");
 
-    // The retained snapshot must be usable before either upstream returns.
+    // Warming nodes can exchange RPCs but must not serve their old checkpoints.
     follower.kill().await.unwrap();
-    let _restored_reader = reader.start(&http).await;
-    api.wait_for_hit(&http, "cormorant").await;
-    let _restored_indexer = indexer.start(&http).await;
+    let mut restored_reader = reader.command.spawn().unwrap();
+    let mut restored_indexer = indexer.command.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    for role in [&reader, &indexer] {
+        loop {
+            if http
+                .get(format!("{}/healthz", role.url))
+                .send()
+                .await
+                .is_ok()
+                && role.metric(&http, "checkpoint_sequence").await == latest
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            sleep(Duration::from_millis(50)).await;
+        }
+        sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            http.get(format!("{}/readyz", role.url))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            503
+        );
+        let mut rpc = wire::cluster_client::ClusterClient::connect(role.url.clone())
+            .await
+            .unwrap();
+        let err = rpc
+            .execute(authorized(wire::Call::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+    }
     std::fs::write(&note, "kingfisher").unwrap();
     let _restored_vault = vault.start(&http).await;
+    indexer.wait_ready(&http, &mut restored_indexer).await;
+    reader.wait_ready(&http, &mut restored_reader).await;
+    assert_eq!(reader.metric(&http, "sequence").await, 1);
     api.wait_for_hit(&http, "kingfisher").await;
     let stale = api
         .call(
@@ -397,6 +437,12 @@ async fn publisher_failover_and_rejoin() {
     let _api = api.start(&http).await;
     for word in ["starling", "tern"] {
         if word == "tern" {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while first.metric(&http, "checkpoint_pending").await != 0 {
+                assert!(Instant::now() < deadline);
+                sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(first.metric(&http, "checkpoint_sequence").await, 1);
             leader.kill().await.unwrap();
         }
         let result = api
@@ -410,6 +456,11 @@ async fn publisher_failover_and_rejoin() {
         api.wait_for_hit(&http, word).await;
     }
     let _rejoined = first.start(&http).await;
+    assert_eq!(
+        first.metric(&http, "sequence").await,
+        second.metric(&http, "sequence").await
+    );
+    assert_eq!(first.metric(&http, "sequence").await, 2);
     let mut observe = Role::new(env!("CARGO_BIN_EXE_muninn-api"), root);
     observe
         .command
@@ -452,6 +503,63 @@ fn authorized<T>(message: T) -> tonic::Request<T> {
         .metadata_mut()
         .insert("x-muninn-token", "test-service-token".parse().unwrap());
     request
+}
+
+#[tokio::test]
+async fn cold_reader_uses_another_peer_when_the_publisher_is_unreachable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let data = root.join("vault");
+    std::fs::create_dir(&data).unwrap();
+    std::fs::write(data.join("bird.md"), "swift").unwrap();
+    let http = Client::new();
+    let mut vault = Role::new(env!("CARGO_BIN_EXE_muninn-vault"), root);
+    let mut donor = Role::new(env!("CARGO_BIN_EXE_muninn-search"), root);
+    let mut reader = Role::new(env!("CARGO_BIN_EXE_muninn-search"), root);
+    let stalled = TcpListener::bind("127.0.0.1:0").unwrap();
+    let leader = format!("http://{}", stalled.local_addr().unwrap());
+    vault.command.env("MUNINN_ROOT_DIR", &data).env(
+        "MUNINN_SEARCH_PEERS",
+        format!("{leader},{},{}", donor.url, reader.url),
+    );
+    let _vault = vault.start(&http).await;
+    donor
+        .command
+        .env("MUNINN_VAULT_URL", &vault.url)
+        .env("MUNINN_SEARCH_DIR", root.join("donor"));
+    let _donor = donor.start(&http).await;
+    // Keep the election alive independently of the stalled publisher's data connection.
+    let mut client = wire::cluster_client::ClusterClient::connect(vault.url.clone())
+        .await
+        .unwrap();
+    let mut campaigns = Vec::new();
+    for url in [leader.clone(), donor.url.clone()] {
+        let heartbeat = tokio_stream::StreamExt::map(
+            tokio_stream::wrappers::IntervalStream::new(tokio::time::interval(
+                Duration::from_secs(1),
+            )),
+            move |_| wire::Candidate { url: url.clone() },
+        );
+        let mut stream = client
+            .campaign(authorized(heartbeat))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(stream.message().await.unwrap().unwrap().url, leader);
+        campaigns.push(stream);
+    }
+    reader
+        .command
+        .env("MUNINN_ADVERTISE_URL", &reader.url)
+        .env("MUNINN_VAULT_URL", &vault.url)
+        .env("MUNINN_SEARCH_DIR", root.join("reader"));
+    let _reader = tokio::time::timeout(Duration::from_secs(30), reader.start(&http))
+        .await
+        .unwrap();
+    assert_eq!(reader.metric(&http, "peer_recoveries_total").await, 1);
+    assert_eq!(reader.metric(&http, "sequence").await, 1);
+    assert_eq!(reader.metric(&http, "search_publisher").await, 0);
+    assert_eq!(vault.metric(&http, "publisher_elections_total").await, 1);
 }
 
 #[tokio::test]
