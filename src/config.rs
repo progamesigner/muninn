@@ -133,6 +133,7 @@ impl Transport {
 /// A per-key scope matcher from the tokens file: an exact value or the total
 /// wildcard `*`. Partial patterns are rejected at startup.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "distributed", derive(serde::Serialize, serde::Deserialize))]
 pub enum ScopeMatcher {
     /// `"*"` — any value for this key.
     Any,
@@ -159,6 +160,7 @@ pub type GrantEntry = BTreeMap<String, ScopeMatcher>;
 /// an extension; surfaces with no grant context (the stdio transport, or HTTP
 /// with no authentication configured) use [`Grant::AllScopes`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "distributed", derive(serde::Serialize, serde::Deserialize))]
 pub enum Grant {
     /// Every scope is permitted (the static bearer, stdio, or no auth).
     AllScopes,

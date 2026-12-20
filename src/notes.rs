@@ -1,6 +1,7 @@
 //! Rebuildable note identity map. Keys are vault-relative, with the real channel directory.
 use crate::MuninnError;
 use camino::{Utf8Path, Utf8PathBuf};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 const ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
@@ -72,9 +73,10 @@ impl Catalog {
             let Some((stem, id)) = path.file_name().and_then(split) else {
                 continue;
             };
-            hash.update(path.as_str().as_bytes());
-            hash.update([0]);
             let key = path.as_std_path().strip_prefix(root).unwrap();
+            // A replica may mount the same note IDs under a different absolute root.
+            hash.update(key.as_os_str().as_encoded_bytes());
+            hash.update([0]);
             let key = Utf8Path::from_path(key)
                 .unwrap()
                 .with_file_name(format!("{stem}.md"));
@@ -98,29 +100,56 @@ impl Catalog {
         (!self.duplicate_ids.contains(id) && !self.duplicate_paths.contains(key)).then_some(key)
     }
 
-    pub fn resolve(&mut self, key: &Utf8Path) -> Result<Utf8PathBuf, MuninnError> {
+    fn resolve_id(&self, key: &Utf8Path) -> Result<Cow<'_, str>, MuninnError> {
         if self.duplicate_paths.contains(key) {
             return Err(MuninnError::DuplicateVirtualPath);
         }
-        let id = if let Some(id) = self.paths.get(key) {
+        if let Some(id) = self.paths.get(key) {
             if self.duplicate_ids.contains(id) {
                 return Err(MuninnError::DuplicateNoteId);
             }
-            id.clone()
-        } else {
-            let mut id = generate()?;
-            while self.ids.contains_key(&id) {
-                id = generate()?;
-            }
-            self.paths.insert(key.to_owned(), id.clone());
-            self.ids.insert(id.clone(), key.to_owned());
-            id
-        };
+            return Ok(Cow::Borrowed(id));
+        }
+        let mut id = generate()?;
+        while self.ids.contains_key(&id) {
+            id = generate()?;
+        }
+        Ok(Cow::Owned(id))
+    }
+
+    #[cfg(feature = "distributed")]
+    pub fn resolve_read_only(&self, key: &Utf8Path) -> Result<Utf8PathBuf, MuninnError> {
+        // Optional reads need a physical path even on a miss, but never reserve its ID.
+        let id = self.resolve_id(key)?;
         Ok(key.with_extension(format!("{id}.md")))
+    }
+
+    pub fn resolve(&mut self, key: &Utf8Path) -> Result<Utf8PathBuf, MuninnError> {
+        let id = self.resolve_id(key)?;
+        let path = key.with_extension(format!("{id}.md"));
+        if let Cow::Owned(id) = id {
+            self.paths.insert(key.to_owned(), id.clone());
+            self.ids.insert(id, key.to_owned());
+        }
+        Ok(path)
     }
 
     pub fn move_to(&mut self, src: &Utf8Path, dest: &Utf8Path) {
         let id = self.paths[src].clone();
         self.paths.insert(dest.to_owned(), id);
     }
+}
+
+#[test]
+fn snapshot_catalog_revision_survives_relocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let revision = |replica: &str| {
+        let root = dir.path().join(replica);
+        std::fs::create_dir_all(root.join("Agents")).unwrap();
+        std::fs::write(root.join("Agents/note.0123456789abcdef.md"), "same").unwrap();
+        Catalog::scan(&root, Utf8Path::new("Agents"))
+            .unwrap()
+            .revision
+    };
+    assert_eq!(revision("publisher"), revision("reader"));
 }

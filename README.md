@@ -12,6 +12,7 @@ An MCP server fronting a plain-markdown vault for durable, multi-tenant agent me
 - Writes atomically (temp-file + fsync + rename), prevents path traversal, honours `.ignore`/`.gitignore`/`.obsidianignore` (nested, per-directory) and hidden-file filters, and keeps all logs on stderr.
 
 See [`docs/security.md`](docs/security.md) for the trust model.
+For independent API and Search rollouts, see [distributed roles](docs/distributed.md). The default `muninn` binary still runs standalone.
 
 ## Install
 

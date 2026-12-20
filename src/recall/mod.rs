@@ -889,7 +889,9 @@ fn reconcile_with(idx: &mut RegionIndex, storage: &Storage, ingested: &AtomicU64
     };
     let storage = snapshot.as_ref().unwrap_or(storage);
     let revision = storage.resolver().catalog_revision();
-    let moved = revision != idx.catalog_revision;
+    // Personal bodies contain no managed link rewrites.
+    let moved = !matches!(idx.region, IndexRegion::Shared) && revision != idx.catalog_revision;
+    let mut changed = revision != idx.catalog_revision;
     idx.catalog_revision = revision;
     let mut seen: BTreeMap<PathBuf, ()> = BTreeMap::new();
 
@@ -910,6 +912,7 @@ fn reconcile_with(idx: &mut RegionIndex, storage: &Storage, ingested: &AtomicU64
         }
         if let Ok(body) = read_for_index(idx, physical, storage) {
             ingested.fetch_add(1, Ordering::AcqRel);
+            changed = true;
             idx.backend.upsert(clean, &body, SourceMeta { mtime, size });
             idx.manifest.insert(
                 key,
@@ -937,12 +940,15 @@ fn reconcile_with(idx: &mut RegionIndex, storage: &Storage, ingested: &AtomicU64
                 .iter()
                 .any(|(p, c)| c == &meta.clean_path && seen.contains_key(p.as_path()))
         {
+            changed = true;
             idx.backend.remove(&meta.clean_path);
         }
     }
 
-    idx.backend.set_revision(revision);
-    idx.backend.flush();
+    if changed {
+        idx.backend.set_revision(revision);
+        idx.backend.flush();
+    }
     idx.last_reconcile = Some(Instant::now());
 }
 
@@ -1993,6 +1999,23 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "recall-tantivy")]
+    #[test]
+    fn restored_replica_reuses_its_index_at_a_different_mount_point() {
+        let vault = persistence_vault();
+        let index = TempDir::new().unwrap();
+        let engine = persisted_engine(vault.path(), Some(index.path()), 256, "<agent>.<user>");
+        engine.warm();
+        assert_eq!(engine.ingested_count(), 5);
+        drop(engine);
+        let replica = TempDir::new().unwrap();
+        let moved = replica.path().join("mirror");
+        std::fs::rename(vault.path(), &moved).unwrap();
+        let reopened = persisted_engine(&moved, Some(index.path()), 256, "<agent>.<user>");
+        reopened.warm();
+        assert_eq!(reopened.ingested_count(), 0);
+    }
+
     /// Everything that changed while the server was down is reconciled on the next
     /// start, and only that.
     #[cfg(feature = "recall-tantivy")]
@@ -2027,8 +2050,8 @@ mod tests {
         warm.warm();
         assert_eq!(
             warm.ingested_count(),
-            5,
-            "a changed ID map requires rechecking stored links"
+            3,
+            "a managed ID change must not reindex personal files"
         );
 
         let hits = warm

@@ -24,25 +24,27 @@ RUN case "$TARGETARCH" in \
 COPY rust-toolchain.toml ./
 RUN rustup target add "$(cat /tmp/triple)"
 
-# Compile the static binary. The allowlisted .dockerignore keeps the context to
-# Cargo.*, rust-toolchain.toml, src/, and benches/. benches/ is copied only so
-# cargo can resolve the [[bench]] target declared in Cargo.toml — manifest
-# parsing fails without it. Copy the result out of the cache mount (and
-# pre-create the vault mountpoint) in the same layer so both persist.
-COPY Cargo.toml Cargo.lock ./
+# Cargo also resolves the benchmark target when parsing the manifest.
+COPY Cargo.toml Cargo.lock build.rs ./
+COPY proto ./proto
 COPY src ./src
 COPY benches ./benches
 
 # Optional cargo features for the build, e.g. CARGO_FEATURES=recall-tantivy.
 # Empty (the default) builds the lightweight `simple` backend; declared here so
 # toggling it does not invalidate the toolchain layers above.
+ARG MUNINN_BINARY=muninn
 ARG CARGO_FEATURES=""
 RUN --mount=type=cache,target=/root/.cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --target "$(cat /tmp/triple)" \
+    set -eu; \
+    if [ "$MUNINN_BINARY" != muninn ]; then \
+        CARGO_FEATURES=distributed; \
+    fi; \
+    cargo build --locked --release --bin "$MUNINN_BINARY" --target "$(cat /tmp/triple)" \
         ${CARGO_FEATURES:+--features "$CARGO_FEATURES"} \
- && cp "target/$(cat /tmp/triple)/release/muninn" /muninn \
- && mkdir -p /vault /run/muninn/locks
+ && cp "target/$(cat /tmp/triple)/release/$MUNINN_BINARY" /muninn \
+ && mkdir -p /vault /run/muninn/locks /var/lib/muninn
 
 # ---- runtime ----------------------------------------------------------------
 # Empty base: the static binary needs no libc, CA bundle, shell, or /tmp.
@@ -52,6 +54,8 @@ COPY --from=builder /muninn /muninn
 # Vault mountpoint owned by the nonroot uid so atomic writes (NamedTempFile in
 # the vault dir) and unmounted / anonymous-volume runs succeed.
 COPY --from=builder --chown=65532:65532 /vault /vault
+COPY --from=builder --chown=65532:65532 /vault /tmp
+COPY --from=builder --chown=65532:65532 /var/lib/muninn /var/lib/muninn
 COPY --from=builder --chown=65532:65532 /run/muninn/locks /run/muninn/locks
 
 # Run unprivileged. The static binary resolves no usernames, so a bare numeric
@@ -69,6 +73,7 @@ ARG MUNINN_RECALL_BACKEND=simple
 # unreachable from outside the container.
 ENV MUNINN_ROOT_DIR=/vault \
     MUNINN_LOCK_DIR=/run/muninn/locks \
+    MUNINN_SEARCH_DIR=/var/lib/muninn \
     MUNINN_TRANSPORT=http \
     MUNINN_HTTP_BIND=0.0.0.0:8000 \
     MUNINN_RECALL_BACKEND=${MUNINN_RECALL_BACKEND}

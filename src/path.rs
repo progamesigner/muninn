@@ -1,9 +1,12 @@
 //! Map private @ and shared channel paths to stable Markdown note IDs.
 
+use std::sync::{Arc, Mutex};
+
 use camino::{Utf8Path, Utf8PathBuf};
 
 use crate::channels::ChannelSet;
 use crate::error::MuninnError;
+use crate::notes::Catalog;
 use crate::policy::Region;
 use crate::scheme::Scheme;
 
@@ -105,7 +108,14 @@ pub struct PathResolver {
     scheme: Scheme,
     /// The channels directory and configured channels (inert when disabled).
     channels: ChannelSet,
-    catalog: Option<std::sync::Arc<std::sync::Mutex<crate::notes::Catalog>>>,
+    catalog: Option<CatalogView>,
+}
+
+#[derive(Debug, Clone)]
+enum CatalogView {
+    Request(Arc<Mutex<Catalog>>),
+    #[cfg(feature = "distributed")]
+    Generation(Arc<Catalog>),
 }
 
 impl PathResolver {
@@ -127,27 +137,59 @@ impl PathResolver {
         self.agents_dir.join("@")
     }
 
+    #[cfg(feature = "distributed")]
+    pub(crate) fn into_read_view(mut self) -> Result<Self, MuninnError> {
+        let catalog = Catalog::scan(&self.vault_root, &self.agents_dir)?;
+        self.catalog = Some(CatalogView::Generation(Arc::new(catalog)));
+        Ok(self)
+    }
+
+    #[cfg(feature = "distributed")]
+    pub(crate) fn is_read_view(&self) -> bool {
+        matches!(self.catalog, Some(CatalogView::Generation(_)))
+    }
+
     pub(crate) fn snapshot(&mut self) -> Result<(), MuninnError> {
-        self.catalog = Some(std::sync::Arc::new(std::sync::Mutex::new(
-            crate::notes::Catalog::scan(&self.vault_root, &self.agents_dir)?,
-        )));
+        #[cfg(feature = "distributed")]
+        if self.is_read_view() {
+            return Ok(());
+        }
+        let catalog = Catalog::scan(&self.vault_root, &self.agents_dir)?;
+        self.catalog = Some(CatalogView::Request(Arc::new(Mutex::new(catalog))));
         Ok(())
     }
 
     pub(crate) fn catalog_revision(&self) -> Option<[u8; 32]> {
-        self.catalog.as_ref().map(|c| c.lock().unwrap().revision)
+        match self.catalog.as_ref()? {
+            CatalogView::Request(c) => Some(c.lock().unwrap().revision),
+            #[cfg(feature = "distributed")]
+            CatalogView::Generation(c) => Some(c.revision),
+        }
     }
 
     fn with_catalog<T>(
         &self,
-        f: impl FnOnce(&mut crate::notes::Catalog) -> Result<T, MuninnError>,
+        f: impl FnOnce(&Catalog) -> Result<T, MuninnError>,
+    ) -> Result<T, MuninnError> {
+        #[cfg(feature = "distributed")]
+        if let Some(CatalogView::Generation(c)) = &self.catalog {
+            return f(c);
+        }
+        self.with_mut_catalog(|c| f(c))
+    }
+
+    fn with_mut_catalog<T>(
+        &self,
+        f: impl FnOnce(&mut Catalog) -> Result<T, MuninnError>,
     ) -> Result<T, MuninnError> {
         match &self.catalog {
-            Some(c) => f(&mut c.lock().unwrap()),
-            None => f(&mut crate::notes::Catalog::scan(
-                &self.vault_root,
-                &self.agents_dir,
-            )?),
+            Some(CatalogView::Request(c)) => f(&mut c.lock().unwrap()),
+            #[cfg(feature = "distributed")]
+            Some(CatalogView::Generation(_)) => Err(MuninnError::Io {
+                kind: std::io::ErrorKind::ReadOnlyFilesystem,
+                context: "writing a search snapshot",
+            }),
+            None => f(&mut Catalog::scan(&self.vault_root, &self.agents_dir)?),
         }
     }
 
@@ -185,7 +227,7 @@ impl PathResolver {
     ) -> Result<(), MuninnError> {
         let from = self.key(scope, src)?;
         let to = self.key(scope, dest)?;
-        self.with_catalog(|c| {
+        self.with_mut_catalog(|c| {
             c.move_to(&from, &to);
             Ok(())
         })
@@ -352,7 +394,11 @@ impl PathResolver {
             vpath.0.clone()
         } else {
             let key = self.key(rendered_scope, vpath)?;
-            self.with_catalog(|c| c.resolve(&key))?
+            match &self.catalog {
+                #[cfg(feature = "distributed")]
+                Some(CatalogView::Generation(c)) => c.resolve_read_only(&key)?,
+                _ => self.with_mut_catalog(|c| c.resolve(&key))?,
+            }
         };
         let physical = self.vault_root.join(rel);
         self.assert_same_channel_space(&physical, vpath)?;

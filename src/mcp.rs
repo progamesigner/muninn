@@ -44,56 +44,50 @@ const SESSION_LAYOUT_NAME: &str = "session-layout";
 /// clones that all front the same storage layer and locks.
 #[derive(Clone)]
 pub struct MuninnServer {
-    toolbox: Arc<Toolbox>,
+    pub(crate) toolbox: Arc<Toolbox>,
+    #[cfg(feature = "distributed")]
+    pub(crate) remote: Option<crate::distributed::Remote>,
 }
 
 impl MuninnServer {
     /// Build a server from a fully-resolved [`Config`].
     pub fn new(config: &Config) -> Result<MuninnServer, MuninnError> {
+        Self::with_resolver(config, config.resolver())
+    }
+
+    #[cfg(feature = "distributed")]
+    pub(crate) fn new_snapshot(config: &Config) -> Result<Self, MuninnError> {
+        Self::with_resolver(config, config.resolver().into_read_view()?)
+    }
+
+    fn with_resolver(
+        config: &Config,
+        resolver: crate::path::PathResolver,
+    ) -> Result<Self, MuninnError> {
         let locks = Arc::new(crate::write_locks::WriteLocks::new(
             &config.lock_dir,
             config.lock_stripes,
         )?);
         let storage = Storage::new(
-            config.resolver(),
+            resolver,
             config.honor_ignore_files,
             config.include_hidden,
             &config.include_hidden_globs,
-            locks.clone(),
-        )
-        .with_prune_empty_dirs(config.prune_empty_dirs);
-        // Read-only index views share the same write-lock manager.
-        let recall = {
-            let engine_storage = Arc::new(Storage::new(
-                config.resolver(),
-                config.honor_ignore_files,
-                config.include_hidden,
-                &config.include_hidden_globs,
-                locks.clone(),
-            ));
-            crate::recall::RecallEngine::new(engine_storage, config.recall.clone()).map(Arc::new)
-        };
-        // The backlink engine is unconditional: backlink discovery and rename
-        // referrer discovery are served from the maintained reverse index. Like
-        // recall, it reads through its own `Storage` view; the visible regions
-        // are fixed here from the active policy (they never change at runtime).
-        let backlinks = {
-            let engine_storage = Arc::new(Storage::new(
-                config.resolver(),
-                config.honor_ignore_files,
-                config.include_hidden,
-                &config.include_hidden_globs,
-                locks.clone(),
-            ));
-            let regions = config
-                .policy
-                .list_visible_regions(config.resolver().scheme().is_empty());
-            Arc::new(crate::backlink::BacklinkEngine::new(
-                engine_storage,
-                regions,
-                &config.recall,
-            ))
-        };
+            locks,
+        );
+        let regions = config
+            .policy
+            .list_visible_regions(storage.resolver().scheme().is_empty());
+        let engine_storage = Arc::new(storage.clone());
+        let recall =
+            crate::recall::RecallEngine::new(engine_storage.clone(), config.recall.clone())
+                .map(Arc::new);
+        let backlinks = Arc::new(crate::backlink::BacklinkEngine::new(
+            engine_storage,
+            regions,
+            &config.recall,
+        ));
+        let storage = storage.with_prune_empty_dirs(config.prune_empty_dirs);
         let toolbox = Toolbox::new(
             storage,
             config.policy,
@@ -109,6 +103,8 @@ impl MuninnServer {
         );
         Ok(MuninnServer {
             toolbox: Arc::new(toolbox),
+            #[cfg(feature = "distributed")]
+            remote: None,
         })
     }
 
@@ -116,6 +112,10 @@ impl MuninnServer {
     /// /readyz`. When recall is disabled the server is ready as soon as the
     /// process is up; otherwise readiness waits for the eager index build.
     pub fn recall_ready(&self) -> bool {
+        #[cfg(feature = "distributed")]
+        if self.remote.is_some() {
+            return true;
+        }
         self.toolbox
             .recall_engine()
             .is_none_or(|engine| engine.is_ready())
@@ -128,6 +128,10 @@ impl MuninnServer {
     /// finishes builds inline, exactly like recall's cold path). A no-op for the
     /// recall side when recall is disabled.
     pub fn spawn_recall_warmup(&self) {
+        #[cfg(feature = "distributed")]
+        if self.remote.is_some() {
+            return;
+        }
         if let Some(engine) = self.toolbox.recall_engine() {
             engine.start_watcher();
             tokio::task::spawn_blocking(move || engine.warm());
@@ -155,6 +159,15 @@ impl MuninnServer {
         grant: &Grant,
         kind: crate::session_context::RenderKind,
     ) -> Result<crate::session_context::SessionContext, MuninnError> {
+        #[cfg(feature = "distributed")]
+        if let Some(remote) = &self.remote {
+            self.toolbox.check_render_scope(scope, grant)?;
+            let method = match kind {
+                crate::session_context::RenderKind::Context => "context",
+                crate::session_context::RenderKind::Bootstrap => "bootstrap",
+            };
+            return remote.render(method, scope, grant);
+        }
         self.toolbox.render_session_context(scope, grant, kind)
     }
 
@@ -166,6 +179,11 @@ impl MuninnServer {
         scope: &BTreeMap<String, String>,
         grant: &Grant,
     ) -> Result<String, MuninnError> {
+        #[cfg(feature = "distributed")]
+        if let Some(remote) = &self.remote {
+            self.toolbox.check_render_scope(scope, grant)?;
+            return remote.render("layout", scope, grant);
+        }
         self.toolbox.render_layout(scope, grant)
     }
 
@@ -351,6 +369,13 @@ impl ServerHandler for MuninnServer {
         let grant = request_grant(&context);
         let toolbox = Arc::clone(&self.toolbox);
         let name = request.name;
+        #[cfg(feature = "distributed")]
+        if let Some(remote) = &self.remote {
+            if let Err(err) = toolbox.check_grant(&args, &grant) {
+                return Ok(err.into_tool_result().into());
+            }
+            return remote.call(&name, &args, &grant).await.map(Into::into);
+        }
         // The toolbox is fully synchronous: vault IO, the recall engine's mutex,
         // and index commits all block. Dispatching it on the blocking pool keeps
         // long calls (a cold index build, a large reconcile) off the runtime's
@@ -432,7 +457,7 @@ impl ServerHandler for MuninnServer {
                 self.scope_from_uri(SESSION_CONTEXT_URI_PREFIX, &request.uri)?,
             )
         };
-        let toolbox = Arc::clone(&self.toolbox);
+        let toolbox = self.clone();
         let rendered = tokio::task::spawn_blocking(move || match render {
             ResourceRender::Bootstrap => toolbox
                 .render_session_context(
@@ -489,7 +514,7 @@ impl ServerHandler for MuninnServer {
         }
         let scope = self.scope_from_prompt_args(&request.arguments)?;
         let grant = request_grant(&context);
-        let toolbox = Arc::clone(&self.toolbox);
+        let toolbox = self.clone();
         let sc = tokio::task::spawn_blocking(move || {
             toolbox.render_session_context(
                 &scope,
