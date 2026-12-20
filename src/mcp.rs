@@ -52,21 +52,17 @@ pub struct MuninnServer {
 impl MuninnServer {
     /// Build a server from a fully-resolved [`Config`].
     pub fn new(config: &Config) -> Result<MuninnServer, MuninnError> {
-        Self::with_resolver(config, config.resolver(), None)
+        Self::with_resolver(config, config.resolver())
     }
 
     #[cfg(feature = "distributed")]
-    pub(crate) fn new_snapshot(
-        config: &Config,
-        backlinks: Option<Arc<crate::backlink::BacklinkEngine>>,
-    ) -> Result<Self, MuninnError> {
-        Self::with_resolver(config, config.resolver().into_read_view()?, backlinks)
+    pub(crate) fn new_snapshot(config: &Config) -> Result<Self, MuninnError> {
+        Self::with_resolver(config, config.resolver().into_read_view()?)
     }
 
     fn with_resolver(
         config: &Config,
         resolver: crate::path::PathResolver,
-        backlinks: Option<Arc<crate::backlink::BacklinkEngine>>,
     ) -> Result<Self, MuninnError> {
         let locks = Arc::new(crate::write_locks::WriteLocks::new(
             &config.lock_dir,
@@ -86,13 +82,11 @@ impl MuninnServer {
         let recall =
             crate::recall::RecallEngine::new(engine_storage.clone(), config.recall.clone())
                 .map(Arc::new);
-        let backlinks = backlinks.unwrap_or_else(|| {
-            Arc::new(crate::backlink::BacklinkEngine::new(
-                engine_storage,
-                regions,
-                &config.recall,
-            ))
-        });
+        let backlinks = Arc::new(crate::backlink::BacklinkEngine::new(
+            engine_storage,
+            regions,
+            &config.recall,
+        ));
         let storage = storage.with_prune_empty_dirs(config.prune_empty_dirs);
         let toolbox = Toolbox::new(
             storage,

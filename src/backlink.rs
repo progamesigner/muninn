@@ -861,6 +861,9 @@ const SNAPSHOT_FILE: &str = "index.json";
 #[cfg(feature = "recall-tantivy")]
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ScopeSnapshot {
+    #[cfg(feature = "distributed")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    targets: Option<HashMap<String, camino::Utf8PathBuf>>,
     catalog_revision: Option<[u8; 32]>,
     version: u32,
     scope: String,
@@ -979,6 +982,10 @@ impl BacklinkEngine {
                 let snapshot = self.storage.scan_snapshot();
                 let resolver = snapshot.as_ref().unwrap_or(&self.storage).resolver();
                 sb.catalog_revision = snap.catalog_revision;
+                #[cfg(feature = "distributed")]
+                if resolver.is_read_view() {
+                    sb.catalog_paths = snap.targets;
+                }
                 for rec in snap.notes {
                     let Ok(vpath) = VirtualPath::new(&rec.vpath) else {
                         continue;
@@ -1051,6 +1058,19 @@ impl BacklinkEngine {
             });
         }
         let snap = ScopeSnapshot {
+            #[cfg(feature = "distributed")]
+            targets: sb
+                .catalog_paths
+                .as_ref()
+                .filter(|_| self.storage.resolver().is_read_view())
+                .map(|paths| {
+                    notes
+                        .iter()
+                        .filter_map(|note| note.referenced_ids.as_ref())
+                        .flatten()
+                        .filter_map(|id| paths.get(id).map(|path| (id.clone(), path.clone())))
+                        .collect()
+                }),
             catalog_revision: sb.catalog_revision,
             version: SNAPSHOT_VERSION,
             scope: sb.scope.clone(),

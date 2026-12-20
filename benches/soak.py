@@ -35,8 +35,12 @@ def main() -> None:
     parser.add_argument("--bin-dir")
     parser.add_argument("--seconds", type=float, default=1800, help="Time per phase")
     parser.add_argument("--notes", type=int, default=100)
+    parser.add_argument("--shared", type=int, default=0)
+    parser.add_argument("--edit-samples", type=int, default=0)
     parser.add_argument("--timeout", type=float, default=180)
     args = parser.parse_args()
+    if args.shared < 0 or args.edit_samples < 0:
+        parser.error("shared and edit-samples must be nonnegative")
     if args.notes < 1 or not all(
         math.isfinite(v) and v > 0 for v in (args.seconds, args.timeout)
     ):
@@ -45,7 +49,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         root = Path(directory).resolve()
         data = root / "vault"
-        path = seed_vault(data, args.notes)[0]
+        path = seed_vault(data, args.notes, args.shared)[0]
         note = next(data.rglob("note-000000.*.md"))
         token = secrets.token_hex(32)
 
@@ -103,6 +107,18 @@ def main() -> None:
         check(first, 1)
         time.sleep(args.seconds)
         check(first, 1)
+        edits = []
+        for _ in range(args.edit_samples):
+            marker = "edit" + secrets.token_hex(8)
+            start = time.monotonic()
+            clients[0].call_tool(
+                "write_memory_note", {"path": path, "content": marker}, retries=1
+            )
+            for client in clients:
+                wait_for_recall_hit(client, marker, path, args.timeout, 0.05)
+            edits.append((time.monotonic() - start) * 1000)
+            check(first, 1)
+
         samples = []
         end = time.monotonic() + args.seconds
         while time.monotonic() < end or not samples:
@@ -146,6 +162,8 @@ def main() -> None:
             "sequence": sequence,
             "publisher": metrics(second),
         }
+        if edits:
+            report["all_replicas_edit_ms"] = summarize_ms(edits)
         print(json.dumps(report))
 
 

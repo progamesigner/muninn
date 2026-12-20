@@ -88,9 +88,20 @@ impl Fields {
     }
 }
 
+#[cfg(feature = "distributed")]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Links {
+    pub revision: [u8; 32],
+    pub references: std::collections::BTreeMap<String, Vec<String>>,
+    pub targets: std::collections::HashMap<String, camino::Utf8PathBuf>,
+}
+
 pub(crate) struct TantivyIndex {
+    #[cfg(feature = "distributed")]
+    pub(super) links: Option<Links>,
     index: Index,
-    writer: IndexWriter,
+    writer: Option<IndexWriter>,
+    failed: bool,
     revision: Option<[u8; 32]>,
     reader: IndexReader,
     fields: Fields,
@@ -104,11 +115,14 @@ impl TantivyIndex {
     /// Open a region's index. `None` keeps it in RAM (nothing on disk, no
     /// documents to recover); `Some(dir)` memory-maps it under `dir`, returning the
     /// documents found there so the caller can seed its reconcile manifest.
-    pub(crate) fn new(region_dir: Option<PathBuf>) -> (TantivyIndex, Vec<RecoveredDoc>) {
+    pub(crate) fn new(
+        region_dir: Option<PathBuf>,
+        staged: bool,
+    ) -> (TantivyIndex, Vec<RecoveredDoc>) {
         let Some(dir) = region_dir else {
             return (Self::in_ram(), Vec::new());
         };
-        match Self::open_persistent(&dir) {
+        match Self::open_persistent(&dir, staged) {
             Ok(opened) => opened,
             Err(err) => {
                 tracing::warn!(
@@ -120,7 +134,7 @@ impl TantivyIndex {
                 // empty, and let the caller's stat-diff index everything.
                 let wiped = super::persist::wipe_region_index(&dir)
                     .map_err(TantivyError::from)
-                    .and_then(|()| Self::open_persistent(&dir));
+                    .and_then(|()| Self::open_persistent(&dir, staged));
                 match wiped {
                     Ok((index, _)) => (index, Vec::new()),
                     Err(err) => {
@@ -141,36 +155,65 @@ impl TantivyIndex {
     fn in_ram() -> TantivyIndex {
         let schema = schema();
         let index = Index::create_in_ram(schema);
-        Self::wrap(index).expect("create the tantivy in-RAM index")
+        Self::wrap(index, false).expect("create the tantivy in-RAM index")
     }
 
     /// Memory-map an index under `dir`, creating it when absent, and recover the
     /// stored manifest from whatever documents it already holds.
-    fn open_persistent(dir: &Path) -> Result<(TantivyIndex, Vec<RecoveredDoc>), TantivyError> {
+    fn open_persistent(
+        dir: &Path,
+        staged: bool,
+    ) -> Result<(TantivyIndex, Vec<RecoveredDoc>), TantivyError> {
         std::fs::create_dir_all(dir)?;
         let directory = MmapDirectory::open(dir)?;
+        #[cfg(feature = "distributed")]
+        let index = if staged {
+            Index::open_or_create(
+                super::staging::StagingDirectory {
+                    root: dir.to_owned(),
+                    mmap: directory,
+                },
+                schema(),
+            )?
+        } else {
+            Index::open_or_create(directory, schema())?
+        };
+        #[cfg(not(feature = "distributed"))]
         let index = Index::open_or_create(directory, schema())?;
-        let opened = Self::wrap(index)?;
+        let opened = Self::wrap(index, staged)?;
         let recovered = opened.recover_manifest()?;
         Ok((opened, recovered))
     }
 
     /// Attach a writer and a reader to an opened index.
-    fn wrap(index: Index) -> Result<TantivyIndex, TantivyError> {
+    fn wrap(index: Index, staged: bool) -> Result<TantivyIndex, TantivyError> {
         let fields = Fields::resolve(&index.schema())?;
-        let writer = index.writer(WRITER_HEAP)?;
+        let writer = if staged {
+            index.writer_with_num_threads(1, WRITER_HEAP)?
+        } else {
+            index.writer(WRITER_HEAP)?
+        };
         let reader = index
             .reader_builder()
             .reload_policy(ReloadPolicy::Manual)
             .try_into()?;
-        let revision = index
-            .load_metas()?
-            .payload
-            .and_then(|v| serde_json::from_str(&v).ok());
+        let payload = index.load_metas()?.payload;
+        let revision = payload
+            .as_deref()
+            .and_then(|v| serde_json::from_str(v).ok());
+        #[cfg(feature = "distributed")]
+        let links: Option<Links> = payload
+            .as_deref()
+            .and_then(|v| serde_json::from_str(v).ok());
+        #[cfg(feature = "distributed")]
+        let revision = revision.or_else(|| links.as_ref().map(|l| l.revision));
         Ok(TantivyIndex {
+            #[cfg(feature = "distributed")]
+            links,
             revision,
             index,
-            writer,
+            writer: Some(writer),
+            failed: false,
             reader,
             fields,
             #[cfg(test)]
@@ -288,6 +331,8 @@ impl BackendIndex for TantivyIndex {
         // delete-then-add (the delete carries an earlier opstamp, so the new doc
         // survives the next commit) makes this an upsert keyed by `path`.
         self.writer
+            .as_mut()
+            .expect("sealed index")
             .delete_term(Term::from_field_text(self.fields.path, clean_path));
         let parsed = frontmatter::parse(body);
         let props_json = serde_json::to_string(&parsed.props).unwrap_or_else(|_| "{}".to_string());
@@ -298,11 +343,18 @@ impl BackendIndex for TantivyIndex {
         doc.add_text(self.fields.props_json, &props_json);
         doc.add_u64(self.fields.mtime, mtime_to_nanos(meta.mtime));
         doc.add_u64(self.fields.size, meta.size);
-        let _ = self.writer.add_document(doc);
+        self.failed |= self
+            .writer
+            .as_mut()
+            .expect("sealed index")
+            .add_document(doc)
+            .is_err();
     }
 
     fn remove(&mut self, clean_path: &str) {
         self.writer
+            .as_mut()
+            .expect("sealed index")
             .delete_term(Term::from_field_text(self.fields.path, clean_path));
     }
 
@@ -314,20 +366,42 @@ impl BackendIndex for TantivyIndex {
         self.revision = revision;
     }
 
+    #[cfg(feature = "distributed")]
+    fn seal(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.failed, "failed to update snapshot index");
+        if let Some(writer) = self.writer.take() {
+            writer.wait_merging_threads()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "distributed")]
+    fn set_links(&mut self, links: Links) {
+        self.links = Some(links);
+    }
+
     fn flush(&mut self) {
         #[cfg(test)]
         {
             self.flush_count += 1;
         }
-        let Ok(mut commit) = self.writer.prepare_commit() else {
+        let Some(writer) = self.writer.as_mut() else {
+            return;
+        };
+        let Ok(mut commit) = writer.prepare_commit() else {
+            self.failed = true;
             return;
         };
         if let Some(revision) = self.revision {
-            commit.set_payload(&serde_json::to_string(&revision).unwrap());
+            let payload = serde_json::to_string(&revision).unwrap();
+            #[cfg(feature = "distributed")]
+            let payload = self
+                .links
+                .take()
+                .map_or(payload, |links| serde_json::to_string(&links).unwrap());
+            commit.set_payload(&payload);
         }
-        if commit.commit().is_ok() {
-            let _ = self.reader.reload();
-        }
+        self.failed |= commit.commit().is_err() || self.reader.reload().is_err();
     }
 
     #[cfg(test)]
@@ -552,7 +626,7 @@ mod tests {
 
     /// An in-RAM index (the default, unpersisted mode).
     fn in_ram() -> TantivyIndex {
-        let (idx, recovered) = TantivyIndex::new(None);
+        let (idx, recovered) = TantivyIndex::new(None, false);
         assert!(recovered.is_empty(), "a RAM index has nothing to recover");
         idx
     }
@@ -745,7 +819,7 @@ mod tests {
         };
 
         {
-            let (mut idx, recovered) = TantivyIndex::new(Some(dir.clone()));
+            let (mut idx, recovered) = TantivyIndex::new(Some(dir.clone()), false);
             assert!(recovered.is_empty(), "a fresh directory holds no documents");
             idx.upsert(
                 "Agents/topics/rust.md",
@@ -755,7 +829,7 @@ mod tests {
             idx.flush();
         }
 
-        let (idx, recovered) = TantivyIndex::new(Some(dir));
+        let (idx, recovered) = TantivyIndex::new(Some(dir), false);
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].clean_path, "Agents/topics/rust.md");
         assert_eq!(recovered[0].meta.mtime, written.mtime);

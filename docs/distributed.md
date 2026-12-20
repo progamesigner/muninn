@@ -66,6 +66,14 @@ Run `python3 tests/mtls.py` with OpenSSL and the debug binaries to check certifi
 - Search publishes a versioned manifest and content-addressed chunks on its own disk. Followers fetch missing chunks over gRPC, verify them and switch views after staging. The old view remains usable during transfer. Staging hard-links unchanged documents where possible and replaces edited files atomically. Index files remain private. Each generation still walks local metadata and warms the indexes before switching. Allow room for current and previous chunks on the Search PVC. Mount a writable Pod-local temporary volume at `/tmp` (or set `TMPDIR`) for both active and staging trees. These temporary files can be discarded on Pod replacement. Individual gRPC messages are limited to 128 MiB, including manifests and individual Vault documents.
 - A publisher outage pauses new generations. If a local snapshot is corrupt, preserve that directory for diagnosis and restart the affected Search with a fresh private directory and its upstream available. Markdown and Obsidian state require independent backups. Search storage is disposable.
 
+## Incremental indexing
+
+Search records the managed note IDs each document references, including unresolved links. The next build compares their previous targets with the new catalog. Adding a note updates that note and any referrers whose links now resolve. Renaming or deleting a note updates the affected links. An older index without this information can still open. Its first catalog change triggers a conservative scan to collect the missing references.
+
+The publisher waits for Tantivy writers and merges to finish, then serves the same readers it prepared for publication. Temporary index files under `TMPDIR` are disposable. The snapshot store compares small index files with their previous bytes and reuses unchanged chunks. It syncs new chunks, the chunk directory and the temporary manifest before replacing `CURRENT`. Standalone indexes keep their usual disk sync behavior.
+
+Search can reuse one retired document tree once its last reader releases it. This avoids recreating unchanged hard links when the set of paths stays the same. If the paths differ or a reader still holds the previous view, Search starts with a fresh tree. Each replica still checks file metadata and opens the index. Large vaults and slow volume syncs can delay visibility even when only one document needs indexing. Check the `ingested` and `backlinks` counts in the `prepared Search view` log line. They count documents read for indexing in that generation.
+
 ## Monitor replication
 
 Vault sends one notification per pending batch. Search keeps reading the subscription while it builds an index and checks for more changes after each build. Campaign heartbeats use a separate HTTP/2 connection. A follower keeps its current view if a newly elected publisher is behind in the same Vault epoch.
@@ -87,6 +95,17 @@ Each role serves Prometheus text at `GET /metrics`. API applies the same authent
 | API | `muninn_unknown_writes_total` | Writes whose outcome API could not confirm |
 
 Run `python3 -B benches/soak.py --bin-dir target/debug` to test three Search replicas with automatic election. The test spends 30 minutes idle and 30 minutes writing in bursts. It checks all three replicas for each marker, stops the publisher, tests the promoted replica and checks that all three sequences match after the old publisher rejoins. Use `--seconds 100` for a shorter run per phase.
+
+To measure visibility on all three replicas with 10,040 Markdown files, run the following shortened test.
+
+```sh
+python3 -B benches/soak.py --bin-dir target/debug --seconds 15 --notes 2883 \
+  --shared 7156 --edit-samples 3 --timeout 360
+```
+
+`all_replicas_edit_ms` starts before the API write and ends when each of three APIs pinned to different Search replicas has found the marker. The checks run sequentially and include polling delay. `failover_ms` includes the time to find a new marker after stopping the publisher.
+
+For an optimized build, run `cargo build --release --locked --features distributed --bins` and change `--bin-dir` to `target/release`. On a shared RBD host with this workload, the three API edits took 5.22 to 7.24 seconds to reach all three readers, with a median of 5.40 seconds. After stopping the publisher, the promoted replica found the next marker in 7.18 seconds. All three replicas caught up to the same Vault sequence after rejoin. This short run covers failover and visibility. Use the full soak duration to check stability.
 
 ## Measure the effect of a new diary entry
 
@@ -122,14 +141,14 @@ python3 benches/distributed.py --bin-dir target/debug --sizes 200 --shared 500 \
   --edit-samples 3 --propagation-timeout 90
 ```
 
-These medians cover 701 initial files on a shared RBD host. Other jobs ran during the measurements. Both builds served every existing query during diary creation.
+These debug runs used 701 initial files on a shared Linux RBD host. The first two runs overlapped other jobs. For the last run, the three repeats ran separately from the test suite. Each build served every existing query during diary creation.
 
-| Operation | 1.9.0 | 1.10.0-dev |
-| --- | ---: | ---: |
-| Cold start, all four processes | 35.95 s | 20.51 s |
-| Cold start, publisher alone | 31.26 s | 16.46 s |
-| Warm restart, all four processes | 3.38 s | 3.66 s |
-| Diary creation to follower visibility | 7.81 s | 6.32 s |
-| API edit to follower visibility | 8.39 s | 8.38 s |
+| Median | 1.9.0 | 1.10.0-dev before incremental changes | With incremental changes |
+| --- | ---: | ---: | ---: |
+| Cold start, all four processes | 35.95 s | 20.51 s | 7.63 s |
+| Cold start, publisher alone | 31.26 s | 16.46 s | 3.88 s |
+| Warm restart, all four processes | 3.38 s | 3.66 s | 3.46 s |
+| Diary creation to follower visibility | 7.81 s | 6.32 s | 2.74 s |
+| API edit to follower visibility | 8.39 s | 8.38 s | 3.48 s |
 
-Cold startup improved the most. Warm restarts took slightly longer and existing note edits still took about eight seconds to reach the follower.
+Over nine edits, the 95th percentile for visibility on the follower fell from 11.33 to 4.55 seconds. During the three diary additions, all 489 existing recall requests succeeded. The slowest took 15.9 ms. These measurements cover loopback calls and local disk activity. They exclude Obsidian Sync and cluster networking.

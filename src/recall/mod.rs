@@ -24,6 +24,8 @@
 #[cfg(feature = "recall-tantivy")]
 pub(crate) mod persist;
 mod simple;
+#[cfg(feature = "distributed")]
+mod staging;
 #[cfg(feature = "recall-tantivy")]
 mod tantivy;
 
@@ -164,6 +166,12 @@ pub(crate) trait BackendIndex: Send {
     /// Persist a batch of upserts/removals. A no-op for backends that mutate in
     /// place; the tantivy backend commits and reloads its reader here.
     fn flush(&mut self) {}
+    #[cfg(feature = "distributed")]
+    fn seal(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    #[cfg(feature = "distributed")]
+    fn set_links(&mut self, _links: tantivy::Links) {}
     fn set_revision(&mut self, _revision: Option<[u8; 32]>) {}
     fn revision(&self) -> Option<[u8; 32]> {
         None
@@ -393,6 +401,30 @@ impl RecallEngine {
     pub fn warm(&self) {
         let mut state = self.state.lock().expect("recall state poisoned");
         self.ensure_built(&mut state);
+    }
+
+    // Publication needs quiescent files. Keep the loaded readers for the new view.
+    #[cfg(feature = "distributed")]
+    pub(crate) fn seal_snapshot(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.storage.resolver().is_read_view(),
+            "expected a snapshot"
+        );
+        let mut state = self.state.lock().expect("recall state poisoned");
+        let EngineState {
+            shared,
+            scopes,
+            channels,
+            ..
+        } = &mut *state;
+        for index in shared
+            .iter_mut()
+            .chain(scopes.values_mut())
+            .chain(channels.values_mut())
+        {
+            index.backend.seal()?;
+        }
+        Ok(())
     }
 
     fn ensure_built(&self, state: &mut EngineState) {
@@ -717,13 +749,33 @@ impl RecallEngine {
         // Only the tantivy arm can seed a manifest (persistence is tantivy-only).
         #[cfg_attr(not(feature = "recall-tantivy"), allow(unused_mut))]
         let mut manifest = BTreeMap::new();
+        #[cfg_attr(not(feature = "distributed"), allow(unused_mut))]
+        let mut catalog_paths = None;
         let backend: Box<dyn BackendIndex> = match self.effective {
             RecallBackendKind::Simple => Box::new(simple::SimpleIndex::default()),
             #[cfg(feature = "recall-tantivy")]
             RecallBackendKind::Tantivy => {
                 let dir = self.persist.as_ref().and_then(|p| p.region_dir(&region));
-                let (index, recovered) = tantivy::TantivyIndex::new(dir);
+                #[cfg(feature = "distributed")]
+                let staged = self.storage.resolver().is_read_view();
+                #[cfg(not(feature = "distributed"))]
+                let staged = false;
+                let (index, recovered) = tantivy::TantivyIndex::new(dir, staged);
                 manifest = self.seed_manifest(&region, recovered);
+                #[cfg(feature = "distributed")]
+                let mut index = index;
+                #[cfg(feature = "distributed")]
+                if let Some(mut links) = index.links.take() {
+                    for meta in manifest.values_mut() {
+                        meta.referenced_ids = Some(
+                            links
+                                .references
+                                .remove(&meta.clean_path)
+                                .unwrap_or_default(),
+                        );
+                    }
+                    catalog_paths = Some(links.targets);
+                }
                 Box::new(index)
             }
             // Without the feature, `new` never resolves the effective backend to
@@ -737,7 +789,7 @@ impl RecallEngine {
             region,
             manifest,
             catalog_revision,
-            catalog_paths: None,
+            catalog_paths,
             backend,
             last_reconcile: None,
             seen_generation: 0,
@@ -979,6 +1031,32 @@ fn reconcile_with(idx: &mut RegionIndex, storage: &Storage, ingested: &AtomicU64
         idx.backend.set_revision(revision);
     }
     if dirty || revision_changed {
+        #[cfg(feature = "distributed")]
+        if storage.resolver().is_read_view()
+            && let (Some(revision), Some(paths)) = (revision, &idx.catalog_paths)
+            && idx.manifest.values().all(|m| m.referenced_ids.is_some())
+        {
+            // A commit only needs the previous paths of IDs this region actually references.
+            let mut links = tantivy::Links {
+                revision,
+                references: BTreeMap::new(),
+                targets: HashMap::new(),
+            };
+            for meta in idx.manifest.values() {
+                let ids = meta.referenced_ids.as_ref().unwrap();
+                if !ids.is_empty() {
+                    links
+                        .references
+                        .insert(meta.clean_path.clone(), ids.clone());
+                    for id in ids {
+                        if let Some(path) = paths.get(id) {
+                            links.targets.insert(id.clone(), path.clone());
+                        }
+                    }
+                }
+            }
+            idx.backend.set_links(links);
+        }
         idx.backend.flush();
     }
     idx.last_reconcile = Some(Instant::now());
@@ -1937,11 +2015,28 @@ mod tests {
         max_resident_scopes: usize,
         scheme: &str,
     ) -> RecallEngine {
+        build_persisted_engine(vault, index_dir, max_resident_scopes, scheme, false)
+    }
+
+    #[cfg(feature = "recall-tantivy")]
+    fn build_persisted_engine(
+        vault: &std::path::Path,
+        index_dir: Option<&std::path::Path>,
+        max_resident_scopes: usize,
+        scheme: &str,
+        _snapshot: bool,
+    ) -> RecallEngine {
         let resolver = PathResolver::new(
             vault.canonicalize().unwrap(),
             camino::Utf8PathBuf::from("Agents"),
             Scheme::parse(scheme).unwrap(),
         );
+        #[cfg(feature = "distributed")]
+        let resolver = if _snapshot {
+            resolver.into_read_view().unwrap()
+        } else {
+            resolver
+        };
         let storage = Arc::new({
             let locks = std::sync::Arc::new(
                 crate::write_locks::WriteLocks::new(
@@ -1961,6 +2056,79 @@ mod tests {
             index_dir: index_dir.map(|p| p.to_path_buf()),
         };
         RecallEngine::new(storage, config).unwrap()
+    }
+
+    #[cfg(feature = "distributed")]
+    #[test]
+    fn snapshots_only_reindex_changed_notes_and_their_referrers() {
+        let vault = persistence_vault();
+        let index = TempDir::new().unwrap();
+        let warm = || {
+            let engine = build_persisted_engine(
+                vault.path(),
+                Some(index.path()),
+                256,
+                "<agent>.<user>",
+                true,
+            );
+            let backlinks = crate::backlink::BacklinkEngine::new(
+                engine.storage.clone(),
+                BOTH.to_vec(),
+                &engine.config,
+            );
+            engine.warm();
+            engine.seal_snapshot().unwrap();
+            backlinks.warm();
+            (engine.ingested_count(), backlinks.ingested_count())
+        };
+        assert_eq!(warm(), (5, 7));
+        vault
+            .child("Agents/@jarvis.tony/topics/new.383d24a2011d14ac.md")
+            .write_str("first addition")
+            .unwrap();
+        assert_eq!(warm(), (1, 1));
+        assert_eq!(warm(), (0, 0));
+
+        let root = vault.path().join("Agents/@jarvis.tony/topics");
+        let referrer = root.join("new.383d24a2011d14ac.md");
+        std::fs::write(&referrer, "See [[old.1111111111111111]].").unwrap();
+        assert_eq!(warm(), (1, 1));
+        let target = root.join("target.1111111111111111.md");
+        std::fs::write(&target, "target content").unwrap();
+        assert_eq!(warm(), (2, 2));
+        let moved = root.join("moved.1111111111111111.md");
+        std::fs::rename(target, &moved).unwrap();
+        assert_eq!(warm(), (2, 2));
+        let check = |expected| {
+            let engine = build_persisted_engine(
+                vault.path(),
+                Some(index.path()),
+                256,
+                "<agent>.<user>",
+                true,
+            );
+            let backlinks = crate::backlink::BacklinkEngine::new(
+                engine.storage.clone(),
+                BOTH.to_vec(),
+                &engine.config,
+            );
+            let sources = backlinks.backlinks("jarvis.tony", "Agents/@/topics/moved");
+            assert_eq!(
+                sources.iter().any(|s| s == "Agents/@/topics/new.md"),
+                expected
+            );
+            engine.warm();
+            engine.seal_snapshot().unwrap();
+            let hits = engine.recall("jarvis.tony", BOTH, &query("moved")).unwrap();
+            assert_eq!(
+                hits.hits.iter().any(|h| h.path == "Agents/@/topics/new.md"),
+                expected
+            );
+        };
+        check(true);
+        std::fs::remove_file(moved).unwrap();
+        assert_eq!(warm(), (1, 1));
+        check(false);
     }
 
     /// A two-scope vault with a shared note: five notes in total.

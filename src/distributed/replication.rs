@@ -1,6 +1,5 @@
 //! Stage complete generations privately. A failed sync never replaces a live view.
 use super::metrics;
-use crate::backlink::BacklinkEngine;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path};
@@ -24,6 +23,7 @@ struct Replica {
     peer: Peer,
     follower: bool,
     current: Option<Manifest>,
+    retired: Option<(Manifest, TempDir)>,
     wake: tokio::sync::watch::Sender<()>,
     assignment: Option<(Peer, Leader)>,
 }
@@ -57,6 +57,7 @@ pub(super) fn start(
         peer: upstream.clone(),
         follower,
         current: None,
+        retired: None,
         wake,
         assignment: None,
     };
@@ -91,8 +92,11 @@ pub(super) fn start(
 impl Replica {
     fn recover(&mut self) -> Result<()> {
         if let Some(m) = self.store.current()? {
-            match self.stage(Some(&m)) {
-                Ok(work) => self.install(m, work, None)?,
+            match self.stage(Some(&m), None) {
+                Ok(work) => {
+                    let server = self.open(work.path())?;
+                    self.install(m, work, server);
+                }
                 Err(error) => {
                     tracing::warn!(%error, "repairing incomplete local snapshot from upstream")
                 }
@@ -239,10 +243,13 @@ impl Replica {
                 let data = rt.block_on(client.chunk(request))?.into_inner().data;
                 self.store.put(&hash, &data)?;
             }
-            let work = self.stage(Some(&next))?;
+            let retired = self.retired.take();
+            let work = self.stage(Some(&next), retired)?;
+            let server = self.open(work.path())?;
             self.verify()?;
             self.store.activate(&next)?;
-            return self.install(next, work, None);
+            self.install(next, work, server);
+            return Ok(());
         }
 
         let cursor = self.current.as_ref().map(|m| &m.cursor);
@@ -254,7 +261,8 @@ impl Replica {
         if !delta.reset && cursor == Some(&delta.cursor) {
             return Ok(());
         }
-        let work = self.stage(self.current.as_ref())?;
+        let retired = self.retired.take();
+        let work = self.stage(self.current.as_ref(), retired)?;
         let root = work.path().join("vault");
         if delta.reset
             && let Some(old) = &self.current
@@ -327,8 +335,7 @@ impl Replica {
             fs::rename(work.path().join("index"), work.path().join("stale"))?;
             fs::create_dir(work.path().join("index"))?;
         }
-        // Drop the Tantivy writers before packing, but keep this generation's warmed backlinks.
-        let backlinks = self.open(work.path(), None)?.toolbox.backlink_engine();
+        let server = self.open(work.path())?;
         self.verify()?;
         let next = match &self.current {
             Some(prior) if !delta.reset => {
@@ -337,12 +344,27 @@ impl Replica {
             }
             _ => self.store.publish(work.path(), delta.cursor)?,
         };
-        self.install(next, work, Some(backlinks))
+        self.install(next, work, server);
+        Ok(())
     }
 
-    fn stage(&self, manifest: Option<&Manifest>) -> Result<TempDir> {
+    fn stage(
+        &self,
+        manifest: Option<&Manifest>,
+        retired: Option<(Manifest, TempDir)>,
+    ) -> Result<TempDir> {
         let work = tempfile::Builder::new().prefix("view-").tempdir()?;
         if let Some(m) = manifest {
+            if let Some((old, dir)) = retired {
+                match self.store.reuse_vault(m, work.path(), &old, dir.path()) {
+                    Ok(true) => return Ok(work),
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "discarding retired staging tree");
+                        return self.stage(Some(m), None);
+                    }
+                }
+            }
             let previous = self.active.read().unwrap().clone();
             if let (Some(prior), Some(dir)) = (
                 &self.current,
@@ -361,7 +383,7 @@ impl Replica {
         Ok(work)
     }
 
-    fn open(&self, work: &Path, backlinks: Option<Arc<BacklinkEngine>>) -> Result<MuninnServer> {
+    fn open(&self, work: &Path) -> Result<MuninnServer> {
         let mut cfg = self.config.clone();
         let vault = work.join("vault");
         for path in [
@@ -377,48 +399,42 @@ impl Replica {
         cfg.root_dir = vault;
         cfg.recall.index_dir = Some(work.join("index"));
         cfg.recall.freshness = Duration::MAX;
-        let reuse = backlinks.is_some();
-        let server = MuninnServer::new_snapshot(&cfg, backlinks)?;
+        let server = MuninnServer::new_snapshot(&cfg)?;
         let engine = server
             .toolbox
             .recall_engine()
             .context("missing recall engine")?;
-        if reuse {
+        let backlinks = server.toolbox.backlink_engine();
+        std::thread::scope(|scope| {
+            scope.spawn(|| backlinks.warm());
             engine.warm();
-        } else {
-            std::thread::scope(|scope| {
-                scope.spawn(|| server.toolbox.backlink_engine().warm());
-                engine.warm();
-            });
-        }
+        });
+        engine.seal_snapshot()?;
         tracing::info!(
             ingested = engine.ingested_count(),
-            reuse,
+            backlinks = backlinks.ingested_count(),
             "prepared Search view"
         );
         Ok(server)
     }
 
-    fn install(
-        &mut self,
-        manifest: Manifest,
-        work: TempDir,
-        backlinks: Option<Arc<BacklinkEngine>>,
-    ) -> Result<()> {
-        let server = self.open(work.path(), backlinks)?;
+    fn install(&mut self, manifest: Manifest, work: TempDir, server: MuninnServer) {
         let view = Arc::new(View {
             server,
             cursor: Some(manifest.cursor.clone()),
             _work: Some(work),
         });
-        let old = self.active.write().unwrap().replace(view);
+        let old = {
+            let mut active = self.active.write().unwrap();
+            metrics::SEQUENCE.store(manifest.cursor.sequence, Relaxed);
+            metrics::SYNCS.fetch_add(1, Relaxed);
+            active.replace(view)
+        };
         self.wake.send_replace(());
-        drop(old);
         tracing::info!(sequence = manifest.cursor.sequence, "search view ready");
-        metrics::SEQUENCE.store(manifest.cursor.sequence, Relaxed);
-        metrics::SYNCS.fetch_add(1, Relaxed);
-        self.current = Some(manifest);
-        Ok(())
+        // Never recycle a directory while an earlier request still holds its view.
+        let work = old.and_then(Arc::into_inner).and_then(|view| view._work);
+        self.retired = self.current.replace(manifest).zip(work);
     }
 }
 

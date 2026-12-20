@@ -124,14 +124,6 @@ fn digest(data: &[u8]) -> String {
     hex
 }
 
-fn atomic_file(dir: &Path, name: &str, data: &[u8]) -> Result<()> {
-    let mut tmp = NamedTempFile::new_in(dir)?;
-    tmp.write_all(data)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(dir.join(name))?;
-    Ok(())
-}
-
 fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     File::open(dir)?.sync_all()?;
@@ -143,6 +135,7 @@ fn sync_dir(dir: &Path) -> Result<()> {
 pub struct Store {
     root: PathBuf,
     chunks: PathBuf,
+    synced: std::sync::Mutex<HashSet<String>>,
 }
 
 impl Store {
@@ -153,7 +146,11 @@ impl Store {
             chunks.symlink_metadata()?.is_dir(),
             "invalid chunk directory"
         );
-        Ok(Self { root, chunks })
+        Ok(Self {
+            root,
+            chunks,
+            synced: Default::default(),
+        })
     }
 
     pub fn current(&self) -> Result<Option<Manifest>> {
@@ -186,7 +183,16 @@ impl Store {
             data.len() <= CHUNK_BYTES && digest(data) == hash,
             "invalid snapshot chunk"
         );
-        atomic_file(&self.chunks, hash, data)
+        self.stage_chunk(hash, data)
+    }
+
+    fn stage_chunk(&self, hash: &str, data: &[u8]) -> Result<()> {
+        let mut tmp = NamedTempFile::new_in(&self.chunks)?;
+        tmp.write_all(data)?;
+        let mut synced = self.synced.lock().unwrap();
+        synced.remove(hash);
+        tmp.persist(self.chunks.join(hash))?;
+        Ok(())
     }
 
     pub fn missing(&self, manifest: &Manifest) -> Result<Vec<String>> {
@@ -214,7 +220,7 @@ impl Store {
             );
             Self::collect(&dir, name, &mut manifest)?;
         }
-        self.pack(work, &mut manifest)?;
+        self.pack(work, &mut manifest, None)?;
         manifest.validate()?;
         self.commit(&manifest, None)?;
         Ok(manifest)
@@ -246,7 +252,7 @@ impl Store {
                 manifest.files.insert(name, Record::new(meta)?);
             }
         }
-        self.pack(work, &mut manifest)?;
+        self.pack(work, &mut manifest, Some(prior))?;
         for (name, record) in &prior.files {
             if let Some(relative) = name.strip_prefix("vault/")
                 && !changed.contains(relative)
@@ -286,13 +292,14 @@ impl Store {
     fn save_chunk(&self, data: &[u8]) -> Result<String> {
         let hash = digest(data);
         if self.fetch(&hash).is_err() {
-            atomic_file(&self.chunks, &hash, data)?;
+            self.stage_chunk(&hash, data)?;
         }
         Ok(hash)
     }
 
     // Group adjacent small notes to avoid a network round trip and fsync per note.
-    fn pack(&self, work: &Path, manifest: &mut Manifest) -> Result<()> {
+    fn pack(&self, work: &Path, manifest: &mut Manifest, prior: Option<&Manifest>) -> Result<()> {
+        let mut cached = None;
         let mut pending = Vec::<&mut Record>::new();
         let mut buf = Vec::with_capacity(CHUNK_BYTES);
         for (name, record) in &mut manifest.files {
@@ -301,6 +308,28 @@ impl Store {
             }
             let mut file = File::open(work.join(name))?;
             let standalone = record.size >= CHUNK_BYTES as u64;
+            // Keep unchanged small index files in their original chunks, even across metadata edits.
+            if !standalone
+                && name.starts_with("index/")
+                && let Some(old) = prior.and_then(|m| m.files.get(name))
+                && old.size == record.size
+                && let [hash] = old.chunks.as_slice()
+            {
+                if cached.as_ref().is_none_or(|(key, _)| *key != hash) {
+                    cached = self.fetch(hash).ok().map(|data| (hash, data));
+                }
+                if let Some((_, bytes)) = &cached {
+                    let mut current = vec![0; record.size as usize];
+                    file.read_exact(&mut current)?;
+                    if bytes.get(old.offset..old.offset + current.len()) == Some(current.as_slice())
+                    {
+                        record.offset = old.offset;
+                        record.chunks.clone_from(&old.chunks);
+                        continue;
+                    }
+                    std::io::Seek::rewind(&mut file)?;
+                }
+            }
             // Stable path boundaries keep insertions from shifting every subsequent chunk.
             if !pending.is_empty()
                 && (standalone
@@ -352,11 +381,43 @@ impl Store {
         if let Some(old) = &previous {
             ensure!(!manifest.cursor.precedes(&old.cursor), "snapshot rollback");
         }
-        sync_dir(&self.chunks)?;
-        atomic_file(&self.root, "CURRENT", &serde_json::to_vec(manifest)?)?;
-        sync_dir(&self.root)?;
-        // In-flight clients that fall more than one generation behind can restart at CURRENT.
         let mut keep = manifest.hashes();
+        let mut next = NamedTempFile::new_in(&self.root)?;
+        next.write_all(&serde_json::to_vec(manifest)?)?;
+        // Flush chunk contents, their names and the unpublished manifest before switching CURRENT.
+        let mut synced = self.synced.lock().unwrap();
+        let hashes: Vec<_> = keep
+            .iter()
+            .copied()
+            .filter(|h| !synced.contains(*h))
+            .collect();
+        std::thread::scope(|scope| -> Result<()> {
+            let directory = scope.spawn(|| sync_dir(&self.chunks));
+            let workers: Vec<_> = hashes
+                .chunks(hashes.len().div_ceil(4).max(1))
+                .map(|batch| {
+                    scope.spawn(move || -> Result<()> {
+                        for hash in batch {
+                            let path = self.chunks.join(hash);
+                            ensure!(path.symlink_metadata()?.is_file(), "invalid chunk file");
+                            File::options().write(true).open(path)?.sync_all()?;
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            next.as_file().sync_all()?;
+            directory.join().expect("chunk directory sync panicked")?;
+            for worker in workers {
+                worker.join().expect("chunk sync panicked")?;
+            }
+            Ok(())
+        })?;
+        next.persist(self.root.join("CURRENT"))?;
+        sync_dir(&self.root)?;
+        *synced = keep.iter().map(|h| (*h).to_owned()).collect();
+        drop(synced);
+        // In-flight clients that fall more than one generation behind can restart at CURRENT.
         if let Some(old) = &previous {
             keep.extend(old.hashes());
         }
@@ -375,7 +436,7 @@ impl Store {
 
     /// Restore into a private staging directory; writable index files must never alias chunks.
     pub fn restore(&self, manifest: &Manifest, work: &Path) -> Result<()> {
-        self.stage(manifest, work, None)
+        self.stage(manifest, work, None, None)
     }
 
     /// The previous vault must be immutable. Replace linked files before changing data or mtime.
@@ -386,7 +447,25 @@ impl Store {
         prior: &Manifest,
         previous_work: &Path,
     ) -> Result<()> {
-        self.stage(manifest, work, Some((prior, previous_work)))
+        self.stage(manifest, work, Some((prior, previous_work)), None)
+    }
+
+    // A retired vault can skip every unchanged hard link for ordinary content edits.
+    pub fn reuse_vault(
+        &self,
+        manifest: &Manifest,
+        work: &Path,
+        prior: &Manifest,
+        retired: &Path,
+    ) -> Result<bool> {
+        fn names(m: &Manifest) -> impl Iterator<Item = &String> {
+            m.files.keys().filter(|name| name.starts_with("vault/"))
+        }
+        if !names(prior).eq(names(manifest)) {
+            return Ok(false);
+        }
+        self.stage(manifest, work, None, Some((prior, retired)))?;
+        Ok(true)
     }
 
     fn stage(
@@ -394,6 +473,7 @@ impl Store {
         manifest: &Manifest,
         work: &Path,
         previous: Option<(&Manifest, &Path)>,
+        retired: Option<(&Manifest, &Path)>,
     ) -> Result<()> {
         manifest.validate()?;
         fs::create_dir_all(work)?;
@@ -401,13 +481,29 @@ impl Store {
             work.symlink_metadata()?.is_dir() && fs::read_dir(work)?.next().is_none(),
             "expected empty snapshot staging directory"
         );
-        fs::create_dir(work.join("vault"))?;
+        if let Some((_, dir)) = retired {
+            fs::rename(dir.join("vault"), work.join("vault"))?;
+        } else {
+            fs::create_dir(work.join("vault"))?;
+        }
         fs::create_dir(work.join("index"))?;
         let mut last_parent = None;
         let mut cached_hash = "";
         let mut data = Vec::new();
         for (name, record) in &manifest.files {
             let path = work.join(name);
+            if let Some((prior, _)) = retired
+                && name.starts_with("vault/")
+            {
+                let meta = regular_file(work, name)?.context("missing retired document")?;
+                if prior.files.get(name) == Some(record)
+                    && meta.len() == record.size
+                    && meta.modified()? == record.modified
+                {
+                    continue;
+                }
+                fs::remove_file(&path)?;
+            }
             let parent = Path::new(name)
                 .parent()
                 .context("missing snapshot parent")?;
@@ -535,6 +631,9 @@ mod tests {
             },
         );
         assert!(store.activate(&invalid).is_err());
+        // Losing a chunk before the sync barrier must not advance CURRENT.
+        assert!(store.commit(&invalid, Some(&first)).is_err());
+        assert_eq!(store.current()?.as_ref(), Some(&first));
         assert!(store.put(&hash, b"wrong").is_err());
         assert!(store.fetch("../CURRENT").is_err());
         store.put(&hash, b"document")?;
@@ -592,6 +691,7 @@ mod tests {
         fs::create_dir_all(vault.join("sub"))?;
         fs::create_dir_all(work.join("index"))?;
         fs::write(work.join("index/meta"), "old")?;
+        fs::write(work.join("index/segment.store"), "unchanged segment")?;
         fs::write(vault.join("a"), "old")?;
         fs::write(vault.join("b"), "keep")?;
         fs::write(vault.join("sub/c"), "delete")?;
@@ -610,6 +710,10 @@ mod tests {
         let changed = HashSet::from(["a".into(), "sub/c".into(), "sub/d".into()]);
         let next = store.publish_incremental(&work, cursor(2), &prior, &changed)?;
         assert_eq!(next.files["vault/b"], prior.files["vault/b"]);
+        assert_eq!(
+            next.files["index/segment.store"],
+            prior.files["index/segment.store"]
+        );
         assert!(
             store
                 .publish_incremental(&work, cursor(3), &prior, &changed)
@@ -685,6 +789,41 @@ mod tests {
             assert_eq!(old.modified()?, prior.files[name].modified);
         }
         assert_eq!(fs::read(stage.join("vault/missing"))?, b"vault/missing");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retired_tree_reuses_unchanged_files_without_modifying_active_links() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir()?;
+        let work = dir.path().join("work");
+        fs::create_dir_all(work.join("vault"))?;
+        fs::create_dir_all(work.join("index"))?;
+        fs::write(work.join("vault/edit.md"), "old")?;
+        fs::write(work.join("vault/keep.md"), "same")?;
+        let store = Store::new(dir.path().join("store"))?;
+        let prior = store.publish(&work, cursor(1))?;
+        let retired = dir.path().join("retired");
+        store.restore(&prior, &retired)?;
+        let keep = fs::metadata(retired.join("vault/keep.md"))?.ino();
+        let active = dir.path().join("active.md");
+        fs::hard_link(retired.join("vault/edit.md"), &active)?;
+        fs::write(work.join("vault/edit.md"), "new")?;
+        let next = store.publish_incremental(
+            &work,
+            cursor(2),
+            &prior,
+            &HashSet::from(["edit.md".into()]),
+        )?;
+        let stage = dir.path().join("stage");
+        assert!(store.reuse_vault(&next, &stage, &prior, &retired)?);
+        assert_eq!(fs::metadata(stage.join("vault/keep.md"))?.ino(), keep);
+        assert_eq!(fs::read(stage.join("vault/edit.md"))?, b"new");
+        assert_eq!(fs::read(active)?, b"old");
+        fs::remove_file(work.join("vault/edit.md"))?;
+        let removed = store.publish(&work, cursor(3))?;
+        assert!(!store.reuse_vault(&removed, &retired, &next, &stage)?);
         Ok(())
     }
 
