@@ -48,14 +48,11 @@ jobs:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
 
-    # Read OCI labels from the crate manifest.
     - id: crate
-      name: Read authors and documentation from Cargo.toml
+      name: Read version from Cargo.toml
       run: |
         meta=$(cargo metadata --no-deps --format-version 1)
         echo "version=$(echo "$meta" | jq -r '.packages[0].version')" >> "$GITHUB_OUTPUT"
-        echo "authors=$(echo "$meta" | jq -r '.packages[0].authors | join(", ")')" >> "$GITHUB_OUTPUT"
-        echo "documentation=$(echo "$meta" | jq -r '.packages[0].documentation')" >> "$GITHUB_OUTPUT"
 
     - name: Compute labels
       id: meta
@@ -63,8 +60,9 @@ jobs:
       with:
         images: ghcr.io/progamesigner/muninn
         labels: |
-          org.opencontainers.image.authors=${{ steps.crate.outputs.authors }}
-          org.opencontainers.image.documentation=${{ steps.crate.outputs.documentation }}
+          org.opencontainers.image.authors=Yang Sheng Han <progamesigner@gmail.com>
+          org.opencontainers.image.description=MCP server for durable agent memory in a scoped Markdown vault
+          org.opencontainers.image.url=https://github.com/${{ github.repository }}
           org.opencontainers.image.vendor=progamesigner
           org.opencontainers.image.version=${{ steps.crate.outputs.version }}
 
