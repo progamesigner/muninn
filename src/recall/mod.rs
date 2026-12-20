@@ -2036,6 +2036,23 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "recall-tantivy")]
+    #[test]
+    fn restored_replica_reuses_its_index_at_a_different_mount_point() {
+        let vault = persistence_vault();
+        let index = TempDir::new().unwrap();
+        let engine = persisted_engine(vault.path(), Some(index.path()), 256, "<agent>.<user>");
+        engine.warm();
+        assert_eq!(engine.ingested_count(), 5);
+        drop(engine);
+        let replica = TempDir::new().unwrap();
+        let moved = replica.path().join("mirror");
+        std::fs::rename(vault.path(), &moved).unwrap();
+        let reopened = persisted_engine(&moved, Some(index.path()), 256, "<agent>.<user>");
+        reopened.warm();
+        assert_eq!(reopened.ingested_count(), 0);
+    }
+
     /// Everything that changed while the server was down is reconciled on the next
     /// start, and only that.
     #[cfg(feature = "recall-tantivy")]

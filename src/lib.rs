@@ -26,3 +26,5 @@ pub mod write_locks;
 
 pub use error::{ErrorCode, MuninnError};
 pub use mcp::MuninnServer;
+#[cfg(feature = "distributed")]
+pub mod distributed;

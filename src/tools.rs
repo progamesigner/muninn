@@ -495,7 +495,7 @@ impl Toolbox {
     /// Only well-formed keys are checked here — missing or malformed scope keys
     /// fall through to [`Toolbox::scope_map`]'s own validation and its standard
     /// `missing_scope`/`invalid_argument` errors.
-    fn check_grant(&self, args: &JsonObject, grant: &Grant) -> Result<(), MuninnError> {
+    pub(crate) fn check_grant(&self, args: &JsonObject, grant: &Grant) -> Result<(), MuninnError> {
         if matches!(grant, Grant::AllScopes) {
             return Ok(());
         }
@@ -758,7 +758,7 @@ impl Toolbox {
     /// Validate that `scope` carries exactly the scheme's placeholder keys
     /// (non-empty) and is within the per-request `grant`. Shared by the render
     /// surfaces, which reject an unauthorized scope before any file IO.
-    fn check_render_scope(
+    pub(crate) fn check_render_scope(
         &self,
         scope: &BTreeMap<String, String>,
         grant: &Grant,

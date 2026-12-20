@@ -1,5 +1,6 @@
 [package]
 name = "muninn"
+default-run = "muninn"
 version = "1.8.2"
 edition = "2024"
 description = "An MCP server fronting a plain-markdown vault for multi-tenant agent memory."
@@ -20,6 +21,7 @@ name = "muninn"
 path = "src/lib.rs"
 
 [features]
+distributed = ["transport-http", "recall-tantivy", "dep:tonic", "dep:rustls", "dep:tokio-stream", "dep:tonic-prost", "dep:prost", "dep:tonic-prost-build", "dep:protoc-bin-vendored", "serde/rc"]
 default = ["transport-http"]
 transport-http = ["dep:axum", "rmcp/transport-streamable-http-server"]
 # The opt-in tantivy recall backend (BM25 ranking + frontmatter property filters).
@@ -29,6 +31,11 @@ transport-http = ["dep:axum", "rmcp/transport-streamable-http-server"]
 recall-tantivy = ["dep:tantivy"]
 
 [dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
+tonic = { version = "0.14", features = ["tls-ring"], optional = true }
+tokio-stream = { version = "0.1", features = ["net", "sync"], optional = true }
+tonic-prost = { version = "0.14", optional = true }
+prost = { version = "0.14", optional = true }
 rmcp = { version = "3.5", features = ["server", "transport-io"] }
 tokio = { version = "1.52", features = ["macros", "rt-multi-thread", "fs", "signal", "io-std"] }
 tracing = "0.1.44"
@@ -71,3 +78,22 @@ rmcp = { version = "3.5", features = [
 ] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 tokio = { version = "1.52", features = ["full"] }
+
+[[bin]]
+name = "muninn-api"
+path = "src/bin/api.rs"
+required-features = ["distributed"]
+
+[[bin]]
+name = "muninn-vault"
+path = "src/bin/vault.rs"
+required-features = ["distributed"]
+
+[[bin]]
+name = "muninn-search"
+path = "src/bin/search.rs"
+required-features = ["distributed"]
+
+[build-dependencies]
+tonic-prost-build = { version = "0.14", optional = true }
+protoc-bin-vendored = { version = "3", optional = true }
