@@ -1060,6 +1060,10 @@ impl BacklinkEngine {
         let Ok(bytes) = serde_json::to_vec(&snap) else {
             return;
         };
+        // Serialization is deterministic, so equal bytes mean nothing changed.
+        if std::fs::read(dir.join(SNAPSHOT_FILE)).is_ok_and(|old| old == bytes) {
+            return;
+        }
         // Temp file + rename, so a crash mid-write cannot leave a torn snapshot.
         let tmp = dir.join(format!("{SNAPSHOT_FILE}.tmp"));
         if std::fs::write(&tmp, &bytes).is_ok() {
@@ -1900,6 +1904,48 @@ mod tests {
         assert!(
             warm.backlinks("jarvis.tony", "Agents/@/notes/smemo")
                 .is_empty()
+        );
+    }
+
+    /// Reopening an unchanged vault must not rewrite any snapshot file: Search
+    /// reopens every view on each sync, and those rewrites wore out SD cards.
+    #[cfg(all(unix, feature = "recall-tantivy"))]
+    #[test]
+    fn reopening_an_unchanged_vault_rewrites_no_snapshot() {
+        use std::os::unix::fs::MetadataExt;
+        let vault = fixture_vault();
+        let index = TempDir::new().unwrap();
+        let identity = |root: &std::path::Path| -> Vec<(PathBuf, u64)> {
+            walk_files(root)
+                .into_iter()
+                .map(|p| {
+                    let ino = std::fs::metadata(&p).unwrap().ino();
+                    (p, ino)
+                })
+                .collect()
+        };
+
+        persisted_engine(vault.path(), Some(index.path()), 256, "<agent>.<user>").warm();
+        let before = identity(index.path());
+        assert!(!before.is_empty(), "the cold build persists snapshots");
+
+        persisted_engine(vault.path(), Some(index.path()), 256, "<agent>.<user>").warm();
+        assert_eq!(
+            identity(index.path()),
+            before,
+            "an unchanged snapshot is not rewritten"
+        );
+
+        // A real edit still reaches disk.
+        let note = vault
+            .path()
+            .join("Agents/@jarvis.tony/notes/plain.c40ab8fd4093e52e.md");
+        std::fs::write(&note, "now links [[Lang/go]]").unwrap();
+        persisted_engine(vault.path(), Some(index.path()), 256, "<agent>.<user>").warm();
+        assert_ne!(
+            identity(index.path()),
+            before,
+            "a changed snapshot is rewritten"
         );
     }
 
