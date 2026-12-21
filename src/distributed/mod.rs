@@ -68,10 +68,14 @@ struct Peer {
 
 impl Peer {
     fn new(url: String, role: Role) -> Result<Self> {
-        let mut secret: tonic::metadata::MetadataValue<_> = security::token(role)?.parse()?;
+        Self::connect(security::endpoint(url)?, &security::token(role)?)
+    }
+    /// Each Peer owns a separate HTTP/2 connection.
+    fn connect(endpoint: tonic::transport::Endpoint, token: &str) -> Result<Self> {
+        let mut secret: tonic::metadata::MetadataValue<_> = token.parse()?;
         secret.set_sensitive(true);
         Ok(Self {
-            channel: security::endpoint(url)?
+            channel: endpoint
                 .connect_timeout(Duration::from_secs(1))
                 .http2_keep_alive_interval(Duration::from_secs(10))
                 .keep_alive_timeout(Duration::from_secs(5))

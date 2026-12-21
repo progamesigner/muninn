@@ -61,7 +61,9 @@ pub(super) fn start(
         Some(url) => url,
         None => std::env::var("MUNINN_VAULT_URL")?,
     };
-    let upstream = Peer::new(url, Role::Search)?;
+    let upstream = Peer::new(url.clone(), Role::Search)?;
+    // Data traffic can make h2 close its connection; the election must not share it.
+    let elector = Peer::new(url, Role::Search)?;
     let mut replica = Replica {
         config,
         active,
@@ -81,7 +83,7 @@ pub(super) fn start(
                     tokio::task::block_in_place(|| replica.recover())?;
                 }
                 if let Some(url) = &advertised {
-                    replica.run_election(&upstream, url).await
+                    replica.run_election(&upstream, &elector, url).await
                 } else {
                     replica.consume().await
                 }
@@ -109,22 +111,8 @@ impl Replica {
         Ok(())
     }
 
-    async fn run_election(&mut self, vault: &Peer, url: &str) -> Result<()> {
-        use tokio_stream::wrappers::IntervalStream;
-        let candidate = Candidate {
-            url: url.to_owned(),
-        };
-        // Tonic may keep polling the request body after its response stream is dropped.
-        let campaign = Arc::new(());
-        let live = Arc::downgrade(&campaign);
-        let heartbeat = IntervalStream::new(tokio::time::interval(Duration::from_secs(2)))
-            .take_while(move |_| live.upgrade().is_some())
-            .map(move |_| candidate.clone());
-        let mut stream = vault
-            .client()
-            .campaign(vault.request(heartbeat))
-            .await?
-            .into_inner();
+    async fn run_election(&mut self, vault: &Peer, elector: &Peer, url: &str) -> Result<()> {
+        let (mut stream, _campaign) = campaign(elector, url).await?;
         let mut leader = stream.message().await?.context("election closed")?;
         loop {
             self.follower = leader.url != url;
@@ -380,6 +368,26 @@ impl Replica {
     }
 }
 
+/// Join the election; dropping the returned guard ends the heartbeat.
+async fn campaign(elector: &Peer, url: &str) -> Result<(tonic::Streaming<Leader>, Arc<()>)> {
+    use tokio_stream::wrappers::IntervalStream;
+    let candidate = Candidate {
+        url: url.to_owned(),
+    };
+    // Tonic may keep polling the request body after its response stream is dropped.
+    let campaign = Arc::new(());
+    let live = Arc::downgrade(&campaign);
+    let heartbeat = IntervalStream::new(tokio::time::interval(Duration::from_secs(2)))
+        .take_while(move |_| live.upgrade().is_some())
+        .map(move |_| candidate.clone());
+    let stream = elector
+        .client()
+        .campaign(elector.request(heartbeat))
+        .await?
+        .into_inner();
+    Ok((stream, campaign))
+}
+
 /// Wait for a change event or the audit, then absorb further events until the
 /// interval since the previous sync has passed, so each burst costs one sync.
 async fn next_sync<S, T, E>(events: &mut S, last: Option<Instant>, interval: Duration) -> Result<()>
@@ -420,6 +428,177 @@ mod tests {
     fn events() -> (mpsc::UnboundedSender<Result<(), std::io::Error>>, Events) {
         let (tx, rx) = mpsc::unbounded_channel();
         (tx, UnboundedReceiverStream::new(rx))
+    }
+
+    mod flood {
+        use super::super::super::wire::{self, cluster_server::Cluster};
+        use super::*;
+        use std::pin::Pin;
+        use tokio::sync::watch;
+        use tonic::{Request, Response, Status};
+
+        type Out<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
+
+        /// h2 closes a connection after about 10,000 unread 5-byte frames.
+        pub const FRAMES: usize = 30_000;
+
+        /// A Vault that floods every subscriber and re-announces the leader on demand.
+        pub struct Vault {
+            pub leader: watch::Sender<u32>,
+        }
+
+        #[tonic::async_trait]
+        impl Cluster for Vault {
+            type SubscribeStream = Out<wire::Empty>;
+            type CampaignStream = Out<Leader>;
+            async fn subscribe(
+                &self,
+                _: Request<wire::Empty>,
+            ) -> Result<Response<Self::SubscribeStream>, Status> {
+                // Yielding between events sends each one in its own DATA frame, as Vault does.
+                let flood = tokio_stream::iter(0..FRAMES)
+                    .then(|_| async {
+                        tokio::task::yield_now().await;
+                        Ok(wire::Empty {})
+                    })
+                    .chain(tokio_stream::pending());
+                Ok(Response::new(Box::pin(flood)))
+            }
+            async fn campaign(
+                &self,
+                request: Request<tonic::Streaming<Candidate>>,
+            ) -> Result<Response<Self::CampaignStream>, Status> {
+                let mut heartbeats = request.into_inner();
+                tokio::spawn(async move { while let Some(Ok(_)) = heartbeats.next().await {} });
+                let terms = tokio_stream::wrappers::WatchStream::new(self.leader.subscribe());
+                Ok(Response::new(Box::pin(terms.map(|term| {
+                    Ok(Leader {
+                        url: "http://leader".into(),
+                        term: term.to_string(),
+                        epoch: "e".into(),
+                    })
+                }))))
+            }
+            async fn probe(
+                &self,
+                _: Request<wire::Empty>,
+            ) -> Result<Response<wire::Empty>, Status> {
+                Ok(Response::new(wire::Empty {}))
+            }
+            async fn verify(&self, _: Request<Leader>) -> Result<Response<wire::Empty>, Status> {
+                Err(Status::unimplemented(""))
+            }
+            async fn execute(
+                &self,
+                _: Request<wire::Call>,
+            ) -> Result<Response<wire::Reply>, Status> {
+                Err(Status::unimplemented(""))
+            }
+            async fn changes(&self, _: Request<Payload>) -> Result<Response<Payload>, Status> {
+                Err(Status::unimplemented(""))
+            }
+            async fn documents(
+                &self,
+                _: Request<wire::DocumentBatch>,
+            ) -> Result<Response<wire::Bodies>, Status> {
+                Err(Status::unimplemented(""))
+            }
+            async fn document(
+                &self,
+                _: Request<DocumentRequest>,
+            ) -> Result<Response<Payload>, Status> {
+                Err(Status::unimplemented(""))
+            }
+            async fn snapshot(&self, _: Request<Payload>) -> Result<Response<Payload>, Status> {
+                Err(Status::unimplemented(""))
+            }
+            async fn chunk(&self, _: Request<ChunkRequest>) -> Result<Response<Payload>, Status> {
+                Err(Status::unimplemented(""))
+            }
+        }
+
+        /// Serve a flooding Vault and return a factory for independent connections to it.
+        pub async fn serve() -> (watch::Sender<u32>, impl Fn() -> Peer) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let (leader, _) = watch::channel(0);
+            let service = wire::cluster_server::ClusterServer::new(Vault {
+                leader: leader.clone(),
+            });
+            tokio::spawn(
+                tonic::transport::Server::builder()
+                    .add_service(service)
+                    .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+            );
+            let connect = move || {
+                Peer::connect(
+                    tonic::transport::Endpoint::from_shared(url.clone()).unwrap(),
+                    "t",
+                )
+                .unwrap()
+            };
+            (leader, connect)
+        }
+
+        /// Wait for the next announcement on a campaign stream.
+        pub async fn next_term(stream: &mut tonic::Streaming<Leader>) -> Result<String> {
+            let leader = tokio::time::timeout(Duration::from_secs(10), stream.message())
+                .await??
+                .context("election closed")?;
+            Ok(leader.term)
+        }
+    }
+
+    /// Let a flood reach the client while nothing reads the subscription.
+    async fn flood_unread(data: &Peer) -> tonic::Streaming<super::super::wire::Empty> {
+        let events = data
+            .client()
+            .subscribe(data.request(super::super::wire::Empty {}))
+            .await
+            .unwrap()
+            .into_inner();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        events
+    }
+
+    #[tokio::test]
+    async fn an_unread_flood_closes_a_shared_campaign_connection() {
+        let (leader, connect) = flood::serve().await;
+        let shared = connect();
+        let (mut stream, _guard) = campaign(&shared, "http://me").await.unwrap();
+        assert_eq!(flood::next_term(&mut stream).await.unwrap(), "0");
+        let _events = flood_unread(&shared).await;
+        leader.send_replace(1);
+        let error = flood::next_term(&mut stream).await.unwrap_err();
+        assert!(
+            format!("{error:?}").contains("too_many_data_frames"),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_campaign_survives_an_unread_flood_on_the_data_connection() {
+        let (leader, connect) = flood::serve().await;
+        let (elector, data) = (connect(), connect());
+        let (mut stream, _guard) = campaign(&elector, "http://me").await.unwrap();
+        assert_eq!(flood::next_term(&mut stream).await.unwrap(), "0");
+        let mut events = flood_unread(&data).await;
+        leader.send_replace(1);
+        assert_eq!(flood::next_term(&mut stream).await.unwrap(), "1");
+        // The flood did close the data connection; only the election was spared.
+        let end = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match events.message().await {
+                    Ok(Some(_)) => continue,
+                    other => break other,
+                }
+            }
+        });
+        let error = end.await.unwrap().unwrap_err();
+        assert!(
+            format!("{error:?}").contains("too_many_data_frames"),
+            "{error:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
