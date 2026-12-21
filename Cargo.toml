@@ -77,7 +77,7 @@ rmcp = { version = "3.5", features = [
     "transport-streamable-http-client-reqwest",
 ] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
-tokio = { version = "1.52", features = ["full"] }
+tokio = { version = "1.52", features = ["full", "test-util"] }
 
 [[bin]]
 name = "muninn-api"

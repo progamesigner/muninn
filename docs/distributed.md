@@ -37,6 +37,8 @@ Each release build produces a binary and a GHCR image under `ghcr.io/progamesign
 | `muninn-search` publisher | One fixed instance | Set `MUNINN_VAULT_URL`. Give it a private, persistent `MUNINN_SEARCH_DIR`. |
 | `muninn-search` followers | One or more replicas | Set `MUNINN_INDEXER_URL` to the publisher alone. Give each replica a separate search directory. |
 
+Each Search instance rebuilds its view at most once per `MUNINN_SEARCH_SYNC_INTERVAL_MS` (default `30000`, 30 seconds). Writes that arrive within that interval go into the next view together. Set it to `0` to sync as soon as each burst settles, at the cost of rewriting a view for every burst.
+
 Use a dedicated RBD volume per persistent instance. Keep the publisher behind a separate Service from the read pool. The presence of `MUNINN_INDEXER_URL` selects follower mode. These examples use a fixed publisher. For automatic failover use the settings below. Keep at least one ready reader available across rollouts. A follower with an empty disk needs a running publisher to start. A reader with a valid saved generation can restart without either upstream.
 
 Only expose API to clients. Configure its usual HTTP host allowlist and bearer or token grants. Use matching versions, channel definitions, scheme, policy, timezone and visibility settings across the roles. Mount custom external templates at the same paths on Search replicas.

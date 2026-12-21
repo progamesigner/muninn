@@ -14,6 +14,15 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use tempfile::TempDir;
 use tokio::runtime::Handle;
+use tokio::time::Instant;
+use tokio_stream::{Stream, StreamExt};
+
+/// Default for `MUNINN_SEARCH_SYNC_INTERVAL_MS`: the least time between two syncs.
+const DEFAULT_SYNC_INTERVAL: Duration = Duration::from_secs(30);
+/// Even an overdue sync waits this long so a burst of writes lands in one view.
+const SETTLE: Duration = Duration::from_millis(40);
+/// The audit covers lost filesystem events even when the stream stays silent.
+const AUDIT: Duration = Duration::from_secs(1800);
 
 struct Replica {
     config: Config,
@@ -24,6 +33,8 @@ struct Replica {
     current: Option<Manifest>,
     wake: tokio::sync::watch::Sender<()>,
     assignment: Option<(Peer, Leader)>,
+    interval: Duration,
+    last_sync: Option<Instant>,
 }
 
 pub(super) fn start(
@@ -38,6 +49,13 @@ pub(super) fn start(
         indexer.is_none() || advertised.is_none(),
         "choose either election or fixed follower"
     );
+    let interval = match std::env::var("MUNINN_SEARCH_SYNC_INTERVAL_MS") {
+        Ok(ms) if !ms.is_empty() => Duration::from_millis(
+            ms.parse()
+                .context("MUNINN_SEARCH_SYNC_INTERVAL_MS must be a non-negative integer")?,
+        ),
+        _ => DEFAULT_SYNC_INTERVAL,
+    };
     let follower = indexer.is_some();
     let url = match indexer {
         Some(url) => url,
@@ -53,6 +71,8 @@ pub(super) fn start(
         current: None,
         wake,
         assignment: None,
+        interval,
+        last_sync: None,
     };
     tokio::spawn(async move {
         loop {
@@ -90,7 +110,7 @@ impl Replica {
     }
 
     async fn run_election(&mut self, vault: &Peer, url: &str) -> Result<()> {
-        use tokio_stream::{StreamExt, wrappers::IntervalStream};
+        use tokio_stream::wrappers::IntervalStream;
         let candidate = Candidate {
             url: url.to_owned(),
         };
@@ -149,13 +169,8 @@ impl Replica {
             .await?
             .into_inner();
         loop {
-            // The audit covers lost filesystem events even when the stream stays silent.
-            if let Ok(next) =
-                tokio::time::timeout(Duration::from_secs(1800), events.message()).await
-            {
-                next?.context("subscription closed")?;
-                tokio::time::sleep(Duration::from_millis(40)).await;
-            }
+            next_sync(&mut events, self.last_sync, self.interval).await?;
+            self.last_sync = Some(Instant::now());
             tokio::task::block_in_place(|| self.sync())?;
         }
     }
@@ -365,6 +380,24 @@ impl Replica {
     }
 }
 
+/// Wait for a change event or the audit, then absorb further events until the
+/// interval since the previous sync has passed, so each burst costs one sync.
+async fn next_sync<S, T, E>(events: &mut S, last: Option<Instant>, interval: Duration) -> Result<()>
+where
+    S: Stream<Item = Result<T, E>> + Unpin,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    if let Ok(next) = tokio::time::timeout(AUDIT, events.next()).await {
+        next.context("subscription closed")??;
+    }
+    let due = Instant::now() + SETTLE;
+    let due = last.map_or(due, |last| due.max(last + interval));
+    // A failing stream still gets this sync; the next call reports the failure.
+    while let Ok(Some(Ok(_))) = tokio::time::timeout_at(due, events.next()).await {}
+    tokio::time::sleep_until(due).await;
+    Ok(())
+}
+
 fn replace(path: &Path, bytes: &[u8], modified: std::time::SystemTime) -> Result<()> {
     let parent = path.parent().context("no parent")?;
     fs::create_dir_all(parent)?;
@@ -374,4 +407,80 @@ fn replace(path: &Path, bytes: &[u8], modified: std::time::SystemTime) -> Result
     temp.as_file().set_modified(modified)?;
     temp.persist(path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::UnboundedReceiverStream;
+
+    type Events = UnboundedReceiverStream<Result<(), std::io::Error>>;
+
+    fn events() -> (mpsc::UnboundedSender<Result<(), std::io::Error>>, Events) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (tx, UnboundedReceiverStream::new(rx))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_within_the_interval_triggers_one_sync() {
+        let (tx, mut stream) = events();
+        let interval = Duration::from_secs(30);
+        let start = Instant::now();
+        // The previous sync just ran; five writes arrive over the next twenty seconds.
+        let writer = tokio::spawn(async move {
+            for _ in 0..5 {
+                tx.send(Ok(())).unwrap();
+                tokio::time::sleep(Duration::from_secs(4)).await;
+            }
+            tx
+        });
+        next_sync(&mut stream, Some(start), interval).await.unwrap();
+        assert_eq!(Instant::now() - start, interval);
+        let _tx = writer.await.unwrap();
+        // Every event was absorbed, so nothing else is pending until the audit.
+        let idle = tokio::time::timeout(AUDIT / 2, next_sync(&mut stream, Some(start), interval));
+        assert!(
+            idle.await.is_err(),
+            "the burst must not trigger a second sync"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_overdue_sync_only_waits_to_settle() {
+        let (tx, mut stream) = events();
+        let start = Instant::now();
+        let last = start - Duration::from_secs(60);
+        tx.send(Ok(())).unwrap();
+        next_sync(&mut stream, Some(last), Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!(Instant::now() - start, SETTLE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_stream_syncs_at_the_audit() {
+        let (_tx, mut stream) = events();
+        let start = Instant::now();
+        next_sync(&mut stream, None, Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!(Instant::now() - start, AUDIT + SETTLE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_stream_still_syncs_then_reports() {
+        let (tx, mut stream) = events();
+        tx.send(Ok(())).unwrap();
+        tx.send(Err(std::io::Error::other("lost"))).unwrap();
+        drop(tx);
+        next_sync(&mut stream, None, Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert!(
+            next_sync(&mut stream, None, Duration::from_secs(30))
+                .await
+                .is_err()
+        );
+    }
 }
