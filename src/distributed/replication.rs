@@ -150,12 +150,13 @@ impl Replica {
     }
 
     async fn consume(&mut self) -> Result<()> {
-        let mut events = self
+        let events = self
             .peer
             .client()
             .subscribe(self.peer.request(Empty {}))
             .await?
             .into_inner();
+        let (mut events, _drain) = drain(events);
         loop {
             next_sync(&mut events, self.last_sync, self.interval).await?;
             self.last_sync = Some(Instant::now());
@@ -388,6 +389,43 @@ async fn campaign(elector: &Peer, url: &str) -> Result<(tonic::Streaming<Leader>
     Ok((stream, campaign))
 }
 
+/// Aborts its task when dropped.
+struct Abort(tokio::task::JoinHandle<()>);
+
+impl Drop for Abort {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Read `events` on a separate task so unread frames never pile up on the connection
+/// during a sync. At most one event waits; it stands for every change since the last sync.
+fn drain<S, T, E>(mut events: S) -> (tokio_stream::wrappers::ReceiverStream<Result<(), E>>, Abort)
+where
+    S: Stream<Item = Result<T, E>> + Send + Unpin + 'static,
+    T: Send,
+    E: Send + 'static,
+{
+    use tokio::sync::mpsc::error::TrySendError;
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let task = tokio::spawn(async move {
+        while let Some(event) = events.next().await {
+            match event {
+                Ok(_) => {
+                    if let Err(TrySendError::Closed(_)) = tx.try_send(Ok(())) {
+                        return;
+                    }
+                }
+                Err(error) => {
+                    let _ = tx.send(Err(error)).await;
+                    return;
+                }
+            }
+        }
+    });
+    (tokio_stream::wrappers::ReceiverStream::new(rx), Abort(task))
+}
+
 /// Wait for a change event or the audit, then absorb further events until the
 /// interval since the previous sync has passed, so each burst costs one sync.
 async fn next_sync<S, T, E>(events: &mut S, last: Option<Instant>, interval: Duration) -> Result<()>
@@ -445,6 +483,7 @@ mod tests {
         /// A Vault that floods every subscriber and re-announces the leader on demand.
         pub struct Vault {
             pub leader: watch::Sender<u32>,
+            pub sent: Arc<std::sync::atomic::AtomicUsize>,
         }
 
         #[tonic::async_trait]
@@ -456,10 +495,15 @@ mod tests {
                 _: Request<wire::Empty>,
             ) -> Result<Response<Self::SubscribeStream>, Status> {
                 // Yielding between events sends each one in its own DATA frame, as Vault does.
+                let sent = self.sent.clone();
                 let flood = tokio_stream::iter(0..FRAMES)
-                    .then(|_| async {
-                        tokio::task::yield_now().await;
-                        Ok(wire::Empty {})
+                    .then(move |_| {
+                        let sent = sent.clone();
+                        async move {
+                            tokio::task::yield_now().await;
+                            sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            Ok(wire::Empty {})
+                        }
                     })
                     .chain(tokio_stream::pending());
                 Ok(Response::new(Box::pin(flood)))
@@ -518,12 +562,18 @@ mod tests {
         }
 
         /// Serve a flooding Vault and return a factory for independent connections to it.
-        pub async fn serve() -> (watch::Sender<u32>, impl Fn() -> Peer) {
+        pub async fn serve() -> (
+            watch::Sender<u32>,
+            impl Fn() -> Peer,
+            Arc<std::sync::atomic::AtomicUsize>,
+        ) {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
             let (leader, _) = watch::channel(0);
+            let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let service = wire::cluster_server::ClusterServer::new(Vault {
                 leader: leader.clone(),
+                sent: sent.clone(),
             });
             tokio::spawn(
                 tonic::transport::Server::builder()
@@ -537,7 +587,7 @@ mod tests {
                 )
                 .unwrap()
             };
-            (leader, connect)
+            (leader, connect, sent)
         }
 
         /// Wait for the next announcement on a campaign stream.
@@ -563,7 +613,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unread_flood_closes_a_shared_campaign_connection() {
-        let (leader, connect) = flood::serve().await;
+        let (leader, connect, _) = flood::serve().await;
         let shared = connect();
         let (mut stream, _guard) = campaign(&shared, "http://me").await.unwrap();
         assert_eq!(flood::next_term(&mut stream).await.unwrap(), "0");
@@ -578,7 +628,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_campaign_survives_an_unread_flood_on_the_data_connection() {
-        let (leader, connect) = flood::serve().await;
+        let (leader, connect, _) = flood::serve().await;
         let (elector, data) = (connect(), connect());
         let (mut stream, _guard) = campaign(&elector, "http://me").await.unwrap();
         assert_eq!(flood::next_term(&mut stream).await.unwrap(), "0");
@@ -599,6 +649,39 @@ mod tests {
             format!("{error:?}").contains("too_many_data_frames"),
             "{error:?}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flood_during_a_long_sync_is_drained_into_one_sync() {
+        let (_leader, connect, sent) = flood::serve().await;
+        let data = connect();
+        let events = data
+            .client()
+            .subscribe(data.request(super::super::wire::Empty {}))
+            .await
+            .unwrap()
+            .into_inner();
+        let (mut events, _drain) = drain(events);
+        // A sync blocks this worker, as `consume` does, until Vault has sent every event.
+        tokio::task::block_in_place(|| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while sent.load(std::sync::atomic::Ordering::Relaxed) < flood::FRAMES {
+                assert!(std::time::Instant::now() < deadline, "flood stalled");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        // The connection survived far more frames than h2 tolerates unread.
+        data.client()
+            .probe(data.request(super::super::wire::Empty {}))
+            .await
+            .unwrap();
+        next_sync(&mut events, None, Duration::ZERO).await.unwrap();
+        let again = tokio::time::timeout(
+            Duration::from_secs(1),
+            next_sync(&mut events, None, Duration::ZERO),
+        );
+        assert!(again.await.is_err(), "the whole flood must cost one sync");
     }
 
     #[tokio::test(start_paused = true)]
