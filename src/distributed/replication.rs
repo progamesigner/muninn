@@ -102,7 +102,10 @@ impl Replica {
     fn recover(&mut self) -> Result<()> {
         if let Some(m) = self.store.current()? {
             match self.stage(Some(&m)) {
-                Ok(work) => self.install(m, work)?,
+                Ok(work) => {
+                    let server = self.prepare(work.path())?;
+                    self.install(m, work, server)?
+                }
                 Err(error) => {
                     tracing::warn!(%error, "repairing incomplete local snapshot from upstream")
                 }
@@ -192,9 +195,10 @@ impl Replica {
                 self.store.put(&hash, &data)?;
             }
             let work = self.stage(Some(&next))?;
+            let server = self.prepare(work.path())?;
             self.verify()?;
             self.store.activate(&next)?;
-            return self.install(next, work);
+            return self.install(next, work, server);
         }
 
         let cursor = self.current.as_ref().map(|m| &m.cursor);
@@ -285,15 +289,13 @@ impl Replica {
             fs::rename(work.path().join("index"), work.path().join("stale"))?;
             fs::create_dir(work.path().join("index"))?;
         }
-        {
-            let server = self.open(work.path())?;
-            server
-                .toolbox
-                .recall_engine()
-                .context("missing recall engine")?
-                .warm();
-            server.toolbox.backlink_engine().warm();
-        }
+        let server = self.prepare(work.path())?;
+        // Publication copies the index files, so no merge may still be rewriting them.
+        server
+            .toolbox
+            .recall_engine()
+            .context("missing recall engine")?
+            .settle();
         self.verify()?;
         let next = match &self.current {
             Some(prior) if !delta.reset => {
@@ -302,7 +304,7 @@ impl Replica {
             }
             _ => self.store.publish(work.path(), delta.cursor)?,
         };
-        self.install(next, work)
+        self.install(next, work, server)
     }
 
     fn stage(&self, manifest: Option<&Manifest>) -> Result<TempDir> {
@@ -345,9 +347,9 @@ impl Replica {
         Ok(MuninnServer::new_snapshot(&cfg)?)
     }
 
-    fn install(&mut self, manifest: Manifest, work: TempDir) -> Result<()> {
-        let server = self.open(work.path())?;
-        // Cold opens and verification must finish off the request path.
+    /// Open and warm a server over `work`; cold opens must finish off the request path.
+    fn prepare(&self, work: &Path) -> Result<MuninnServer> {
+        let server = self.open(work)?;
         let engine = server
             .toolbox
             .recall_engine()
@@ -355,6 +357,10 @@ impl Replica {
         engine.warm();
         server.toolbox.backlink_engine().warm();
         tracing::info!(ingested = engine.ingested_count(), "prepared Search view");
+        Ok(server)
+    }
+
+    fn install(&mut self, manifest: Manifest, work: TempDir, server: MuninnServer) -> Result<()> {
         let view = Arc::new(View {
             server,
             cursor: Some(manifest.cursor.clone()),
@@ -484,6 +490,8 @@ mod tests {
         pub struct Vault {
             pub leader: watch::Sender<u32>,
             pub sent: Arc<std::sync::atomic::AtomicUsize>,
+            /// Note bodies by vault path, served as one change set.
+            pub notes: Vec<(String, Vec<u8>)>,
         }
 
         #[tonic::async_trait]
@@ -539,13 +547,43 @@ mod tests {
                 Err(Status::unimplemented(""))
             }
             async fn changes(&self, _: Request<Payload>) -> Result<Response<Payload>, Status> {
-                Err(Status::unimplemented(""))
+                let files = self
+                    .notes
+                    .iter()
+                    .map(|(path, body)| super::super::super::journal::Entry {
+                        path: path.clone(),
+                        revision: Some(
+                            crate::storage::content_version(body)["sha256:".len()..].to_owned(),
+                        ),
+                        modified: Some(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(9)),
+                    })
+                    .collect();
+                let delta = Delta {
+                    cursor: super::super::super::Cursor {
+                        epoch: "e".into(),
+                        sequence: 1,
+                    },
+                    reset: false,
+                    files,
+                };
+                Ok(Response::new(Payload {
+                    data: serde_json::to_vec(&delta).unwrap(),
+                }))
             }
             async fn documents(
                 &self,
-                _: Request<wire::DocumentBatch>,
+                request: Request<wire::DocumentBatch>,
             ) -> Result<Response<wire::Bodies>, Status> {
-                Err(Status::unimplemented(""))
+                let bodies = request
+                    .into_inner()
+                    .documents
+                    .iter()
+                    .map(|doc| {
+                        let (_, body) = self.notes.iter().find(|(p, _)| *p == doc.path).unwrap();
+                        body.clone()
+                    })
+                    .collect();
+                Ok(Response::new(wire::Bodies { bodies }))
             }
             async fn document(
                 &self,
@@ -567,6 +605,16 @@ mod tests {
             impl Fn() -> Peer,
             Arc<std::sync::atomic::AtomicUsize>,
         ) {
+            serve_notes(Vec::new()).await
+        }
+
+        pub async fn serve_notes(
+            notes: Vec<(String, Vec<u8>)>,
+        ) -> (
+            watch::Sender<u32>,
+            impl Fn() -> Peer,
+            Arc<std::sync::atomic::AtomicUsize>,
+        ) {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
             let (leader, _) = watch::channel(0);
@@ -574,6 +622,7 @@ mod tests {
             let service = wire::cluster_server::ClusterServer::new(Vault {
                 leader: leader.clone(),
                 sent: sent.clone(),
+                notes,
             });
             tokio::spawn(
                 tonic::transport::Server::builder()
@@ -682,6 +731,65 @@ mod tests {
             next_sync(&mut events, None, Duration::ZERO),
         );
         assert!(again.await.is_err(), "the whole flood must cost one sync");
+    }
+
+    /// A publisher over `root` that has synced nothing yet.
+    fn publisher(root: &Path, peer: Peer) -> Replica {
+        use clap::Parser;
+        let vault = root.join("empty");
+        fs::create_dir_all(&vault).unwrap();
+        let cli = crate::config::Cli::try_parse_from([
+            "muninn".as_ref(),
+            "--root-dir".as_ref(),
+            vault.as_os_str(),
+            "--lock-dir".as_ref(),
+            root.join("locks").as_os_str(),
+        ])
+        .unwrap();
+        let mut config = Config::from_cli_and_env(&cli).unwrap();
+        config.recall.backend = crate::config::RecallBackendKind::Tantivy;
+        config.recall.index_dir = None;
+        Replica {
+            config,
+            active: Active::default(),
+            store: Arc::new(Store::new(root.join("snapshots")).unwrap()),
+            peer,
+            follower: false,
+            current: None,
+            wake: tokio::sync::watch::Sender::new(()),
+            assignment: None,
+            interval: Duration::ZERO,
+            last_sync: None,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_publisher_installs_the_server_that_indexed_and_publishes_a_complete_index() {
+        let notes: Vec<_> = (0..3)
+            .map(|n| {
+                (
+                    format!("Lang/n{n}.md"),
+                    format!("note {n} mentions word{n}").into_bytes(),
+                )
+            })
+            .collect();
+        let (_leader, connect, _) = flood::serve_notes(notes.clone()).await;
+        let root = tempfile::tempdir().unwrap();
+        let mut replica = publisher(root.path(), connect());
+        tokio::task::block_in_place(|| replica.sync()).unwrap();
+
+        let view = replica.active.read().unwrap().clone().unwrap();
+        let engine = view.server.toolbox.recall_engine().unwrap();
+        // A second server over the persisted index would have read no note at all.
+        assert_eq!(engine.ingested_count(), notes.len() as u64);
+
+        // The published snapshot restores into an index that already covers every note.
+        let manifest = replica.store.current().unwrap().unwrap();
+        let restored = root.path().join("restored");
+        replica.store.restore(&manifest, &restored).unwrap();
+        let server = replica.prepare(&restored).unwrap();
+        let engine = server.toolbox.recall_engine().unwrap();
+        assert_eq!(engine.ingested_count(), 0, "the restored index is complete");
     }
 
     #[tokio::test(start_paused = true)]

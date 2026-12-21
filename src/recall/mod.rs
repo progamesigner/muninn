@@ -164,6 +164,9 @@ pub(crate) trait BackendIndex: Send {
     /// Persist a batch of upserts/removals. A no-op for backends that mutate in
     /// place; the tantivy backend commits and reloads its reader here.
     fn flush(&mut self) {}
+    /// Finish background work and release writers until the next write; discards
+    /// uncommitted changes. A no-op for backends without files.
+    fn settle(&mut self) {}
     fn set_revision(&mut self, _revision: Option<[u8; 32]>) {}
     fn revision(&self) -> Option<[u8; 32]> {
         None
@@ -393,6 +396,25 @@ impl RecallEngine {
     pub fn warm(&self) {
         let mut state = self.state.lock().expect("recall state poisoned");
         self.ensure_built(&mut state);
+    }
+
+    /// Wait for background merges and release every index writer, so the index
+    /// files stay unchanged until the next write. Call after `warm`.
+    pub fn settle(&self) {
+        let mut state = self.state.lock().expect("recall state poisoned");
+        let EngineState {
+            shared,
+            channels,
+            scopes,
+            ..
+        } = &mut *state;
+        for idx in shared
+            .iter_mut()
+            .chain(channels.values_mut())
+            .chain(scopes.values_mut())
+        {
+            idx.backend.settle();
+        }
     }
 
     fn ensure_built(&self, state: &mut EngineState) {

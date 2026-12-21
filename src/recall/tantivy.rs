@@ -38,6 +38,7 @@ const WRITER_HEAP: usize = 30_000_000;
 
 /// The schema's field handles, resolved by name so an index opened from disk is
 /// read through its own schema rather than through positional assumptions.
+#[derive(Clone, Copy)]
 struct Fields {
     path: Field,
     path_text: Field,
@@ -90,7 +91,8 @@ impl Fields {
 
 pub(crate) struct TantivyIndex {
     index: Index,
-    writer: IndexWriter,
+    /// Released by `settle` and reopened by the next write.
+    writer: Option<IndexWriter>,
     revision: Option<[u8; 32]>,
     reader: IndexReader,
     fields: Fields,
@@ -170,12 +172,26 @@ impl TantivyIndex {
         Ok(TantivyIndex {
             revision,
             index,
-            writer,
+            writer: Some(writer),
             reader,
             fields,
             #[cfg(test)]
             flush_count: 0,
         })
+    }
+
+    /// The writer, reopened when `settle` released it.
+    fn writer(&mut self) -> Option<&mut IndexWriter> {
+        if self.writer.is_none() {
+            match self.index.writer(WRITER_HEAP) {
+                Ok(writer) => self.writer = Some(writer),
+                Err(error) => {
+                    tracing::warn!(%error, "recall index writer unavailable");
+                    return None;
+                }
+            }
+        }
+        self.writer.as_mut()
     }
 
     /// Read `(clean_path, mtime, size)` off every live document, straight from the
@@ -285,25 +301,30 @@ impl TantivyIndex {
 
 impl BackendIndex for TantivyIndex {
     fn upsert(&mut self, clean_path: &str, body: &str, meta: SourceMeta) {
+        let fields = self.fields;
+        let Some(writer) = self.writer() else {
+            return;
+        };
         // delete-then-add (the delete carries an earlier opstamp, so the new doc
         // survives the next commit) makes this an upsert keyed by `path`.
-        self.writer
-            .delete_term(Term::from_field_text(self.fields.path, clean_path));
+        writer.delete_term(Term::from_field_text(fields.path, clean_path));
         let parsed = frontmatter::parse(body);
         let props_json = serde_json::to_string(&parsed.props).unwrap_or_else(|_| "{}".to_string());
         let mut doc = TantivyDocument::default();
-        doc.add_text(self.fields.path, clean_path);
-        doc.add_text(self.fields.path_text, clean_path);
-        doc.add_text(self.fields.body, &parsed.body);
-        doc.add_text(self.fields.props_json, &props_json);
-        doc.add_u64(self.fields.mtime, mtime_to_nanos(meta.mtime));
-        doc.add_u64(self.fields.size, meta.size);
-        let _ = self.writer.add_document(doc);
+        doc.add_text(fields.path, clean_path);
+        doc.add_text(fields.path_text, clean_path);
+        doc.add_text(fields.body, &parsed.body);
+        doc.add_text(fields.props_json, &props_json);
+        doc.add_u64(fields.mtime, mtime_to_nanos(meta.mtime));
+        doc.add_u64(fields.size, meta.size);
+        let _ = writer.add_document(doc);
     }
 
     fn remove(&mut self, clean_path: &str) {
-        self.writer
-            .delete_term(Term::from_field_text(self.fields.path, clean_path));
+        let path = self.fields.path;
+        if let Some(writer) = self.writer() {
+            writer.delete_term(Term::from_field_text(path, clean_path));
+        }
     }
 
     fn revision(&self) -> Option<[u8; 32]> {
@@ -319,7 +340,11 @@ impl BackendIndex for TantivyIndex {
         {
             self.flush_count += 1;
         }
-        let Ok(mut commit) = self.writer.prepare_commit() else {
+        // Without a writer nothing is pending.
+        let Some(writer) = self.writer.as_mut() else {
+            return;
+        };
+        let Ok(mut commit) = writer.prepare_commit() else {
             return;
         };
         if let Some(revision) = self.revision {
@@ -327,6 +352,14 @@ impl BackendIndex for TantivyIndex {
         }
         if commit.commit().is_ok() {
             let _ = self.reader.reload();
+        }
+    }
+
+    fn settle(&mut self) {
+        if let Some(writer) = self.writer.take()
+            && let Err(error) = writer.wait_merging_threads()
+        {
+            tracing::warn!(%error, "recall index merge failed");
         }
     }
 
@@ -764,5 +797,104 @@ mod tests {
         let scan = idx.query(&compiled(Some("borrow"), None, vec![]), usize::MAX);
         assert_eq!(scan.hits.len(), 1);
         assert_eq!(scan.hits[0].clean_path, "Agents/topics/rust.md");
+    }
+
+    /// Every file under `dir` except tantivy's lock files, with its bytes.
+    fn index_files(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.starts_with(".tantivy-"))
+            .map(|name| {
+                let data = std::fs::read(dir.join(&name)).unwrap();
+                (name, data)
+            })
+            .collect()
+    }
+
+    /// Whether another writer could open the index now.
+    fn unlocked(dir: &Path) -> bool {
+        Index::open_in_dir(dir)
+            .unwrap()
+            .writer::<TantivyDocument>(WRITER_HEAP)
+            .is_ok()
+    }
+
+    fn hits(idx: &TantivyIndex, word: &str) -> usize {
+        idx.query(&compiled(Some(word), None, vec![]), usize::MAX)
+            .hits
+            .len()
+    }
+
+    /// Search publishes the index files right after `settle`; a merge still
+    /// running then could swap `meta.json` under the copy.
+    #[test]
+    fn settle_waits_for_merges_and_leaves_a_complete_copy() {
+        // The eighth segment starts tantivy's default merge, still running at `settle`.
+        const NOTES: u64 = 8;
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let dir = tmp.path().join("region");
+        let (mut idx, _) = TantivyIndex::new(Some(dir.clone()));
+        for n in 0..NOTES {
+            idx.upsert(
+                &format!("Agents/n{n}.md"),
+                &format!("word{n} common"),
+                meta(n, n),
+            );
+            // One segment per commit, so merges start in the background.
+            idx.flush();
+        }
+        idx.settle();
+
+        let segments = idx.index.searchable_segment_ids().unwrap();
+        assert!(segments.len() < NOTES as usize, "merges were committed");
+        assert!(unlocked(&dir), "settle releases the writer lock");
+        let copy = index_files(&dir);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(index_files(&dir), copy, "nothing writes after settle");
+        let live: Vec<String> = segments.iter().map(|id| id.uuid_string()).collect();
+        for name in copy.keys() {
+            assert!(
+                name == "meta.json"
+                    || name == ".managed.json"
+                    || live.iter().any(|id| name.starts_with(id.as_str())),
+                "{name} belongs to no committed segment"
+            );
+        }
+
+        let restored_dir = tmp.path().join("restored");
+        std::fs::create_dir(&restored_dir).unwrap();
+        for (name, data) in &copy {
+            std::fs::write(restored_dir.join(name), data).unwrap();
+        }
+        let (restored, recovered) = TantivyIndex::new(Some(restored_dir));
+        assert_eq!(recovered.len(), NOTES as usize);
+        for n in 0..NOTES {
+            assert_eq!(hits(&restored, &format!("word{n}")), 1, "word{n}");
+        }
+    }
+
+    #[test]
+    fn a_write_after_settle_reopens_the_writer() {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let dir = tmp.path().join("region");
+        let (mut idx, _) = TantivyIndex::new(Some(dir.clone()));
+        idx.upsert("Agents/a.md", "alpha", meta(1, 5));
+        idx.flush();
+        idx.settle();
+        assert!(unlocked(&dir));
+
+        idx.upsert("Agents/b.md", "beta", meta(2, 4));
+        idx.remove("Agents/a.md");
+        idx.flush();
+        assert!(!unlocked(&dir), "the write reopened a writer");
+        assert_eq!((hits(&idx, "alpha"), hits(&idx, "beta")), (0, 1));
+        idx.settle();
+        assert!(unlocked(&dir), "settling again releases it");
+        drop(idx);
+
+        let (_, recovered) = TantivyIndex::new(Some(dir));
+        assert_eq!(recovered.len(), 1);
     }
 }
