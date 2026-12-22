@@ -582,7 +582,7 @@ impl Store {
                 remaining -= len as u64;
                 offset = 0;
             }
-            // Both Tantivy and backlink reconciliation use the original mtime and size.
+            // Recall reconciliation compares the original mtime and size.
             file.set_modified(record.modified)?;
         }
         Ok(())

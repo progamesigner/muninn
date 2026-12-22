@@ -130,15 +130,21 @@ impl Replica {
 
     async fn run_election(&mut self, control: &Peer, vault: &Peer, url: &str) -> Result<()> {
         use tokio_stream::{StreamExt, wrappers::IntervalStream};
-        let candidate = Candidate {
-            url: url.to_owned(),
-        };
+        let name = url.to_owned();
+        let active = self.active.clone();
         // Tonic may keep polling the request body after its response stream is dropped.
         let campaign = Arc::new(());
         let live = Arc::downgrade(&campaign);
         let heartbeat = IntervalStream::new(tokio::time::interval(Duration::from_secs(2)))
             .take_while(move |_| live.upgrade().is_some())
-            .map(move |_| candidate.clone());
+            .map(move |_| Candidate {
+                url: name.clone(),
+                open_micros: active
+                    .read()
+                    .unwrap()
+                    .is_some()
+                    .then(|| metrics::OPEN_MICROS.load(Relaxed)),
+            });
         let mut stream = control
             .client()
             .campaign(control.request(heartbeat))
@@ -536,6 +542,7 @@ impl Replica {
     }
 
     fn open(&self, work: &Path) -> Result<MuninnServer> {
+        let start = Instant::now();
         let mut cfg = self.config.clone();
         let vault = work.join("vault");
         for path in [
@@ -556,15 +563,12 @@ impl Replica {
             .toolbox
             .recall_engine()
             .context("missing recall engine")?;
-        let backlinks = server.toolbox.backlink_engine();
-        std::thread::scope(|scope| {
-            scope.spawn(|| backlinks.warm());
-            engine.warm();
-        });
+        engine.warm();
         engine.seal_snapshot()?;
+        metrics::OPEN_MICROS.store(start.elapsed().as_micros() as u64, Relaxed);
         tracing::info!(
             ingested = engine.ingested_count(),
-            backlinks = backlinks.ingested_count(),
+            elapsed = ?start.elapsed(),
             "prepared Search view"
         );
         Ok(server)

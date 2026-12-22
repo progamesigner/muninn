@@ -401,9 +401,14 @@ pub async fn vault() -> Result<()> {
     config.recall.backend = RecallBackendKind::Off;
     config.recall.freshness = Duration::ZERO;
     let journal = Journal::new(config.root_dir.clone())?;
+    let server = MuninnServer::new(&config)?;
+    // Creating or renaming a note needs its referrers; do not make the first caller index them.
+    // A plain thread lets the process exit without waiting for the warm-up.
+    let backlinks = server.toolbox.backlink_engine();
+    std::thread::spawn(move || backlinks.warm());
     let view = View {
         manifest: None,
-        server: MuninnServer::new(&config)?,
+        server,
         _work: None,
     };
     serve(

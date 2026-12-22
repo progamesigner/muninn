@@ -25,7 +25,11 @@ message Call {
 message Reply { bytes result = 1; }
 
 message Empty {}
-message Candidate { string url = 1; }
+message Candidate {
+  string url = 1;
+  // Time spent opening the latest view. Absent until a complete view is being served.
+  optional uint64 open_micros = 2;
+}
 message Leader { string url = 1; string term = 2; string epoch = 3; }
 message DocumentBatch { repeated DocumentRequest documents = 1; }
 message Bodies { repeated bytes bodies = 1; }

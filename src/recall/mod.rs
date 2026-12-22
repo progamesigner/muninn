@@ -2071,34 +2071,28 @@ mod tests {
                 "<agent>.<user>",
                 true,
             );
-            let backlinks = crate::backlink::BacklinkEngine::new(
-                engine.storage.clone(),
-                BOTH.to_vec(),
-                &engine.config,
-            );
             engine.warm();
             engine.seal_snapshot().unwrap();
-            backlinks.warm();
-            (engine.ingested_count(), backlinks.ingested_count())
+            engine.ingested_count()
         };
-        assert_eq!(warm(), (5, 7));
+        assert_eq!(warm(), 5);
         vault
             .child("Agents/@jarvis.tony/topics/new.383d24a2011d14ac.md")
             .write_str("first addition")
             .unwrap();
-        assert_eq!(warm(), (1, 1));
-        assert_eq!(warm(), (0, 0));
+        assert_eq!(warm(), 1);
+        assert_eq!(warm(), 0);
 
         let root = vault.path().join("Agents/@jarvis.tony/topics");
         let referrer = root.join("new.383d24a2011d14ac.md");
         std::fs::write(&referrer, "See [[old.1111111111111111]].").unwrap();
-        assert_eq!(warm(), (1, 1));
+        assert_eq!(warm(), 1);
         let target = root.join("target.1111111111111111.md");
         std::fs::write(&target, "target content").unwrap();
-        assert_eq!(warm(), (2, 2));
+        assert_eq!(warm(), 2);
         let moved = root.join("moved.1111111111111111.md");
         std::fs::rename(target, &moved).unwrap();
-        assert_eq!(warm(), (2, 2));
+        assert_eq!(warm(), 2);
         let check = |expected| {
             let engine = build_persisted_engine(
                 vault.path(),
@@ -2127,7 +2121,7 @@ mod tests {
         };
         check(true);
         std::fs::remove_file(moved).unwrap();
-        assert_eq!(warm(), (1, 1));
+        assert_eq!(warm(), 1);
         check(false);
     }
 

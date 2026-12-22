@@ -63,6 +63,18 @@ impl PersistRoot {
             .join(format!("scope-{:016x}", fnv1a64(scope.as_bytes())));
         claim_dir(&dir, &format!("backlinks-scope:{scope}"))
     }
+
+    /// Remove every persisted backlink index, such as those a Search view inherits
+    /// from a snapshot taken by an older version.
+    #[cfg(feature = "distributed")]
+    pub(crate) fn discard_backlinks(&self) {
+        let dir = self.root.join("backlinks");
+        if let Err(err) = std::fs::remove_dir_all(&dir)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(dir = %dir.display(), %err, "could not remove persisted backlink indexes");
+        }
+    }
 }
 
 /// Delete the index inside a region directory, keeping the directory itself and its

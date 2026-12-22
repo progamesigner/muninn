@@ -34,20 +34,24 @@
 //!
 //! ## Lifecycle (mirrors the recall engine)
 //!
-//! Every scope's index is built eagerly at startup; the engine is updated
-//! synchronously on the server's own write paths and reconciled against
-//! external edits by a stat-diff that a filesystem watcher (and a freshness
-//! window) trigger. Resident scopes are bounded by the recall engine's
-//! `max_resident_scopes`; the least-recently-accessed scope is evicted after
-//! queries. When `MUNINN_RECALL_INDEX_DIR` is set (and the `recall-tantivy`
+//! A query builds its own scope's index if nothing has yet; a server also warms
+//! every scope in the background at startup. The engine is updated synchronously
+//! on the server's own write paths and reconciled against external edits by a
+//! stat-diff that a filesystem watcher (and a freshness window) trigger.
+//! Resident scopes are bounded by the recall engine's `max_resident_scopes`;
+//! the least-recently-accessed scope is evicted after queries. When `MUNINN_RECALL_INDEX_DIR` is set (and the `recall-tantivy`
 //! feature is built), each scope's index is serialized under the recall
 //! fingerprint layer and reopened on restart — a stat-diff reconcile then
 //! replaces a full re-scan. Nothing is written to disk otherwise.
+//!
+//! A distributed Search opens a new read view per generation but answers backlink
+//! queries only while Vault is down. Its views are neither warmed nor persisted, so
+//! a generation costs nothing here and an outage pays for the scopes it queries.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 #[cfg(any(test, feature = "recall-tantivy"))]
 use std::time::Duration;
 use std::time::{Instant, SystemTime};
@@ -275,7 +279,6 @@ fn link_target_basename(target: &str) -> String {
 
 /// The mutable engine state behind a single lock.
 struct EngineState {
-    built: bool,
     scopes: HashMap<String, ScopeBacklinks>,
 }
 
@@ -291,6 +294,8 @@ pub struct BacklinkEngine {
     max_resident_scopes: usize,
     freshness: std::time::Duration,
     state: Mutex<EngineState>,
+    /// Runs the eager build of every scope at most once.
+    warmed: Once,
     /// Set true once the eager build has completed.
     ready: AtomicBool,
     /// Bumped by the filesystem watcher. A scope index whose `seen_generation`
@@ -322,15 +327,23 @@ impl BacklinkEngine {
             .index_dir
             .as_ref()
             .map(|dir| crate::recall::persist::PersistRoot::new(dir, &storage));
+        #[cfg(feature = "distributed")]
+        let persist = persist.filter(|root| {
+            let read_view = storage.resolver().is_read_view();
+            if read_view {
+                root.discard_backlinks();
+            }
+            !read_view
+        });
         BacklinkEngine {
             storage,
             regions,
             max_resident_scopes: config.max_resident_scopes,
             freshness: config.freshness,
             state: Mutex::new(EngineState {
-                built: false,
                 scopes: HashMap::new(),
             }),
+            warmed: Once::new(),
             ready: AtomicBool::new(false),
             generation: Arc::new(AtomicU64::new(0)),
             watcher: Mutex::new(None),
@@ -360,18 +373,13 @@ impl BacklinkEngine {
     }
 
     /// Eagerly build every scope's index, then mark ready. Safe to call
-    /// repeatedly; the build runs once. This is also the block-until-ready
-    /// path: a query arriving before the background build finishes takes the
-    /// lock and builds inline.
+    /// repeatedly; the build runs once. Each scope is built outside the lock, so
+    /// queries and writes proceed meanwhile.
     pub fn warm(&self) {
-        let mut state = self.state.lock().expect("backlink state poisoned");
-        self.ensure_built(&mut state);
+        self.warmed.call_once(|| self.build_all());
     }
 
-    fn ensure_built(&self, state: &mut EngineState) {
-        if state.built {
-            return;
-        }
+    fn build_all(&self) {
         let started = Instant::now();
         tracing::info!("backlink index build started");
         let mut scope_dirs = self.storage.list_scope_dirs();
@@ -380,12 +388,21 @@ impl BacklinkEngine {
         if self.storage.resolver().scheme().is_empty() {
             scope_dirs.push(String::new());
         }
-        for scope in scope_dirs {
-            let regions = self.startup_regions(&scope);
-            let sb = self.build_scope(&scope, &regions);
-            state.scopes.insert(scope, sb);
+        let lock = || self.state.lock().expect("backlink state poisoned");
+        for scope in &scope_dirs {
+            if lock().scopes.contains_key(scope) {
+                continue;
+            }
+            let sb = self.build_scope(scope, &self.startup_regions(scope));
+            let mut state = lock();
+            // A query may have built this scope meanwhile, over its caller's regions.
+            if !state.scopes.contains_key(scope) {
+                #[cfg(feature = "recall-tantivy")]
+                self.persist_scope(&sb);
+                state.scopes.insert(scope.clone(), sb);
+            }
         }
-        state.built = true;
+        let state = lock();
         self.ready.store(true, Ordering::Release);
         tracing::info!(
             scopes = state.scopes.len(),
@@ -436,7 +453,6 @@ impl BacklinkEngine {
         target_clean: &str,
     ) -> Vec<String> {
         let mut state = self.state.lock().expect("backlink state poisoned");
-        self.ensure_built(&mut state);
         self.ensure_scope_resident(&mut state, rendered_scope, regions);
         let out = match state.scopes.get_mut(rendered_scope) {
             Some(sb) => {
@@ -458,15 +474,15 @@ impl BacklinkEngine {
     }
 
     /// Incrementally update the index after the server's own write to
-    /// `physical`. A no-op when the engine is not built yet (the eager build
-    /// will read the new content) or the affected scopes are not resident
-    /// (their next build or reconcile picks the change up). A write to the
+    /// `physical`. A no-op when the affected scopes are not resident (their next
+    /// build or reconcile picks the change up). A write to the
     /// shared region updates every resident scope: a shared note's edges differ
     /// per scope. A missing file is treated as a delete.
     pub fn on_write(&self, rendered_scope: &str, region: Region, physical: &PhysicalPath) {
         let mut state = self.state.lock().expect("backlink state poisoned");
-        if !state.built {
-            return;
+        if !self.is_ready() {
+            // The warm-up may have read this note already; reconcile its result.
+            self.mark_dirty();
         }
         match region {
             Region::InsideAgentsFolder => {
@@ -498,15 +514,13 @@ impl BacklinkEngine {
     // --- index construction / reconciliation ---
 
     /// Build one scope's index: reopen its persisted snapshot when configured
-    /// and valid, reconcile against the vault (a stat-diff; a fresh index reads
-    /// every visible note), then persist the result.
+    /// and valid, then reconcile against the vault (a stat-diff; a fresh index
+    /// reads every visible note).
     fn build_scope(&self, scope: &str, regions: &[Region]) -> ScopeBacklinks {
         let mut sb = ScopeBacklinks::new(scope, regions);
         #[cfg(feature = "recall-tantivy")]
         self.load_persisted(&mut sb);
         self.reconcile_scope(&mut sb);
-        #[cfg(feature = "recall-tantivy")]
-        self.persist_scope(&sb);
         sb
     }
 
@@ -543,6 +557,8 @@ impl BacklinkEngine {
             return;
         }
         let sb = self.build_scope(rendered_scope, regions);
+        #[cfg(feature = "recall-tantivy")]
+        self.persist_scope(&sb);
         state.scopes.insert(rendered_scope.to_string(), sb);
     }
 
@@ -861,9 +877,6 @@ const SNAPSHOT_FILE: &str = "index.json";
 #[cfg(feature = "recall-tantivy")]
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ScopeSnapshot {
-    #[cfg(feature = "distributed")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    targets: Option<HashMap<String, camino::Utf8PathBuf>>,
     catalog_revision: Option<[u8; 32]>,
     version: u32,
     scope: String,
@@ -982,10 +995,6 @@ impl BacklinkEngine {
                 let snapshot = self.storage.scan_snapshot();
                 let resolver = snapshot.as_ref().unwrap_or(&self.storage).resolver();
                 sb.catalog_revision = snap.catalog_revision;
-                #[cfg(feature = "distributed")]
-                if resolver.is_read_view() {
-                    sb.catalog_paths = snap.targets;
-                }
                 for rec in snap.notes {
                     let Ok(vpath) = VirtualPath::new(&rec.vpath) else {
                         continue;
@@ -1058,19 +1067,6 @@ impl BacklinkEngine {
             });
         }
         let snap = ScopeSnapshot {
-            #[cfg(feature = "distributed")]
-            targets: sb
-                .catalog_paths
-                .as_ref()
-                .filter(|_| self.storage.resolver().is_read_view())
-                .map(|paths| {
-                    notes
-                        .iter()
-                        .filter_map(|note| note.referenced_ids.as_ref())
-                        .flatten()
-                        .filter_map(|id| paths.get(id).map(|path| (id.clone(), path.clone())))
-                        .collect()
-                }),
             catalog_revision: sb.catalog_revision,
             version: SNAPSHOT_VERSION,
             scope: sb.scope.clone(),
@@ -1080,13 +1076,7 @@ impl BacklinkEngine {
         let Ok(bytes) = serde_json::to_vec(&snap) else {
             return;
         };
-        // Compare parsed values: `targets` is a HashMap, so its byte order varies.
-        let unchanged = std::fs::read(dir.join(SNAPSHOT_FILE))
-            .ok()
-            .and_then(|old| serde_json::from_slice::<serde_json::Value>(&old).ok())
-            .zip(serde_json::to_value(&snap).ok())
-            .is_some_and(|(old, new)| old == new);
-        if unchanged {
+        if std::fs::read(dir.join(SNAPSHOT_FILE)).is_ok_and(|old| old == bytes) {
             return;
         }
         // Temp file + rename, so a crash mid-write cannot leave a torn snapshot.
@@ -1485,6 +1475,48 @@ mod tests {
         // A repeated warm stays silent and builds nothing twice.
         engine.warm();
         assert_eq!(engine.ingested_count(), 10);
+    }
+
+    #[test]
+    fn a_query_before_the_warm_up_builds_only_its_own_scope() {
+        let tmp = fixture_vault();
+        let engine = engine_over(&tmp, Duration::from_secs(3600), 256);
+        assert_eq!(
+            engine
+                .backlinks("jarvis.tony", "Agents/@/topics/rust")
+                .len(),
+            2
+        );
+        assert_eq!(engine.resident_scope_count(), 1);
+        assert_eq!(engine.ingested_count(), 7);
+        // The warm-up adds the rest without rebuilding what a query already built.
+        engine.warm();
+        assert_eq!(engine.resident_scope_count(), 2);
+        assert_eq!(engine.ingested_count(), 10);
+    }
+
+    #[test]
+    fn a_write_while_its_scope_is_being_built_is_not_lost() {
+        let tmp = fixture_vault();
+        let engine = engine_over(&tmp, Duration::from_secs(3600), 256);
+        let built = engine.build_scope("jarvis.tony", BOTH);
+        let resolver = test_resolver(tmp.path());
+        let physical = resolver
+            .resolve("", &VirtualPath::new("Actions/late.md").unwrap())
+            .unwrap();
+        std::fs::write(physical.as_path(), "see [[Lang/rust]]").unwrap();
+        engine.on_write("", Region::OutsideAgentsFolder, &physical);
+        engine
+            .state
+            .lock()
+            .unwrap()
+            .scopes
+            .insert("jarvis.tony".into(), built);
+        assert!(
+            engine
+                .backlinks("jarvis.tony", "Lang/rust")
+                .contains(&"Actions/late.md".to_string())
+        );
     }
 
     #[test]
@@ -1947,21 +1979,14 @@ mod tests {
         );
     }
 
-    /// Reopening an unchanged vault must not rewrite any snapshot file: Search
-    /// reopens every view on each sync, and those rewrites wore out SD cards.
+    /// Reopening an unchanged vault must not rewrite any snapshot file: needless
+    /// rewrites wear out SD cards.
     #[cfg(all(unix, feature = "recall-tantivy"))]
     #[test]
     fn reopening_an_unchanged_vault_rewrites_no_snapshot() {
-        reopen_without_rewrites(false);
-        // Search's read views also persist catalog targets, a map with no fixed order.
-        reopen_without_rewrites(true);
-    }
-
-    #[cfg(all(unix, feature = "recall-tantivy"))]
-    fn reopen_without_rewrites(read_view: bool) {
         use std::os::unix::fs::MetadataExt;
         let vault = fixture_vault();
-        // Several ID links in one scope give the targets map an order to lose.
+        // Several ID links in one note would expose an unstable record order.
         let mut hub = String::new();
         for n in 1..=6 {
             let id = format!("{n}{}", "0".repeat(15));
@@ -1976,8 +2001,6 @@ mod tests {
             .write_str(&hub)
             .unwrap();
         let index = TempDir::new().unwrap();
-        let persisted_engine =
-            |vault, index, max, scheme| persisted_engine_as(vault, index, max, scheme, read_view);
         let identity = |root: &std::path::Path| -> Vec<(PathBuf, u64)> {
             walk_files(root)
                 .into_iter()
@@ -2010,6 +2033,32 @@ mod tests {
             before,
             "a changed snapshot is rewritten"
         );
+    }
+
+    /// Search reopens every view on each sync but rarely answers a backlink query,
+    /// so its views neither inherit nor write backlink snapshots.
+    #[cfg(feature = "distributed")]
+    #[test]
+    fn a_read_view_drops_inherited_snapshots_and_builds_on_demand() {
+        let vault = fixture_vault();
+        let index = TempDir::new().unwrap();
+        let saved = || {
+            walk_files(index.path())
+                .iter()
+                .any(|p| p.components().any(|c| c.as_os_str() == "backlinks"))
+        };
+        persisted_engine(vault.path(), Some(index.path()), 256, "<agent>.<user>").warm();
+        assert!(saved(), "a standalone index persists its backlinks");
+
+        let view = persisted_engine_as(vault.path(), Some(index.path()), 1, "<agent>.<user>", true);
+        assert!(!saved());
+        assert_eq!(
+            view.backlinks("jarvis.tony", "Agents/@/topics/rust").len(),
+            2
+        );
+        assert_eq!(view.backlinks("jarvis.sam", "Lang/rust").len(), 2);
+        assert_eq!(view.resident_scope_count(), 1);
+        assert!(!saved(), "neither a build nor an eviction writes to a view");
     }
 
     /// A scope whose first query adds a readable channel must not rebuild from

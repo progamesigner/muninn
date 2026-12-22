@@ -14,6 +14,7 @@ pub(super) static PENDING: AtomicU64 = AtomicU64::new(0);
 pub(super) static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 pub(super) static SYNCS: AtomicU64 = AtomicU64::new(0);
 pub(super) static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+pub(super) static OPEN_MICROS: AtomicU64 = AtomicU64::new(0);
 pub(super) static LAST_SYNC_MICROS: AtomicU64 = AtomicU64::new(0);
 pub(super) static SYNC_MICROS: AtomicU64 = AtomicU64::new(0);
 pub(super) static FALLBACKS: AtomicU64 = AtomicU64::new(0);
@@ -55,6 +56,12 @@ pub(crate) async fn scrape() -> impl axum::response::IntoResponse {
         body,
         "# TYPE muninn_last_sync_seconds gauge\nmuninn_last_sync_seconds {:.6}",
         LAST_SYNC_MICROS.load(Relaxed) as f64 / 1e6
+    )
+    .unwrap();
+    writeln!(
+        body,
+        "# TYPE muninn_view_open_seconds gauge\nmuninn_view_open_seconds {:.6}",
+        OPEN_MICROS.load(Relaxed) as f64 / 1e6
     )
     .unwrap();
     (

@@ -229,6 +229,12 @@ async fn follower_serves_during_outages_and_catches_up_after_vault_epoch_change(
         )
         .unwrap();
     }
+    let stem = common::stem(&data, "PERSONA");
+    std::fs::write(
+        note.with_file_name("log.0123456789abcdef.md"),
+        format!("[[{stem}]]"),
+    )
+    .unwrap();
     for marker in ["petrel", "cormorant"] {
         std::fs::write(&note, marker).unwrap();
         tokio::time::timeout(Duration::from_secs(20), api.wait_for_hit(&http, marker))
@@ -265,11 +271,20 @@ async fn follower_serves_during_outages_and_catches_up_after_vault_epoch_change(
     writer.kill().await.unwrap();
     publisher.kill().await.unwrap();
     let fallback = api
-        .call(&http, "read_memory_note", json!({"path":PERSONA}))
+        .call(
+            &http,
+            "read_memory_note",
+            json!({"path":PERSONA,"backlinks":true}),
+        )
         .await;
     assert_eq!(
         fallback["structuredContent"]["content"], "cormorant",
         "{fallback}"
+    );
+    // Search builds this index only now, when it first stands in for Vault.
+    assert_eq!(
+        fallback["structuredContent"]["backlinks"],
+        json!(["Agents/@/log.md"])
     );
     assert_eq!(fallback["structuredContent"]["stale"], true);
     let context = api.call(&http, "load_session_context", json!({})).await;
@@ -391,7 +406,7 @@ async fn follower_serves_during_outages_and_catches_up_after_vault_epoch_change(
     let _restored_vault = vault.start(&http).await;
     indexer.wait_ready(&http, &mut restored_indexer).await;
     reader.wait_ready(&http, &mut restored_reader).await;
-    assert_eq!(reader.metric(&http, "sequence").await, 1);
+    assert_eq!(reader.metric(&http, "sequence").await, 2);
     api.wait_for_hit(&http, "kingfisher").await;
     let stale = api
         .call(
@@ -538,7 +553,10 @@ async fn cold_reader_uses_another_peer_when_the_publisher_is_unreachable() {
             tokio_stream::wrappers::IntervalStream::new(tokio::time::interval(
                 Duration::from_secs(1),
             )),
-            move |_| wire::Candidate { url: url.clone() },
+            move |_| wire::Candidate {
+                url: url.clone(),
+                open_micros: None,
+            },
         );
         let mut stream = client
             .campaign(authorized(heartbeat))
@@ -585,7 +603,10 @@ async fn slow_subscriber_does_not_revoke_publisher_during_a_write_burst() {
         tokio_stream::wrappers::IntervalStream::new(tokio::time::interval(Duration::from_millis(
             200,
         ))),
-        move |_| wire::Candidate { url: url.into() },
+        move |_| wire::Candidate {
+            url: url.into(),
+            open_micros: None,
+        },
     );
     let mut campaign = client
         .campaign(authorized(beat))
@@ -651,4 +672,59 @@ async fn slow_subscriber_does_not_revoke_publisher_during_a_write_burst() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::Aborted);
+}
+
+fn heartbeats(
+    beats: tokio::sync::watch::Receiver<()>,
+    candidate: wire::Candidate,
+) -> impl tokio_stream::Stream<Item = wire::Candidate> {
+    use tokio_stream::{StreamExt, wrappers::IntervalStream};
+    IntervalStream::new(tokio::time::interval(Duration::from_millis(200)))
+        .take_while(move |_| beats.has_changed().is_ok())
+        .map(move |_| candidate.clone())
+}
+
+#[tokio::test]
+async fn a_restarted_vault_elects_the_fastest_ready_peer_not_the_first() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("vault");
+    std::fs::create_dir(&data).unwrap();
+    let mut vault = Role::new(env!("CARGO_BIN_EXE_muninn-vault"), tmp.path());
+    let urls = ["warming", "slow", "fast", "absent"].map(|n| format!("http://{n}.test:8000"));
+    vault
+        .command
+        .env("MUNINN_ROOT_DIR", &data)
+        .env("MUNINN_SEARCH_PEERS", urls.join(","));
+    let _vault = vault.start(&Client::new()).await;
+    let mut campaigns = Vec::new();
+    for (url, open_micros) in urls.iter().zip([None, Some(41_000_000), Some(7_000_000)]) {
+        let mut client = wire::cluster_client::ClusterClient::connect(vault.url.clone())
+            .await
+            .unwrap();
+        let candidate = wire::Candidate {
+            url: url.clone(),
+            open_micros,
+        };
+        // Dropping the handle ends the heartbeat, as a stopped Search would.
+        let (alive, beats) = tokio::sync::watch::channel(());
+        let beat = heartbeats(beats, candidate);
+        let stream = client.campaign(authorized(beat)).await.unwrap();
+        campaigns.push((stream.into_inner(), alive));
+    }
+    for (campaign, _) in &mut campaigns {
+        let leader = tokio::time::timeout(Duration::from_secs(8), campaign.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(leader.url, urls[2]);
+    }
+    // The next vacancy goes to the slower ready peer ahead of the one still warming.
+    drop(campaigns.pop());
+    let next = tokio::time::timeout(Duration::from_secs(8), campaigns[0].0.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.url, urls[1]);
 }
