@@ -42,8 +42,16 @@ pub(crate) struct Catalog {
     duplicate_paths: HashSet<Utf8PathBuf>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Full catalog scans on this thread; each one walks every managed note.
+    pub(crate) static SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Catalog {
     pub fn scan(root: &std::path::Path, agents: &Utf8Path) -> Result<Self, MuninnError> {
+        #[cfg(test)]
+        SCANS.set(SCANS.get() + 1);
         let mut result = Self::default();
         let start = root.join(agents);
         if !start

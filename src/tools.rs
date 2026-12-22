@@ -2766,4 +2766,123 @@ mod tests {
             }
         }
     }
+
+    /// Catalog scans per tool call when `n` notes link some `INDEX` note, `n` times each.
+    fn catalog_scans(n: usize) -> Vec<(&'static str, usize)> {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let put = |path: String, body: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        let mut links = "[[INDEX.0000000000000000]]\n".to_string();
+        put("Agents/@bot/hub/INDEX.0000000000000000.md".into(), "hub");
+        for i in 0..n {
+            links += &format!("[[n{i}.{i:016}]]\n", i = i + 1);
+        }
+        for i in 1..=n {
+            put(format!("Agents/@bot/notes/n{i}.{i:016}.md"), &links);
+        }
+        let agents = camino::Utf8PathBuf::from("Agents");
+        let scheme = Scheme::parse("<agent>").unwrap();
+        let everyone = r#"[{"agent":"*"}]"#;
+        let channels = crate::channels::ChannelSet::parse(
+            &format!(
+                r#"{{"channels":[{{"path":"Agents/projects","read":{everyone},"write":{everyone}}}]}}"#
+            ),
+            &scheme,
+            &agents,
+        )
+        .unwrap();
+        let resolver =
+            crate::path::PathResolver::new(root.clone(), agents, scheme).with_channels(channels);
+        let locks = tempfile::tempdir().unwrap();
+        let storage = Storage::new(
+            resolver,
+            true,
+            false,
+            &[],
+            Arc::new(crate::write_locks::WriteLocks::new(locks.path(), 4).unwrap()),
+        );
+        let backlinks = Arc::new(BacklinkEngine::new(
+            Arc::new(storage.clone()),
+            Policy::Namespaced.list_visible_regions(false),
+            // Vault reconciles on every backlink query.
+            &crate::config::RecallConfig {
+                backend: crate::config::RecallBackendKind::Off,
+                watch_debounce: std::time::Duration::ZERO,
+                regex_scan_byte_cap: usize::MAX,
+                max_resident_scopes: 16,
+                freshness: std::time::Duration::ZERO,
+                index_dir: None,
+            },
+        ));
+        let none = PathBuf::new();
+        let toolbox = Toolbox::new(
+            storage,
+            Policy::Namespaced,
+            Tz::UTC,
+            TemplatePaths {
+                session_context: none.clone(),
+                session_bootstrap: none.clone(),
+                memory_layout: none.clone(),
+                memory_conventions: none,
+            },
+            None,
+            backlinks,
+        );
+        let call = |label, tool: &str, mut args: Value| {
+            args["agent"] = "bot".into();
+            let before = crate::notes::SCANS.get();
+            let result = toolbox
+                .call(tool, args.as_object().unwrap(), &Grant::AllScopes)
+                .unwrap();
+            assert!(result.is_ok(), "{label}: {result:?}");
+            (label, crate::notes::SCANS.get() - before)
+        };
+        let hub = json!({"path": "Agents/@/hub/INDEX.md", "backlinks": true});
+        let index = "Agents/projects/a/INDEX.md";
+        let mut scans = vec![
+            call("query", "read_memory_note", hub.clone()),
+            call(
+                "create",
+                "write_memory_note",
+                json!({"path": index, "content": "new"}),
+            ),
+            call(
+                "edit",
+                "edit_memory_note",
+                json!({"path": "Agents/@/notes/n1.md", "search_string": "[[Agents/@/hub/INDEX]]",
+                       "replace_string": "edited [[Agents/@/hub/INDEX]]"}),
+            ),
+            call(
+                "properties",
+                "update_note_properties",
+                json!({"path": "Agents/@/notes/n2.md", "properties_json": "{\"a\":1}"}),
+            ),
+            call(
+                "rename",
+                "rename_memory_note",
+                json!({"path": index, "new_path": "Agents/projects/b/INDEX.md"}),
+            ),
+            call(
+                "delete",
+                "delete_memory_note",
+                json!({"path": "Agents/projects/b/INDEX.md"}),
+            ),
+        ];
+        put(
+            "Agents/projects/c/INDEX.zzzzzzzzzzzzzzzz.md".into(),
+            "synced",
+        );
+        scans.push(call("query after a sync", "read_memory_note", hub));
+        scans
+    }
+
+    /// Creating one `INDEX.md` once scanned for every link of every note linking any `INDEX`.
+    #[test]
+    fn catalog_scans_do_not_grow_with_the_links_to_a_name() {
+        assert_eq!(catalog_scans(2), catalog_scans(12));
+    }
 }

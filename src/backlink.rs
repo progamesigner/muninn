@@ -484,10 +484,15 @@ impl BacklinkEngine {
             // The warm-up may have read this note already; reconcile its result.
             self.mark_dirty();
         }
+        // Without a snapshot, every managed path and link would scan the whole catalog.
+        let Ok(storage) = self.storage.scan_snapshot() else {
+            self.mark_dirty();
+            return;
+        };
         match region {
             Region::InsideAgentsFolder => {
                 if let Some(sb) = state.scopes.get_mut(rendered_scope) {
-                    self.apply_path(sb, Region::InsideAgentsFolder, physical);
+                    self.apply_path(&storage, sb, Region::InsideAgentsFolder, physical);
                 }
             }
             // A shared or channel note's edges differ per scope: update every
@@ -495,7 +500,7 @@ impl BacklinkEngine {
             Region::OutsideAgentsFolder | Region::Channel(_) => {
                 for sb in state.scopes.values_mut() {
                     if sb.regions.contains(&region) {
-                        self.apply_path(sb, region, physical);
+                        self.apply_path(&storage, sb, region, physical);
                     }
                 }
             }
@@ -730,7 +735,7 @@ impl BacklinkEngine {
         // Membership shifts: recompute the not-just-processed referrers whose
         // links named an added/removed basename — their targets may resolve
         // differently now.
-        self.recompute_shifts(sb, &shift_basenames, &processed);
+        self.recompute_shifts(storage, sb, &shift_basenames, &processed);
 
         sb.last_reconcile = Some(Instant::now());
     }
@@ -741,11 +746,12 @@ impl BacklinkEngine {
     /// reconcile's read-failure path does).
     fn recompute_shifts(
         &self,
+        storage: &Storage,
         sb: &mut ScopeBacklinks,
         basenames: &BTreeSet<String>,
         skip: &HashSet<String>,
     ) {
-        let resolver = self.storage.resolver();
+        let resolver = storage.resolver();
         let mut affected: BTreeSet<String> = BTreeSet::new();
         for base in basenames {
             if let Some(set) = sb.by_basename.get(base) {
@@ -763,7 +769,7 @@ impl BacklinkEngine {
             let Ok(physical) = resolver.resolve(&sb.scope, &vpath) else {
                 continue;
             };
-            if let Ok(body) = self.storage.read(&physical) {
+            if let Ok(body) = storage.read(&physical) {
                 self.ingested.fetch_add(1, Ordering::AcqRel);
                 let from = resolver.detect_region(&vpath);
                 let (edges, ids) =
@@ -780,8 +786,14 @@ impl BacklinkEngine {
     /// synchronous own-write/delete path). A membership change additionally
     /// recomputes the referrers linking the note's basename: adding or removing
     /// a note can re-point their existing links.
-    fn apply_path(&self, sb: &mut ScopeBacklinks, region: Region, physical: &PhysicalPath) {
-        let resolver = self.storage.resolver();
+    fn apply_path(
+        &self,
+        storage: &Storage,
+        sb: &mut ScopeBacklinks,
+        region: Region,
+        physical: &PhysicalPath,
+    ) {
+        let resolver = storage.resolver();
         let key = physical.as_path().to_path_buf();
         let vpath: Option<String> = match region {
             Region::InsideAgentsFolder => resolver
@@ -814,7 +826,7 @@ impl BacklinkEngine {
                 if is_new {
                     sb.forward.insert(&vpath, region);
                 }
-                if let Ok(body) = self.storage.read(physical) {
+                if let Ok(body) = storage.read(physical) {
                     self.ingested.fetch_add(1, Ordering::AcqRel);
                     let (edges, ids) =
                         compute_link_edges(&body, &sb.scope, region, resolver, &sb.forward);
@@ -834,6 +846,7 @@ impl BacklinkEngine {
                 if is_new {
                     let skip = HashSet::from([vpath.clone()]);
                     self.recompute_shifts(
+                        storage,
                         sb,
                         &BTreeSet::from([link_target_basename(&vpath)]),
                         &skip,
@@ -849,6 +862,7 @@ impl BacklinkEngine {
                 if was_indexed {
                     let skip = HashSet::from([vpath.clone()]);
                     self.recompute_shifts(
+                        storage,
                         sb,
                         &BTreeSet::from([link_target_basename(&vpath)]),
                         &skip,
