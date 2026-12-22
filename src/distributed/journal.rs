@@ -2,7 +2,7 @@
 use crate::storage::content_version;
 use anyhow::{Result, ensure};
 use notify::event::{AccessKind, AccessMode};
-use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Config, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
@@ -125,6 +125,13 @@ impl State {
     }
 }
 
+// OPEN fires for every path component a read touches, which can overflow the queue.
+fn watcher_config() -> Config {
+    Config::default()
+        .with_follow_symlinks(false)
+        .with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE)
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("file revision changed")]
 pub(super) struct RevisionChanged;
@@ -155,7 +162,7 @@ impl Journal {
                     notify.send_replace(());
                 }
             },
-            Config::default().with_follow_symlinks(false),
+            watcher_config(),
         )?;
         // Register before the first scan so edits made during it are replayed next.
         watcher.watch(&root, RecursiveMode::Recursive)?;
@@ -417,6 +424,120 @@ mod tests {
         let reset = restarted.changes(Some(replay.cursor)).unwrap();
         assert!(reset.reset);
         assert_eq!(reset.files, renamed.files[1..]);
+    }
+
+    fn woken(rx: &mut tokio::sync::watch::Receiver<()>) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            if rx.has_changed().unwrap() {
+                rx.mark_unchanged();
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    fn quiet(rx: &mut tokio::sync::watch::Receiver<()>) -> bool {
+        std::thread::sleep(Duration::from_millis(300));
+        !rx.has_changed().unwrap()
+    }
+
+    #[test]
+    fn reads_and_audits_do_not_wake_even_with_pending_changes() {
+        let root = tempfile::tempdir().unwrap();
+        for d in 0..20 {
+            let dir = root.path().join(format!("a/b/{d}"));
+            fs::create_dir_all(&dir).unwrap();
+            for f in 0..50 {
+                fs::write(dir.join(format!("{f}.md")), format!("{d}/{f}")).unwrap();
+            }
+        }
+        let journal = Journal::new(root.path().to_owned()).unwrap();
+        let mut rx = journal.wake.subscribe();
+        rx.mark_unchanged();
+        let first = journal.changes(None).unwrap();
+        assert_eq!(first.files.len(), 1000);
+        assert!(quiet(&mut rx), "the initial audit woke subscribers");
+        fs::write(root.path().join("a/b/0/0.md"), "edited").unwrap();
+        assert!(woken(&mut rx));
+        // Pending work used to turn every later read event into another wake.
+        for _ in 0..3 {
+            for entry in &first.files {
+                let _ = journal.fetch(&entry.path, entry.revision.as_ref().unwrap());
+                fs::read(root.path().join(&entry.path)).unwrap();
+            }
+        }
+        assert!(quiet(&mut rx), "reads woke subscribers");
+        journal.state.lock().unwrap().last_scan = None;
+        let audited = journal.changes(Some(first.cursor)).unwrap();
+        assert_eq!(audited.files.len(), 1);
+        assert_eq!(audited.files[0].path, "a/b/0/0.md");
+        assert_eq!(audited.files[0].revision, Some(revision_of(b"edited")));
+        assert!(quiet(&mut rx), "the forced audit woke subscribers");
+        fs::write(root.path().join("a/b/1/0.md"), "again").unwrap();
+        assert!(woken(&mut rx), "the watcher stopped reporting writes");
+    }
+
+    #[test]
+    fn the_watcher_skips_read_events_but_keeps_writes() {
+        let kinds = watcher_config().event_kinds();
+        assert!(kinds.contains(EventKindMask::CORE));
+        assert!(
+            kinds.contains(EventKindMask::ACCESS_CLOSE),
+            "close-write ends a write"
+        );
+        assert!(!kinds.intersects(EventKindMask::ACCESS_OPEN));
+        assert!(!kinds.intersects(EventKindMask::ACCESS_CLOSE_NOWRITE));
+    }
+
+    #[test]
+    fn content_changes_wake_and_replay_correctly() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("dir")).unwrap();
+        let journal = Journal::new(root.path().to_owned()).unwrap();
+        let mut rx = journal.wake.subscribe();
+        rx.mark_unchanged();
+        let mut cursor = journal.changes(None).unwrap().cursor;
+        let mut step = |change: &dyn Fn(), expect: &[(&str, Option<&[u8]>)]| {
+            change();
+            let want: Vec<_> = expect
+                .iter()
+                .map(|(p, c)| (p.to_string(), c.map(revision_of)))
+                .collect();
+            // A rename reports its two halves separately; each one must wake.
+            let start = Instant::now();
+            let delta = loop {
+                assert!(woken(&mut rx), "no wake for {want:?}");
+                let delta = journal.changes(Some(cursor.clone())).unwrap();
+                assert!(!delta.reset);
+                let got: Vec<_> = delta
+                    .files
+                    .iter()
+                    .map(|e| (e.path.clone(), e.revision.clone()))
+                    .collect();
+                if got == want || start.elapsed() > Duration::from_secs(5) {
+                    assert_eq!(got, want);
+                    break delta;
+                }
+            };
+            cursor = delta.cursor;
+        };
+        let path = root.path().join("dir/a.md");
+        step(
+            &|| fs::write(&path, "one").unwrap(),
+            &[("dir/a.md", Some(b"one"))],
+        );
+        step(
+            &|| fs::write(&path, "two").unwrap(),
+            &[("dir/a.md", Some(b"two"))],
+        );
+        let moved = root.path().join("dir/b.md");
+        step(
+            &|| fs::rename(&path, &moved).unwrap(),
+            &[("dir/a.md", None), ("dir/b.md", Some(b"two"))],
+        );
+        step(&|| fs::remove_file(&moved).unwrap(), &[("dir/b.md", None)]);
     }
 
     #[test]

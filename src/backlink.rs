@@ -1080,6 +1080,15 @@ impl BacklinkEngine {
         let Ok(bytes) = serde_json::to_vec(&snap) else {
             return;
         };
+        // Compare parsed values: `targets` is a HashMap, so its byte order varies.
+        let unchanged = std::fs::read(dir.join(SNAPSHOT_FILE))
+            .ok()
+            .and_then(|old| serde_json::from_slice::<serde_json::Value>(&old).ok())
+            .zip(serde_json::to_value(&snap).ok())
+            .is_some_and(|(old, new)| old == new);
+        if unchanged {
+            return;
+        }
         // Temp file + rename, so a crash mid-write cannot leave a torn snapshot.
         let tmp = dir.join(format!("{SNAPSHOT_FILE}.tmp"));
         if std::fs::write(&tmp, &bytes).is_ok() {
@@ -1853,11 +1862,26 @@ mod tests {
         max_resident: usize,
         scheme: &str,
     ) -> BacklinkEngine {
-        let resolver = PathResolver::new(
+        persisted_engine_as(vault, index_dir, max_resident, scheme, false)
+    }
+
+    /// `persisted_engine`, optionally over a catalog read view as Search opens.
+    #[cfg(feature = "recall-tantivy")]
+    fn persisted_engine_as(
+        vault: &std::path::Path,
+        index_dir: Option<&std::path::Path>,
+        max_resident: usize,
+        scheme: &str,
+        read_view: bool,
+    ) -> BacklinkEngine {
+        let mut resolver = PathResolver::new(
             vault.canonicalize().unwrap(),
             camino::Utf8PathBuf::from("Agents"),
             Scheme::parse(scheme).unwrap(),
         );
+        if read_view {
+            resolver = resolver.into_read_view().unwrap();
+        }
         let storage = Arc::new({
             let locks = std::sync::Arc::new(
                 crate::write_locks::WriteLocks::new(
@@ -1920,6 +1944,71 @@ mod tests {
         assert!(
             warm.backlinks("jarvis.tony", "Agents/@/notes/smemo")
                 .is_empty()
+        );
+    }
+
+    /// Reopening an unchanged vault must not rewrite any snapshot file: Search
+    /// reopens every view on each sync, and those rewrites wore out SD cards.
+    #[cfg(all(unix, feature = "recall-tantivy"))]
+    #[test]
+    fn reopening_an_unchanged_vault_rewrites_no_snapshot() {
+        reopen_without_rewrites(false);
+        // Search's read views also persist catalog targets, a map with no fixed order.
+        reopen_without_rewrites(true);
+    }
+
+    #[cfg(all(unix, feature = "recall-tantivy"))]
+    fn reopen_without_rewrites(read_view: bool) {
+        use std::os::unix::fs::MetadataExt;
+        let vault = fixture_vault();
+        // Several ID links in one scope give the targets map an order to lose.
+        let mut hub = String::new();
+        for n in 1..=6 {
+            let id = format!("{n}{}", "0".repeat(15));
+            vault
+                .child(format!("Agents/@jarvis.tony/topics/t{n}.{id}.md"))
+                .write_str("target")
+                .unwrap();
+            hub.push_str(&format!("[[t{n}.{id}]] "));
+        }
+        vault
+            .child("Agents/@jarvis.tony/notes/hub.c0ffee0000000000.md")
+            .write_str(&hub)
+            .unwrap();
+        let index = TempDir::new().unwrap();
+        let persisted_engine =
+            |vault, index, max, scheme| persisted_engine_as(vault, index, max, scheme, read_view);
+        let identity = |root: &std::path::Path| -> Vec<(PathBuf, u64)> {
+            walk_files(root)
+                .into_iter()
+                .map(|p| {
+                    let ino = std::fs::metadata(&p).unwrap().ino();
+                    (p, ino)
+                })
+                .collect()
+        };
+
+        persisted_engine(vault.path(), Some(index.path()), 256, "<agent>.<user>").warm();
+        let before = identity(index.path());
+        assert!(!before.is_empty(), "the cold build persists snapshots");
+
+        persisted_engine(vault.path(), Some(index.path()), 256, "<agent>.<user>").warm();
+        assert_eq!(
+            identity(index.path()),
+            before,
+            "an unchanged snapshot is not rewritten"
+        );
+
+        // A real edit still reaches disk.
+        let note = vault
+            .path()
+            .join("Agents/@jarvis.tony/notes/plain.c40ab8fd4093e52e.md");
+        std::fs::write(&note, "now links [[Lang/go]]").unwrap();
+        persisted_engine(vault.path(), Some(index.path()), 256, "<agent>.<user>").warm();
+        assert_ne!(
+            identity(index.path()),
+            before,
+            "a changed snapshot is rewritten"
         );
     }
 

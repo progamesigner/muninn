@@ -19,6 +19,14 @@ use anyhow::{Context, Result, ensure};
 use tempfile::TempDir;
 use tokio::runtime::Handle;
 
+/// Default for `MUNINN_SEARCH_SYNC_INTERVAL_MS`, the least time between two syncs.
+/// Zero keeps updates as fresh as possible; slow disks may trade freshness for fewer view rewrites.
+const DEFAULT_SYNC_INTERVAL: Duration = Duration::ZERO;
+/// Even an overdue sync waits this long so a burst of writes lands in one view.
+const SETTLE: Duration = Duration::from_millis(40);
+/// The audit covers lost filesystem events even when the stream stays silent.
+const AUDIT: Duration = Duration::from_secs(1800);
+
 struct Replica {
     config: Config,
     active: Active,
@@ -33,6 +41,8 @@ struct Replica {
     retired: Option<(Arc<Manifest>, TempDir)>,
     wake: tokio::sync::watch::Sender<()>,
     assignment: Option<(Peer, Leader)>,
+    interval: Duration,
+    last_sync: Option<tokio::time::Instant>,
 }
 
 pub(super) fn start(
@@ -48,6 +58,13 @@ pub(super) fn start(
         indexer.is_none() || advertised.is_none(),
         "choose either election or fixed follower"
     );
+    let interval = match std::env::var("MUNINN_SEARCH_SYNC_INTERVAL_MS") {
+        Ok(ms) if !ms.is_empty() => Duration::from_millis(
+            ms.parse()
+                .context("MUNINN_SEARCH_SYNC_INTERVAL_MS must be a non-negative integer")?,
+        ),
+        _ => DEFAULT_SYNC_INTERVAL,
+    };
     let follower = indexer.is_some();
     let url = match indexer {
         Some(url) => url,
@@ -73,6 +90,8 @@ pub(super) fn start(
         retired: None,
         wake,
         assignment: None,
+        interval,
+        last_sync: None,
     };
     Ok(tokio::spawn(async move {
         if let Err(error) = tokio::task::block_in_place(|| replica.recover()) {
@@ -321,17 +340,10 @@ impl Replica {
             }
         });
         loop {
-            let since = if let Ok(next) =
-                tokio::time::timeout(Duration::from_secs(1800), pending.changed()).await
-            {
-                if next.is_err() {
-                    return reader.await?;
-                }
-                tokio::time::sleep(Duration::from_millis(40)).await;
-                *pending.borrow_and_update()
-            } else {
-                Instant::now()
+            let Some(since) = next_turn(&mut pending, self.last_sync, self.interval).await else {
+                return reader.await?;
             };
+            self.last_sync = Some(tokio::time::Instant::now());
             metrics::ATTEMPTS.fetch_add(1, Relaxed);
             let start = Instant::now();
             let result = tokio::task::block_in_place(|| self.sync());
@@ -590,6 +602,25 @@ impl Replica {
     }
 }
 
+/// Wait for an event or the audit, then until the interval since the last sync has
+/// passed; the reader keeps folding events into `pending` meanwhile. Returns when the
+/// latest event arrived, or `None` once the reader has stopped.
+async fn next_turn(
+    pending: &mut tokio::sync::watch::Receiver<Instant>,
+    last: Option<tokio::time::Instant>,
+    interval: Duration,
+) -> Option<Instant> {
+    match tokio::time::timeout(AUDIT, pending.changed()).await {
+        Ok(Err(_)) => None,
+        Err(_) => Some(Instant::now()),
+        Ok(Ok(())) => {
+            let due = tokio::time::Instant::now() + SETTLE;
+            tokio::time::sleep_until(last.map_or(due, |last| due.max(last + interval))).await;
+            Some(*pending.borrow_and_update())
+        }
+    }
+}
+
 async fn candidates(
     peers: Vec<String>,
     local: &str,
@@ -676,6 +707,66 @@ fn replace(path: &Path, bytes: &[u8], modified: SystemTime) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_within_the_interval_triggers_one_sync() {
+        let (wake, mut pending) = tokio::sync::watch::channel(Instant::now());
+        let interval = Duration::from_secs(30);
+        let start = tokio::time::Instant::now();
+        // The previous sync just ran; five writes arrive over the next twenty seconds.
+        let writer = tokio::spawn(async move {
+            for _ in 0..5 {
+                wake.send_replace(Instant::now());
+                tokio::time::sleep(Duration::from_secs(4)).await;
+            }
+            wake
+        });
+        assert!(
+            next_turn(&mut pending, Some(start), interval)
+                .await
+                .is_some()
+        );
+        assert_eq!(tokio::time::Instant::now() - start, interval);
+        let _wake = writer.await.unwrap();
+        // Every event was folded in, so nothing else is pending until the audit.
+        let idle = tokio::time::timeout(AUDIT / 2, next_turn(&mut pending, Some(start), interval));
+        assert!(
+            idle.await.is_err(),
+            "the burst must not trigger a second sync"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_overdue_sync_only_waits_to_settle() {
+        let (wake, mut pending) = tokio::sync::watch::channel(Instant::now());
+        let start = tokio::time::Instant::now();
+        wake.send_replace(Instant::now());
+        let last = start - Duration::from_secs(60);
+        assert!(
+            next_turn(&mut pending, Some(last), Duration::from_secs(30))
+                .await
+                .is_some()
+        );
+        assert_eq!(tokio::time::Instant::now() - start, SETTLE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_subscription_syncs_at_the_audit_and_a_closed_one_stops() {
+        let (wake, mut pending) = tokio::sync::watch::channel(Instant::now());
+        let start = tokio::time::Instant::now();
+        assert!(
+            next_turn(&mut pending, None, Duration::from_secs(30))
+                .await
+                .is_some()
+        );
+        assert_eq!(tokio::time::Instant::now() - start, AUDIT);
+        drop(wake);
+        assert!(
+            next_turn(&mut pending, None, Duration::from_secs(30))
+                .await
+                .is_none()
+        );
+    }
 
     #[test]
     fn parallel_batch_checks_each_revision_before_replacing_the_file() -> Result<()> {

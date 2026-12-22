@@ -51,7 +51,7 @@ fn parse_cli() -> Result<Cli> {
 }
 
 fn config(mut cli: Cli, root: Option<&std::path::Path>) -> Result<Config> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     if let Some(path) = root {
         cli.root_dir = Some(path.to_owned());
     }
