@@ -490,6 +490,14 @@ impl BacklinkEngine {
     /// shared region updates every resident scope: a shared note's edges differ
     /// per scope. A missing file is treated as a delete.
     pub fn on_write(&self, rendered_scope: &str, region: Region, physical: &PhysicalPath) {
+        self.on_writes(rendered_scope, &[(region, physical)]);
+    }
+
+    /// [`BacklinkEngine::on_write`] for every file of one operation, scanning the catalog once.
+    pub(crate) fn on_writes(&self, rendered_scope: &str, files: &[(Region, &PhysicalPath)]) {
+        if files.is_empty() {
+            return;
+        }
         let mut state = self.state.lock().expect("backlink state poisoned");
         if !self.is_ready() {
             // The warm-up may have read this note already; reconcile its result.
@@ -500,22 +508,24 @@ impl BacklinkEngine {
             self.mark_dirty();
             return;
         };
-        match region {
-            Region::InsideAgentsFolder => {
-                if let Some(sb) = state.scopes.get_mut(rendered_scope) {
-                    self.apply_path(&storage, sb, Region::InsideAgentsFolder, physical);
-                }
-            }
-            // A shared or channel note's edges differ per scope: update every
-            // resident scope that indexes the region.
-            Region::OutsideAgentsFolder | Region::Channel(_) => {
-                for sb in state.scopes.values_mut() {
-                    if sb.regions.contains(&region) {
-                        self.apply_path(&storage, sb, region, physical);
+        for &(region, physical) in files {
+            match region {
+                Region::InsideAgentsFolder => {
+                    if let Some(sb) = state.scopes.get_mut(rendered_scope) {
+                        self.apply_path(&storage, sb, Region::InsideAgentsFolder, physical);
                     }
                 }
+                // A shared or channel note's edges differ per scope: update every
+                // resident scope that indexes the region.
+                Region::OutsideAgentsFolder | Region::Channel(_) => {
+                    for sb in state.scopes.values_mut() {
+                        if sb.regions.contains(&region) {
+                            self.apply_path(&storage, sb, region, physical);
+                        }
+                    }
+                }
+                Region::UnconfiguredChannel => {}
             }
-            Region::UnconfiguredChannel => {}
         }
     }
 
@@ -626,13 +636,15 @@ impl BacklinkEngine {
     fn reconcile_scope(&self, sb: &mut ScopeBacklinks) {
         // Read first: an event during the reconcile must trigger another one.
         sb.seen_generation = self.generation.load(Ordering::Acquire);
-        let snapshot = self.storage.scan_snapshot();
-        let current = snapshot
-            .as_ref()
-            .ok()
-            .and_then(|s| s.list_visible(&sb.scope, &sb.regions).ok())
-            .unwrap_or_default();
-        let storage = snapshot.as_ref().unwrap_or(&self.storage);
+        let scan = self
+            .storage
+            .scan_snapshot()
+            .and_then(|s| Ok((s.list_visible(&sb.scope, &sb.regions)?, s)));
+        let Ok((current, storage)) = &scan else {
+            // A folder vanished during the scan. Keep the old edges and scan again next time.
+            sb.last_reconcile = None;
+            return;
+        };
         let revision = storage.resolver().catalog_revision();
         let new_paths = storage.resolver().catalog_paths();
         let revision_changed = revision != sb.catalog_revision;
@@ -655,7 +667,7 @@ impl BacklinkEngine {
         // only — no content reads).
         let mut forward = LinkIndex::default();
         let mut current_entries: Vec<(PhysicalPath, String)> = Vec::with_capacity(current.len());
-        for vpath in &current {
+        for vpath in current {
             let Ok(physical) = resolver.resolve(&sb.scope, vpath) else {
                 continue;
             };

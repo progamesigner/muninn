@@ -28,7 +28,7 @@ use crate::config::Grant;
 use crate::error::MuninnError;
 use crate::path::{PhysicalPath, VirtualPath};
 use crate::policy::{Policy, PolicyError, Region};
-use crate::recall::{FilterOp, PropertyFilter, RecallEngine, RecallQuery, Touched};
+use crate::recall::{FilterOp, PropertyFilter, RecallEngine, RecallQuery};
 use crate::scheme::Scheme;
 use crate::storage::{Cursor, ExpectedState, LinkEntry, Storage};
 
@@ -537,46 +537,18 @@ impl Toolbox {
         self.backlinks.on_write(scope, region, physical);
     }
 
+    /// Notify both engines of every file one operation wrote or removed, at one scan each.
+    fn index_writes(&self, scope: &str, files: &[(Region, &PhysicalPath)]) {
+        if let Some(engine) = &self.recall {
+            engine.on_writes(scope, files);
+        }
+        self.backlinks.on_writes(scope, files);
+    }
+
     /// Notify the backlink engine of the server's own delete so the note's
     /// out-edges are removed synchronously.
     fn backlinks_on_delete(&self, scope: &str, region: Region, physical: &PhysicalPath) {
         self.backlinks.on_delete(scope, region, physical);
-    }
-}
-
-/// Accumulates the recall indexes a multi-write operation has upserted into and
-/// commits them exactly once on drop. Every exit path from the mutation phase —
-/// including a mid-loop `?` early return — leaves each touched index reflecting
-/// exactly the writes that reached disk before the failure, and committing at
-/// most once per affected index for the whole operation.
-struct RecallCommitGuard {
-    recall: Option<Arc<RecallEngine>>,
-    touched: Touched,
-}
-
-impl RecallCommitGuard {
-    fn new(recall: Option<Arc<RecallEngine>>) -> Self {
-        Self {
-            recall,
-            touched: Touched::default(),
-        }
-    }
-
-    /// Upsert one just-written path into its owning index without committing;
-    /// the commit happens once, on drop. A no-op when recall is disabled.
-    fn upsert(&mut self, scope: &str, region: Region, physical: &PhysicalPath) {
-        if let Some(engine) = &self.recall {
-            self.touched
-                .merge(engine.upsert_write(scope, region, physical));
-        }
-    }
-}
-
-impl Drop for RecallCommitGuard {
-    fn drop(&mut self) {
-        if let Some(engine) = &self.recall {
-            engine.commit_touched(&self.touched);
-        }
     }
 }
 
@@ -1763,31 +1735,25 @@ impl Toolbox {
 
         // --- Phase 2: mutate, in the order `Storage::rename_many` explains. All
         // files are fsynced together before the first rename, so the wait does
-        // not grow with the referrer count. Each write is upserted into the
-        // recall index as it lands on disk; the guard commits each touched
-        // index exactly once on every exit path, including a mid-batch rename
-        // or `delete` failure, so the index never trails disk truth further
-        // than the not-yet-written files. ---
-        let mut recall_guard = RecallCommitGuard::new(self.recall.clone());
+        // not grow with the referrer count. The indexes then take up exactly the
+        // files that landed, even when the rename failed halfway. ---
         let notes_rewritten = rewrites.len();
-        let mut targets = vec![(dest_region, &dest_physical, dest_content.as_str())];
-        targets.extend(rewrites.iter().map(|(r, p, c, _)| (*r, p, c.as_str())));
+        let mut targets = vec![(dest_region, &dest_physical)];
+        targets.extend(rewrites.iter().map(|(r, p, _, _)| (*r, p)));
         let mut files = vec![(&dest_physical, dest_content.as_str(), leftover.as_deref())];
         files.extend(
             rewrites
                 .iter()
                 .map(|(_, p, c, old)| (p, c.as_str(), Some(old.as_str()))),
         );
+        let mut landed = Vec::with_capacity(targets.len() + 1);
         let outcome = self
             .storage
             .rename_many(&src_physical, &stored, &files, |i| {
-                let (region, physical, _) = targets[i];
-                recall_guard.upsert(&scope, region, physical);
-                self.backlinks_on_write(&scope, region, physical);
+                landed.push(targets[i]);
             });
-        recall_guard.upsert(&scope, src_region, &src_physical);
-        self.backlinks_on_delete(&scope, src_region, &src_physical);
-        drop(recall_guard);
+        landed.push((src_region, &src_physical));
+        self.index_writes(&scope, &landed);
         if src_region != Region::OutsideAgentsFolder || dest_region != Region::OutsideAgentsFolder {
             if let Some(engine) = &self.recall {
                 engine.mark_dirty();
@@ -1974,6 +1940,21 @@ impl Toolbox {
         vpath: &VirtualPath,
         region: Region,
     ) -> Result<(), MuninnError> {
+        let mut bound = Vec::new();
+        let outcome = self.bind_sources(scope, vpath, region, &mut bound);
+        let bound: Vec<_> = bound.iter().map(|p| (region, p)).collect();
+        self.index_writes(scope, &bound);
+        outcome
+    }
+
+    /// Rewrite the notes with a pending link to `vpath`, adding each written file to `bound`.
+    fn bind_sources(
+        &self,
+        scope: &Caller,
+        vpath: &VirtualPath,
+        region: Region,
+        bound: &mut Vec<PhysicalPath>,
+    ) -> Result<(), MuninnError> {
         if region == Region::OutsideAgentsFolder {
             return Ok(());
         }
@@ -2006,8 +1987,7 @@ impl Toolbox {
             let version = self.storage.version(&physical, old.as_bytes());
             self.storage
                 .modify_conditional(&physical, ExpectedState::Version(&version), |_| Ok(next))?;
-            self.recall_on_write(scope, region, &physical);
-            self.backlinks_on_write(scope, region, &physical);
+            bound.push(physical);
         }
         Ok(())
     }
@@ -2813,6 +2793,13 @@ mod tests {
 
     /// A Vault-like toolbox over the files under `root`: no recall, one channel, zero freshness.
     fn vault_toolbox(root: &std::path::Path) -> (Toolbox, tempfile::TempDir) {
+        toolbox(root, crate::config::RecallBackendKind::Off)
+    }
+
+    fn toolbox(
+        root: &std::path::Path,
+        backend: crate::config::RecallBackendKind,
+    ) -> (Toolbox, tempfile::TempDir) {
         let agents = camino::Utf8PathBuf::from("Agents");
         let scheme = Scheme::parse("<agent>").unwrap();
         let everyone = r#"[{"agent":"*"}]"#;
@@ -2834,18 +2821,24 @@ mod tests {
             &[],
             Arc::new(crate::write_locks::WriteLocks::new(locks.path(), 4).unwrap()),
         );
+        // Vault reconciles on every backlink query.
+        let config = crate::config::RecallConfig {
+            backend,
+            watch_debounce: std::time::Duration::ZERO,
+            regex_scan_byte_cap: usize::MAX,
+            max_resident_scopes: 16,
+            freshness: std::time::Duration::ZERO,
+            index_dir: None,
+        };
+        let shared = Arc::new(storage.clone());
+        let recall = RecallEngine::new(shared.clone(), config.clone()).map(Arc::new);
+        if let Some(engine) = &recall {
+            engine.warm();
+        }
         let backlinks = Arc::new(BacklinkEngine::new(
-            Arc::new(storage.clone()),
+            shared,
             Policy::Namespaced.list_visible_regions(false),
-            // Vault reconciles on every backlink query.
-            &crate::config::RecallConfig {
-                backend: crate::config::RecallBackendKind::Off,
-                watch_debounce: std::time::Duration::ZERO,
-                regex_scan_byte_cap: usize::MAX,
-                max_resident_scopes: 16,
-                freshness: std::time::Duration::ZERO,
-                index_dir: None,
-            },
+            &config,
         ));
         let none = PathBuf::new();
         let toolbox = Toolbox::new(
@@ -2858,14 +2851,17 @@ mod tests {
                 memory_layout: none.clone(),
                 memory_conventions: none,
             },
-            None,
+            recall,
             backlinks,
         );
         (toolbox, locks)
     }
 
     /// Catalog scans per tool call when `n` notes link some `INDEX` note, `n` times each.
-    fn catalog_scans(n: usize) -> Vec<(&'static str, usize)> {
+    fn catalog_scans(
+        n: usize,
+        backend: crate::config::RecallBackendKind,
+    ) -> Vec<(&'static str, usize)> {
         let tmp = assert_fs::TempDir::new().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let put = |path: String, body: &str| {
@@ -2878,10 +2874,11 @@ mod tests {
         for i in 0..n {
             links += &format!("[[n{i}.{i:016}]]\n", i = i + 1);
         }
+        links += "[[Agents/@/notes/later]]\n";
         for i in 1..=n {
             put(format!("Agents/@bot/notes/n{i}.{i:016}.md"), &links);
         }
-        let (toolbox, _locks) = vault_toolbox(&root);
+        let (toolbox, _locks) = toolbox(&root, backend);
         let call = |label, tool: &str, mut args: Value| {
             args["agent"] = "bot".into();
             let before = crate::notes::SCANS.get();
@@ -2927,13 +2924,29 @@ mod tests {
             "synced",
         );
         scans.push(call("query after a sync", "read_memory_note", hub));
+        scans.push(call(
+            "rename with referrers",
+            "rename_memory_note",
+            json!({"path": "Agents/@/notes/n1.md", "new_path": "Agents/@/notes/m1.md"}),
+        ));
+        scans.push(call(
+            "create a note others already link",
+            "write_memory_note",
+            json!({"path": "Agents/@/notes/later.md", "content": "new"}),
+        ));
+        let bound = std::fs::read_to_string(root.join("Agents/@bot/notes/n2.0000000000000002.md"));
+        let bound = bound.unwrap();
+        assert!(bound.contains("m1.0000000000000001") && !bound.contains("notes/later]]"));
         scans
     }
 
     /// Creating one `INDEX.md` once scanned for every link of every note linking any `INDEX`.
     #[test]
     fn catalog_scans_do_not_grow_with_the_links_to_a_name() {
-        assert_eq!(catalog_scans(2), catalog_scans(12));
+        use crate::config::RecallBackendKind::{Off, Simple};
+        for backend in [Off, Simple] {
+            assert_eq!(catalog_scans(2, backend), catalog_scans(12, backend));
+        }
     }
 
     const RENAMED: &str = "Agents/@bot/notes/n1.0000000000000001.md";
@@ -3084,5 +3097,43 @@ mod tests {
         assert_eq!(retry.unwrap_err().code().as_str(), "duplicate_note_id");
         assert_eq!(std::fs::read_to_string(copy).unwrap(), edited);
         assert_eq!(std::fs::read_to_string(root.join(RENAMED)).unwrap(), source);
+    }
+
+    #[test]
+    fn a_failed_scan_keeps_the_previous_indexes() {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        linked_notes(&root);
+        let (toolbox, _locks) = toolbox(&root, crate::config::RecallBackendKind::Simple);
+        let found = || {
+            let backlinks = toolbox.backlinks.backlinks("bot", "Agents/@/notes/n1");
+            let query = crate::recall::RecallQuery {
+                text: Some("see".into()),
+                regex: None,
+                filters: Vec::new(),
+                path_prefix: None,
+                limit: 10,
+                offset: 0,
+                modified_after: None,
+                modified_before: None,
+            };
+            let hits = toolbox.recall.as_ref().unwrap();
+            let hits = hits
+                .recall("bot", &[Region::InsideAgentsFolder], &query)
+                .unwrap();
+            (backlinks.len(), hits.hits.len())
+        };
+        let before = found();
+        assert_eq!(before, (3, 2));
+        crate::notes::FAIL_SCANS.set(true);
+        let during = found();
+        crate::notes::FAIL_SCANS.set(false);
+        assert_eq!(during, before);
+        put(
+            &root,
+            "Agents/@bot/notes/n4.0000000000000004.md",
+            "see [[n1.0000000000000001]]",
+        );
+        assert_eq!(found(), (4, 3), "the next query must scan again");
     }
 }

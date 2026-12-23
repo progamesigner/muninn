@@ -213,11 +213,9 @@ pub(crate) enum IndexRegion {
 }
 
 /// The set of indexes a caller has upserted into but not yet committed: at most
-/// one scope's own index plus the shared index. A multi-write operation (e.g.
-/// `rename_memory_note`) accumulates the [`Touched`] returned by each
-/// [`RecallEngine::upsert_write`] call and flushes the whole set once via
-/// [`RecallEngine::commit_touched`], paying one commit per affected index for
-/// the entire operation instead of one per file.
+/// one scope's own index plus the shared index. [`RecallEngine::on_writes`]
+/// flushes the whole set once via [`RecallEngine::commit_touched`], paying one
+/// commit per affected index for the entire operation instead of one per file.
 #[derive(Debug, Default)]
 pub struct Touched {
     scope: Option<String>,
@@ -235,15 +233,6 @@ impl Touched {
                 self.channels.insert(*id);
             }
         }
-    }
-
-    /// Fold another set into this one.
-    pub fn merge(&mut self, other: Touched) {
-        if other.scope.is_some() {
-            self.scope = other.scope;
-        }
-        self.shared |= other.shared;
-        self.channels.extend(other.channels);
     }
 
     fn is_empty(&self) -> bool {
@@ -505,45 +494,56 @@ impl RecallEngine {
     /// Incrementally update the index after the server's own write to `physical`:
     /// upsert and commit the owning index in one go. A no-op when the owning
     /// index is not currently resident (it will pick the change up on its next
-    /// build). Single-write callers keep this commit-per-call behavior; a
-    /// multi-write operation uses [`RecallEngine::upsert_write`] /
-    /// [`RecallEngine::commit_touched`] directly to commit once per batch.
+    /// build).
     pub fn on_write(&self, rendered_scope: &str, region: Region, physical: &PhysicalPath) {
-        let touched = self.upsert_write(rendered_scope, region, physical);
+        self.on_writes(rendered_scope, &[(region, physical)]);
+    }
+
+    /// [`RecallEngine::on_write`] for every file of one operation: one catalog scan, one commit.
+    pub(crate) fn on_writes(&self, rendered_scope: &str, files: &[(Region, &PhysicalPath)]) {
+        let touched = self.upsert_writes(rendered_scope, files);
         self.commit_touched(&touched);
     }
 
-    /// Upsert the server's own write into the owning index *without* committing,
-    /// returning which index the write landed in. Returns an empty set when the
+    /// Upsert the server's own writes into the owning indexes *without* committing,
+    /// returning which indexes the writes landed in. A write is skipped when the
     /// engine is not built yet or the owning index is not resident (mirroring
     /// [`RecallEngine::on_write`]'s early returns — the next build or reconcile
-    /// picks the change up). The lock is held only for the in-memory upsert.
-    pub(crate) fn upsert_write(
+    /// picks the change up). The lock is held only for the in-memory upserts.
+    pub(crate) fn upsert_writes(
         &self,
         rendered_scope: &str,
-        region: Region,
-        physical: &PhysicalPath,
+        files: &[(Region, &PhysicalPath)],
     ) -> Touched {
         let mut state = self.state.lock().expect("recall state poisoned");
         if !state.built {
             // Not built yet: the eager build will read the new content.
             return Touched::default();
         }
-        let idx = match region {
-            Region::OutsideAgentsFolder => state.shared.as_mut(),
-            Region::InsideAgentsFolder => state.scopes.get_mut(rendered_scope),
-            Region::Channel(id) => state.channels.get_mut(&id),
-            Region::UnconfiguredChannel => None,
-        };
-        match idx {
-            Some(idx) => {
-                apply_path_with(idx, physical, &self.storage, &self.ingested, false);
-                let mut touched = Touched::default();
-                touched.insert(&idx.region);
-                touched
+        // Without a snapshot, every link of a managed note would scan the whole catalog.
+        let managed = files.iter().any(|(r, _)| *r != Region::OutsideAgentsFolder);
+        let snapshot = match managed.then(|| self.storage.scan_snapshot()).transpose() {
+            Ok(snapshot) => snapshot,
+            Err(_) => {
+                self.mark_dirty();
+                return Touched::default();
             }
-            None => Touched::default(),
+        };
+        let storage = snapshot.as_ref().unwrap_or(&self.storage);
+        let mut touched = Touched::default();
+        for (region, physical) in files {
+            let idx = match region {
+                Region::OutsideAgentsFolder => state.shared.as_mut(),
+                Region::InsideAgentsFolder => state.scopes.get_mut(rendered_scope),
+                Region::Channel(id) => state.channels.get_mut(id),
+                Region::UnconfiguredChannel => None,
+            };
+            if let Some(idx) = idx {
+                apply_path_with(idx, physical, storage, &self.ingested, false);
+                touched.insert(&idx.region);
+            }
         }
+        touched
     }
 
     /// Commit exactly the indexes named in `touched` — the caller's own-scope
@@ -943,12 +943,13 @@ fn current_files(idx: &RegionIndex, storage: &Storage) -> Vec<(PhysicalPath, Str
 /// asserted to read nothing.
 fn reconcile_with(idx: &mut RegionIndex, storage: &Storage, ingested: &AtomicU64) {
     let tracks_catalog = uses_catalog(&idx.region);
-    let snapshot = tracks_catalog.then(|| storage.scan_snapshot());
-    let (current, storage) = match &snapshot {
-        Some(Ok(s)) => (current_files(idx, s), s),
-        Some(Err(_)) => (Vec::new(), storage),
-        None => (current_files(idx, storage), storage),
+    let Ok(snapshot) = tracks_catalog.then(|| storage.scan_snapshot()).transpose() else {
+        // A folder vanished during the scan. Keep the old entries and scan again next time.
+        idx.last_reconcile = None;
+        return;
     };
+    let storage = snapshot.as_ref().unwrap_or(storage);
+    let current = current_files(idx, storage);
     let (revision, new_paths) = if tracks_catalog {
         (
             storage.resolver().catalog_revision(),
@@ -1946,7 +1947,7 @@ mod tests {
         // Each file is written to disk, then upserted — no commit may happen
         // until the batch's single commit_touched.
         let resolver = engine.storage.resolver();
-        let mut touched = Touched::default();
+        let mut files = Vec::new();
         for i in 0..5 {
             let vpath = crate::path::VirtualPath::new(&format!("Agents/@/notes/r{i}.md")).unwrap();
             let physical = resolver.resolve("jarvis.tony", &vpath).unwrap();
@@ -1956,32 +1957,26 @@ mod tests {
                 format!("rewritten referrer {i} zyzzyva"),
             )
             .unwrap();
-            touched.merge(engine.upsert_write(
-                "jarvis.tony",
-                Region::InsideAgentsFolder,
-                &physical,
-            ));
+            files.push((Region::InsideAgentsFolder, physical));
         }
         let shared_vpath = crate::path::VirtualPath::new("Actions/shared-ref.md").unwrap();
         let shared_physical = resolver.resolve("jarvis.tony", &shared_vpath).unwrap();
         tmp.child("Actions/shared-ref.md")
             .write_str("shared referrer zyzzyva")
             .unwrap();
-        touched.merge(engine.upsert_write(
-            "jarvis.tony",
-            Region::OutsideAgentsFolder,
-            &shared_physical,
-        ));
+        files.push((Region::OutsideAgentsFolder, shared_physical));
+        let files: Vec<_> = files.iter().map(|(r, p)| (*r, p)).collect();
+        let touched = engine.upsert_writes("jarvis.tony", &files);
 
         assert_eq!(
             flush_count(Some("jarvis.tony")),
             scope_commits,
-            "upsert_write must not commit"
+            "upsert_writes must not commit"
         );
         assert_eq!(
             flush_count(None),
             shared_commits,
-            "upsert_write must not commit"
+            "upsert_writes must not commit"
         );
 
         engine.commit_touched(&touched);

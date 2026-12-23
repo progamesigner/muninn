@@ -46,12 +46,21 @@ pub(crate) struct Catalog {
 thread_local! {
     /// Full catalog scans on this thread; each one walks every managed note.
     pub(crate) static SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Fail scans on this thread, as when a sync client removes a folder during one.
+    pub(crate) static FAIL_SCANS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl Catalog {
     pub fn scan(root: &std::path::Path, agents: &Utf8Path) -> Result<Self, MuninnError> {
         #[cfg(test)]
         SCANS.set(SCANS.get() + 1);
+        #[cfg(test)]
+        if FAIL_SCANS.get() {
+            return Err(MuninnError::Io {
+                kind: std::io::ErrorKind::NotFound,
+                context: "scanning note IDs",
+            });
+        }
         let mut result = Self::default();
         let start = root.join(agents);
         if !start
