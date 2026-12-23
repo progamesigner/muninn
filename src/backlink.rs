@@ -382,6 +382,17 @@ impl BacklinkEngine {
     fn build_all(&self) {
         let started = Instant::now();
         tracing::info!("backlink index build started");
+        let ids = self
+            .storage
+            .scan_snapshot()
+            .map(|s| s.duplicate_ids())
+            .unwrap_or_default();
+        if !ids.is_empty() {
+            tracing::warn!(
+                ?ids,
+                "files share a note ID and cannot be opened; repeat the interrupted rename or remove one copy"
+            );
+        }
         let mut scope_dirs = self.storage.list_scope_dirs();
         // Single-tenant (empty scheme): one index under the empty rendered
         // scope.

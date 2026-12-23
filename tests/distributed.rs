@@ -512,6 +512,27 @@ mod wire {
     tonic::include_proto!("muninn.v1");
 }
 
+/// A restart is when someone looks for the leftovers of an interrupted rename.
+#[tokio::test]
+async fn duplicate_ids_are_counted_before_the_first_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vault");
+    let notes = root.join("Agents/@jarvis.tony/notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    for name in ["old", "new"] {
+        std::fs::write(notes.join(format!("{name}.0000000000000001.md")), "x").unwrap();
+    }
+    let http = Client::new();
+    let mut vault = Role::new(env!("CARGO_BIN_EXE_muninn-vault"), dir.path());
+    vault.command.env("MUNINN_ROOT_DIR", &root);
+    let _vault = vault.start(&http).await;
+    let started = Instant::now();
+    while vault.metric(&http, "duplicate_note_ids").await != 1 {
+        assert!(started.elapsed() < Duration::from_secs(20), "not counted");
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
 fn authorized<T>(message: T) -> tonic::Request<T> {
     let mut request = tonic::Request::new(message);
     request

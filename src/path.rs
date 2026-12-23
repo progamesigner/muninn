@@ -241,6 +241,20 @@ impl PathResolver {
         })
     }
 
+    /// Whether a killed rename left copies at both paths; `dest` is then hidden from this request.
+    pub(crate) fn resume_move(&self, scope: &str, src: &VirtualPath, dest: &VirtualPath) -> bool {
+        let (Ok(from), Ok(to)) = (self.key(scope, src), self.key(scope, dest)) else {
+            return false;
+        };
+        self.with_mut_catalog(|c| Ok(c.resume_move(&from, &to)))
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn duplicate_ids(&self) -> Vec<String> {
+        self.with_catalog(|c| Ok(c.duplicate_ids().map(str::to_owned).collect()))
+            .unwrap_or_default()
+    }
+
     pub(crate) fn channel_path(&self, rel: &Utf8Path) -> Option<String> {
         let (name, _) = crate::notes::split(rel.file_name()?)?;
         Some(rel.with_file_name(format!("{name}.md")).to_string())

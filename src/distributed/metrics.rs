@@ -19,6 +19,7 @@ pub(super) static LAST_SYNC_MICROS: AtomicU64 = AtomicU64::new(0);
 pub(super) static SYNC_MICROS: AtomicU64 = AtomicU64::new(0);
 pub(super) static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 pub(super) static UNKNOWN_WRITES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static DUPLICATE_IDS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) async fn scrape() -> impl axum::response::IntoResponse {
     use std::fmt::Write;
@@ -38,6 +39,7 @@ pub(crate) async fn scrape() -> impl axum::response::IntoResponse {
         ("snapshot_installs_total", "counter", &SYNCS),
         ("stale_reads_total", "counter", &FALLBACKS),
         ("unknown_writes_total", "counter", &UNKNOWN_WRITES),
+        ("duplicate_note_ids", "gauge", &DUPLICATE_IDS),
     ] {
         writeln!(
             body,

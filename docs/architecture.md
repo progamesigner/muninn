@@ -64,9 +64,14 @@ plans. Pass the version from the read to reject a stale edit. An editor
 that ignores the locks can still race a server write.
 
 A batch validates inputs before writing. A rename also plans changes to
-referrers and checks their snapshots under lock. A crash can still leave
-some files updated and others untouched. Inspect the source, destination
-and referrers before retrying. See [deployment](deployment.md#write-locks-and-upgrades)
+referrers and checks their snapshots under lock, and again once the new files
+are synced to disk. An edit saved in between refuses the rename. It then moves
+a managed note in one atomic step, so a crash leaves a single copy. Referrers
+that were not rewritten yet still open it by ID, but they keep the old link
+text, which Obsidian cannot follow. Replacing the whole referrer or renaming
+the note again refreshes it. Appends, property updates and edits elsewhere in
+the referrer do not. Versions up to 1.10.3 could leave two copies with the same
+ID. Repeat that rename to finish it. See [deployment](deployment.md#write-locks-and-upgrades)
 for the filesystem and shared lock requirements.
 
 ## Why two indexes?

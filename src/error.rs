@@ -123,7 +123,10 @@ pub enum MuninnError {
     )]
     ScopeDenied { key: String },
 
-    #[error("duplicate_note_id")]
+    #[error(
+        "duplicate_note_id: two files share this note's ID; repeat the rename that was \
+         interrupted, or remove one copy from the vault"
+    )]
     DuplicateNoteId,
     #[error("duplicate_virtual_path")]
     DuplicateVirtualPath,

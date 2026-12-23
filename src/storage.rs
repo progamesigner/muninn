@@ -187,6 +187,20 @@ pub struct Storage {
     locks: Arc<crate::write_locks::WriteLocks>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Disk steps left before a rename panics, as if the process died there.
+    pub(crate) static STEPS_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn disk_step() {
+    if let Some(left) = STEPS_LEFT.get() {
+        assert!(left > 0, "killed");
+        STEPS_LEFT.set(Some(left - 1));
+    }
+}
+
 impl Storage {
     pub(crate) fn scan_snapshot(&self) -> Result<Self, MuninnError> {
         let mut copy = self.clone();
@@ -204,20 +218,38 @@ impl Storage {
         }
         let lock = self.locks.catalog_lock(read)?;
         self.resolver.snapshot()?;
+        #[cfg(feature = "distributed")]
+        self.duplicate_ids();
         Ok(lock)
     }
-    pub(crate) fn version(&self, p: &PhysicalPath, bytes: &[u8]) -> String {
-        if p.as_path()
-            .starts_with(self.resolver.vault_root().join(self.resolver.agents_dir()))
-            && let Some((_, id)) = p
-                .as_path()
-                .file_name()
-                .and_then(|v| v.to_str())
-                .and_then(crate::notes::split)
-        {
-            return content_version(&[id.as_bytes(), bytes].concat());
+
+    /// The IDs that files share in this snapshot; also updates the gauge on Vault.
+    pub(crate) fn duplicate_ids(&self) -> Vec<String> {
+        let ids = self.resolver.duplicate_ids();
+        #[cfg(feature = "distributed")]
+        if !self.resolver.is_read_view() {
+            crate::distributed::metrics::DUPLICATE_IDS
+                .store(ids.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
-        content_version(bytes)
+        ids
+    }
+
+    pub(crate) fn note_id<'a>(&self, p: &'a PhysicalPath) -> Option<&'a str> {
+        if !p
+            .as_path()
+            .starts_with(self.resolver.vault_root().join(self.resolver.agents_dir()))
+        {
+            return None;
+        }
+        let (_, id) = crate::notes::split(p.as_path().file_name()?.to_str()?)?;
+        Some(id)
+    }
+
+    pub(crate) fn version(&self, p: &PhysicalPath, bytes: &[u8]) -> String {
+        match self.note_id(p) {
+            Some(id) => content_version(&[id.as_bytes(), bytes].concat()),
+            None => content_version(bytes),
+        }
     }
 
     pub fn new(
@@ -392,13 +424,14 @@ impl Storage {
     ) -> Result<(), MuninnError> {
         let targets: Vec<_> = files.iter().map(|(p, _)| p.as_path()).collect();
         let _guard = self.lock_paths(&targets)?;
-        self.write_atomic_many_locked(files, sync, on_persist)
+        self.write_atomic_many_locked(files, sync, || Ok(()), on_persist)
     }
 
     fn write_atomic_many_locked(
         &self,
         files: &[(&PhysicalPath, &str)],
         sync: &(dyn Fn(&std::fs::File) -> std::io::Result<()> + Sync),
+        before_persist: impl FnOnce() -> Result<(), MuninnError>,
         mut on_persist: impl FnMut(usize),
     ) -> Result<(), MuninnError> {
         const MAX_THREADS: usize = 16;
@@ -422,7 +455,10 @@ impl Storage {
                 .flat_map(|w| w.join().expect("temp writer panicked"))
                 .collect::<Result<Vec<_>, _>>()
         })?;
+        before_persist()?;
         for (i, ((physical, _), temp)) in files.iter().zip(temps).enumerate() {
+            #[cfg(test)]
+            disk_step();
             temp.persist(physical.as_path())
                 .map_err(|e| MuninnError::io("renaming temp file", &e.error))?;
             on_persist(i);
@@ -892,7 +928,9 @@ impl Storage {
         f()
     }
 
-    /// Validate every snapshot under one ordered lock set before applying the move.
+    /// Validate every snapshot under one ordered lock set before applying the move. A managed note
+    /// moves in one atomic step before any rewrite, because two files with its ID would lock it.
+    /// Links follow the ID, so referrers stay readable until they are rewritten.
     pub fn rename_many(
         &self,
         source: &PhysicalPath,
@@ -900,27 +938,73 @@ impl Storage {
         files: &[(&PhysicalPath, &str, Option<&str>)],
         on_persist: impl FnMut(usize),
     ) -> Result<(), MuninnError> {
+        let sync = &std::fs::File::sync_all;
+        self.rename_many_with(source, source_content, files, sync, on_persist)
+    }
+
+    fn rename_many_with(
+        &self,
+        source: &PhysicalPath,
+        source_content: &str,
+        files: &[(&PhysicalPath, &str, Option<&str>)],
+        sync: &(dyn Fn(&std::fs::File) -> std::io::Result<()> + Sync),
+        on_persist: impl FnMut(usize),
+    ) -> Result<(), MuninnError> {
         let mut paths = vec![source.as_path()];
         paths.extend(files.iter().map(|(p, _, _)| p.as_path()));
         let _guard = self.lock_paths(&paths)?;
-        if self.read(source)? != source_content {
-            return Err(MuninnError::Conflict);
-        }
-        for (path, _, expected) in files {
-            match (expected, self.read(path)) {
-                (None, Err(MuninnError::NotFound { .. })) => {}
-                (Some(expected), Ok(actual)) if *expected == actual => {}
-                (None, Ok(_)) => {
-                    return Err(MuninnError::DestinationExists {
-                        virtual_path: self.display_path(path),
-                    });
-                }
-                (_, Err(e)) if !matches!(e, MuninnError::NotFound { .. }) => return Err(e),
-                _ => return Err(MuninnError::Conflict),
+        let check_unchanged = || {
+            if self.read(source)? != source_content {
+                return Err(MuninnError::Conflict);
             }
-        }
+            for (path, _, expected) in files {
+                match (expected, self.read(path)) {
+                    (None, Err(MuninnError::NotFound { .. })) => {}
+                    (Some(expected), Ok(actual)) if *expected == actual => {}
+                    (None, Ok(_)) => {
+                        return Err(MuninnError::DestinationExists {
+                            virtual_path: self.display_path(path),
+                        });
+                    }
+                    (_, Err(e)) if !matches!(e, MuninnError::NotFound { .. }) => return Err(e),
+                    _ => return Err(MuninnError::Conflict),
+                }
+            }
+            Ok(())
+        };
+        check_unchanged()?;
         let writes: Vec<_> = files.iter().map(|(p, c, _)| (*p, *c)).collect();
-        self.write_atomic_many_locked(&writes, &std::fs::File::sync_all, on_persist)?;
+        let same_note = self.note_id(source).is_some()
+            && files
+                .first()
+                .is_some_and(|(dest, _, _)| self.note_id(dest) == self.note_id(source));
+        let mut moved = false;
+        self.write_atomic_many_locked(
+            &writes,
+            sync,
+            || {
+                // An editor that ignores the locks may have saved during the syncs.
+                check_unchanged()?;
+                if !same_note {
+                    return Ok(());
+                }
+                #[cfg(test)]
+                disk_step();
+                match std::fs::rename(source.as_path(), files[0].0.as_path()) {
+                    Ok(()) => moved = true,
+                    // Another mount cannot move atomically: write the copy, then remove the source.
+                    Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {}
+                    Err(e) => return Err(MuninnError::io("moving note", &e)),
+                }
+                Ok(())
+            },
+            on_persist,
+        )?;
+        if moved {
+            return Ok(());
+        }
+        #[cfg(test)]
+        disk_step();
         std::fs::remove_file(source.as_path())
             .map_err(|e| MuninnError::io("deleting renamed source", &e))
     }
@@ -1109,6 +1193,69 @@ mod tests {
             std::fs::read_dir(tmp.path()).unwrap().count(),
             targets.len()
         );
+    }
+
+    /// Obsidian Sync ignores the locks and may save a note while a rename syncs.
+    #[test]
+    fn a_rename_refuses_files_that_changed_while_it_synced() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const LINKS: usize = 2;
+        let (old, new) = (vp("Agents/@/old.md"), vp("Agents/@/new.md"));
+        let link = |i: usize| format!("n{i}.{:016}.md", i + 2);
+        for edited in [
+            "old.0000000000000001.md",
+            &link(0),
+            "new.0000000000000001.md",
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let dir = tmp.child("Agents/@s");
+            dir.child("old.0000000000000001.md")
+                .write_str("old")
+                .unwrap();
+            for i in 0..LINKS {
+                dir.child(link(i)).write_str("link").unwrap();
+            }
+            let mut s = storage(&tmp, "Agents", "", true, false);
+            s.resolver.snapshot().unwrap();
+            let source = s.resolver().resolve("s", &old).unwrap();
+            s.resolver().prepare_move("s", &old, &new).unwrap();
+            let dest = s.resolver().resolve("s", &new).unwrap();
+            let links: Vec<_> = (0..LINKS)
+                .map(|i| {
+                    s.resolver()
+                        .resolve("s", &vp(&format!("Agents/@/n{i}.md")))
+                        .unwrap()
+                })
+                .collect();
+            let mut files = vec![(&dest, "moved", None)];
+            files.extend(links.iter().map(|p| (p, "relinked", Some("link"))));
+
+            let synced = AtomicUsize::new(0);
+            let sync = |_: &std::fs::File| {
+                if synced.fetch_add(1, Ordering::SeqCst) == LINKS {
+                    std::fs::write(dir.path().join(edited), "edited outside")?;
+                }
+                Ok(())
+            };
+            let result = s.rename_many_with(&source, "old", &files, &sync, |_| {});
+
+            let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).ok();
+            assert_eq!(
+                read(edited).as_deref(),
+                Some("edited outside"),
+                "{result:?}"
+            );
+            assert!(result.is_err(), "{edited}");
+            for (name, content) in [("old.0000000000000001.md", "old"), (&link(1), "link")] {
+                if name != edited {
+                    assert_eq!(read(name).as_deref(), Some(content), "{edited}");
+                }
+            }
+            let temps = std::fs::read_dir(dir.path()).unwrap().flatten();
+            let temps = temps.filter(|e| e.file_name().to_string_lossy().starts_with(".tmp"));
+            assert_eq!(temps.count(), 0, "{edited}");
+        }
     }
 
     #[test]

@@ -1585,14 +1585,19 @@ impl Toolbox {
 
     /// Move a note from `path` to `new_path`, rewriting every visible incoming
     /// link to resolve to the new location. Phase 1 validates everything and
-    /// computes every rewritten content with no writes; phase 2 then mutates in
-    /// the order destination → referrers → source, so a crash mid-flight leaves
-    /// both copies present and never a dangling reference.
+    /// computes every rewritten content with no writes; phase 2 then moves the
+    /// note and rewrites its referrers. A crash mid-flight leaves one copy that
+    /// every referrer still resolves to by ID. Personal files have no ID, so they
+    /// go destination → referrers → source and a crash leaves both copies.
+    ///
+    /// Renames once left two managed copies too. Repeating such a rename finishes it.
     fn rename_memory_note(&self, args: &JsonObject) -> Result<CallToolResult, MuninnError> {
         let scope = self.resolve_scope(args, &["path", "new_path"])?;
         let vpath = VirtualPath::new(&require_str(args, "path")?)?;
         let new_vpath = VirtualPath::new(&require_str(args, "new_path")?)?;
         let resolver = self.storage.resolver();
+        // Before the checks below, which resolve the source and refuse a shared ID.
+        let resuming = resolver.resume_move(&scope, &vpath, &new_vpath);
 
         // --- Phase 1: validate and compute; no writes. ---
         // Core root files cannot be moved or overwritten via rename; non-whitelisted
@@ -1677,20 +1682,44 @@ impl Toolbox {
         let post = crate::wikilink::post_rename_index(&index, source_clean, &dest_entry);
         let dest_content =
             crate::wikilink::expand_links(&retargeted, &scope, dest_region, resolver, &post)?;
+        let leftover = if resuming {
+            let copy = self.storage.read(&dest_physical)?;
+            // A copy that says anything else holds someone's edit; keep both files.
+            if self.strip_links_for(&scope, &copy) != self.strip_links_for(&scope, &dest_content) {
+                return Err(MuninnError::DuplicateNoteId);
+            }
+            Some(copy)
+        } else {
+            None
+        };
 
         // Referrers: discovered by looking the source up in the caller's
         // reverse index (proportional to the referrer set, not the vault). Each
         // must live in a writable region; compute each rewritten content now.
         let mut rewrites: Vec<(Region, PhysicalPath, String, String)> = Vec::new();
         let referrer_regions = self.visible_regions(&scope);
-        for referrer in self
-            .backlinks
-            .backlinks_in(&scope, &referrer_regions, source_clean)
-        {
+        let referrers = if resuming {
+            // The backlink index cannot resolve an ID that two files share, so look for the ID.
+            let id = self.storage.note_id(&src_physical).unwrap_or_default();
+            let mut found = Vec::new();
+            for note in self.storage.list_visible(&scope, &referrer_regions)? {
+                let body = resolver
+                    .resolve(&scope, &note)
+                    .and_then(|p| self.storage.read(&p));
+                if body.is_ok_and(|b| b.contains(id)) {
+                    found.push(note.to_string());
+                }
+            }
+            found
+        } else {
+            self.backlinks
+                .backlinks_in(&scope, &referrer_regions, source_clean)
+        };
+        for referrer in referrers {
             let Ok(referrer) = VirtualPath::new(&referrer) else {
                 continue;
             };
-            if referrer == vpath {
+            if referrer == vpath || (resuming && referrer == new_vpath) {
                 continue; // the moved note's own content is handled above
             }
             // Incoming-link rewrites must not bypass CAS on `AGENTS.md`.
@@ -1716,11 +1745,12 @@ impl Toolbox {
                 r_region,
                 resolver,
             )?;
-            rewrites.push((r_region, r_physical, rewritten, r_content));
+            if rewritten != r_content {
+                rewrites.push((r_region, r_physical, rewritten, r_content));
+            }
         }
 
-        // --- Phase 2: mutate. Destination first, source last, so a crash
-        // mid-flight leaves every link resolvable to at least one copy. All
+        // --- Phase 2: mutate, in the order `Storage::rename_many` explains. All
         // files are fsynced together before the first rename, so the wait does
         // not grow with the referrer count. Each write is upserted into the
         // recall index as it lands on disk; the guard commits each touched
@@ -1731,18 +1761,19 @@ impl Toolbox {
         let notes_rewritten = rewrites.len();
         let mut targets = vec![(dest_region, &dest_physical, dest_content.as_str())];
         targets.extend(rewrites.iter().map(|(r, p, c, _)| (*r, p, c.as_str())));
-        let mut files = vec![(&dest_physical, dest_content.as_str(), None)];
+        let mut files = vec![(&dest_physical, dest_content.as_str(), leftover.as_deref())];
         files.extend(
             rewrites
                 .iter()
                 .map(|(_, p, c, old)| (p, c.as_str(), Some(old.as_str()))),
         );
-        self.storage
+        let outcome = self
+            .storage
             .rename_many(&src_physical, &stored, &files, |i| {
                 let (region, physical, _) = targets[i];
                 recall_guard.upsert(&scope, region, physical);
                 self.backlinks_on_write(&scope, region, physical);
-            })?;
+            });
         recall_guard.upsert(&scope, src_region, &src_physical);
         self.backlinks_on_delete(&scope, src_region, &src_physical);
         drop(recall_guard);
@@ -1752,6 +1783,8 @@ impl Toolbox {
             }
             self.backlinks.mark_dirty();
         }
+        // A failed rename may have moved the note already, so the indexes were updated first.
+        outcome?;
         let removed_dirs = self.prune_empty_parents(&scope, &src_physical);
 
         Ok(ok_json(json!({
@@ -2767,23 +2800,8 @@ mod tests {
         }
     }
 
-    /// Catalog scans per tool call when `n` notes link some `INDEX` note, `n` times each.
-    fn catalog_scans(n: usize) -> Vec<(&'static str, usize)> {
-        let tmp = assert_fs::TempDir::new().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        let put = |path: String, body: &str| {
-            let path = root.join(path);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, body).unwrap();
-        };
-        let mut links = "[[INDEX.0000000000000000]]\n".to_string();
-        put("Agents/@bot/hub/INDEX.0000000000000000.md".into(), "hub");
-        for i in 0..n {
-            links += &format!("[[n{i}.{i:016}]]\n", i = i + 1);
-        }
-        for i in 1..=n {
-            put(format!("Agents/@bot/notes/n{i}.{i:016}.md"), &links);
-        }
+    /// A Vault-like toolbox over the files under `root`: no recall, one channel, zero freshness.
+    fn vault_toolbox(root: &std::path::Path) -> (Toolbox, tempfile::TempDir) {
         let agents = camino::Utf8PathBuf::from("Agents");
         let scheme = Scheme::parse("<agent>").unwrap();
         let everyone = r#"[{"agent":"*"}]"#;
@@ -2795,8 +2813,8 @@ mod tests {
             &agents,
         )
         .unwrap();
-        let resolver =
-            crate::path::PathResolver::new(root.clone(), agents, scheme).with_channels(channels);
+        let resolver = crate::path::PathResolver::new(root.to_path_buf(), agents, scheme)
+            .with_channels(channels);
         let locks = tempfile::tempdir().unwrap();
         let storage = Storage::new(
             resolver,
@@ -2832,6 +2850,27 @@ mod tests {
             None,
             backlinks,
         );
+        (toolbox, locks)
+    }
+
+    /// Catalog scans per tool call when `n` notes link some `INDEX` note, `n` times each.
+    fn catalog_scans(n: usize) -> Vec<(&'static str, usize)> {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let put = |path: String, body: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        let mut links = "[[INDEX.0000000000000000]]\n".to_string();
+        put("Agents/@bot/hub/INDEX.0000000000000000.md".into(), "hub");
+        for i in 0..n {
+            links += &format!("[[n{i}.{i:016}]]\n", i = i + 1);
+        }
+        for i in 1..=n {
+            put(format!("Agents/@bot/notes/n{i}.{i:016}.md"), &links);
+        }
+        let (toolbox, _locks) = vault_toolbox(&root);
         let call = |label, tool: &str, mut args: Value| {
             args["agent"] = "bot".into();
             let before = crate::notes::SCANS.get();
@@ -2884,5 +2923,155 @@ mod tests {
     #[test]
     fn catalog_scans_do_not_grow_with_the_links_to_a_name() {
         assert_eq!(catalog_scans(2), catalog_scans(12));
+    }
+
+    const RENAMED: &str = "Agents/@bot/notes/n1.0000000000000001.md";
+
+    fn put(root: &std::path::Path, path: &str, body: &str) {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+
+    fn call(toolbox: &Toolbox, tool: &str, mut args: Value) -> Result<Value, MuninnError> {
+        args["agent"] = "bot".into();
+        toolbox
+            .call(tool, args.as_object().unwrap(), &Grant::AllScopes)
+            .unwrap()
+            .map(|r| r.structured_content.unwrap())
+    }
+
+    /// `n1` links itself; `n2` and `n3` link `n1`.
+    fn linked_notes(root: &std::path::Path) {
+        put(root, RENAMED, "body [[n1.0000000000000001]]");
+        for i in 2..=3 {
+            let path = format!("Agents/@bot/notes/n{i}.{i:016}.md");
+            put(root, &path, "see [[n1.0000000000000001|it]]");
+        }
+    }
+
+    fn files_with_id(root: &std::path::Path, id: &str) -> Vec<String> {
+        ignore::WalkBuilder::new(root)
+            .standard_filters(false)
+            .build()
+            .flatten()
+            .map(|e| e.file_name().to_str().unwrap().to_string())
+            .filter(|name| name.contains(id))
+            .collect()
+    }
+
+    #[test]
+    fn a_rename_killed_at_any_step_leaves_one_usable_note() {
+        for new_path in ["Agents/@/moved/m1.md", "Agents/projects/m1.md"] {
+            for step in 0.. {
+                let tmp = assert_fs::TempDir::new().unwrap();
+                let root = tmp.path().canonicalize().unwrap();
+                linked_notes(&root);
+                let args = json!({"path": "Agents/@/notes/n1.md", "new_path": new_path});
+                crate::storage::STEPS_LEFT.set(Some(step));
+                let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    call(&vault_toolbox(&root).0, "rename_memory_note", args).unwrap()
+                }))
+                .is_ok();
+                crate::storage::STEPS_LEFT.set(None);
+
+                let (restarted, _locks) = vault_toolbox(&root);
+                let read = |path| call(&restarted, "read_memory_note", json!({"path": path}));
+                let label = format!("{new_path}, killed at step {step}");
+                let files = files_with_id(&root, "0000000000000001");
+                assert_eq!(files.len(), 1, "{label}: {files:?}");
+                let (found, missing) = if files[0].starts_with("n1.") {
+                    ("Agents/@/notes/n1.md", new_path)
+                } else {
+                    (new_path, "Agents/@/notes/n1.md")
+                };
+                let clean = found.strip_suffix(".md").unwrap();
+                let content =
+                    read(found).unwrap_or_else(|e| panic!("{label}: {e}"))["content"].clone();
+                let content = content.as_str().unwrap();
+                assert!(
+                    content.starts_with(&format!("body [[{clean}")),
+                    "{label}: {content}"
+                );
+                assert_eq!(
+                    read(missing).unwrap_err().code().as_str(),
+                    "not_found",
+                    "{label}"
+                );
+                for referrer in ["Agents/@/notes/n2.md", "Agents/@/notes/n3.md"] {
+                    let content =
+                        read(referrer).unwrap_or_else(|e| panic!("{label}: {e}"))["content"]
+                            .clone();
+                    assert_eq!(content, format!("see [[{clean}|it]]"), "{label}");
+                }
+                if finished {
+                    assert_eq!(found, new_path);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// The files a rename before v1.10.4 left when it was killed after the destination and `n2`.
+    fn half_renamed(root: &std::path::Path) -> (Toolbox, tempfile::TempDir) {
+        linked_notes(root);
+        let n3 = root.join("Agents/@bot/notes/n3.0000000000000003.md");
+        let (source, referrer) = (
+            std::fs::read_to_string(root.join(RENAMED)).unwrap(),
+            std::fs::read_to_string(&n3).unwrap(),
+        );
+        let (toolbox, locks) = vault_toolbox(root);
+        call(&toolbox, "rename_memory_note", half_renamed_args()).unwrap();
+        put(root, RENAMED, &source);
+        std::fs::write(n3, referrer).unwrap();
+        let read = call(
+            &toolbox,
+            "read_memory_note",
+            json!({"path": "Agents/@/moved/m1.md"}),
+        );
+        assert_eq!(read.unwrap_err().code().as_str(), "duplicate_note_id");
+        (toolbox, locks)
+    }
+
+    fn half_renamed_args() -> Value {
+        json!({"path": "Agents/@/notes/n1.md", "new_path": "Agents/@/moved/m1.md"})
+    }
+
+    #[test]
+    fn retrying_a_rename_finishes_one_that_left_two_copies() {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (toolbox, _locks) = half_renamed(&root);
+        call(&toolbox, "rename_memory_note", half_renamed_args()).unwrap();
+        assert_eq!(
+            files_with_id(&root, "0000000000000001"),
+            ["m1.0000000000000001.md"]
+        );
+        let moved = call(
+            &toolbox,
+            "read_memory_note",
+            json!({"path": "Agents/@/moved/m1.md"}),
+        );
+        assert_eq!(moved.unwrap()["content"], "body [[Agents/@/moved/m1|m1]]");
+        for i in 2..=3 {
+            let path = root.join(format!("Agents/@bot/notes/n{i}.{i:016}.md"));
+            let stored = std::fs::read_to_string(path).unwrap();
+            assert!(stored.contains("m1.0000000000000001"), "{stored}");
+        }
+    }
+
+    #[test]
+    fn retrying_a_rename_keeps_both_copies_when_they_differ() {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (toolbox, _locks) = half_renamed(&root);
+        let copy = root.join("Agents/@bot/moved/m1.0000000000000001.md");
+        let edited = std::fs::read_to_string(&copy).unwrap() + "edited in Obsidian";
+        std::fs::write(&copy, &edited).unwrap();
+        let source = std::fs::read_to_string(root.join(RENAMED)).unwrap();
+        let retry = call(&toolbox, "rename_memory_note", half_renamed_args());
+        assert_eq!(retry.unwrap_err().code().as_str(), "duplicate_note_id");
+        assert_eq!(std::fs::read_to_string(copy).unwrap(), edited);
+        assert_eq!(std::fs::read_to_string(root.join(RENAMED)).unwrap(), source);
     }
 }

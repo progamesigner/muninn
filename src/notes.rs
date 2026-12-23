@@ -153,6 +153,29 @@ impl Catalog {
         Ok(path)
     }
 
+    pub fn duplicate_ids(&self) -> impl Iterator<Item = &str> {
+        self.duplicate_ids.iter().map(String::as_str)
+    }
+
+    /// Hide the copy at `dest` when `src` and `dest` are the only two files with one ID.
+    pub fn resume_move(&mut self, src: &Utf8Path, dest: &Utf8Path) -> bool {
+        let Some(id) = self.paths.get(src).cloned() else {
+            return false;
+        };
+        if src == dest
+            || self.paths.get(dest) != Some(&id)
+            || self.duplicate_paths.contains(src)
+            || self.duplicate_paths.contains(dest)
+            || self.paths.values().filter(|other| **other == id).count() != 2
+        {
+            return false;
+        }
+        self.paths.remove(dest);
+        self.duplicate_ids.remove(&id);
+        self.ids.insert(id, src.to_owned());
+        true
+    }
+
     pub fn move_to(&mut self, src: &Utf8Path, dest: &Utf8Path) {
         let id = self.paths[src].clone();
         self.paths.insert(dest.to_owned(), id);

@@ -101,6 +101,7 @@ Each role serves Prometheus text at `GET /metrics`. API applies the same authent
 | Search | `muninn_revision_conflicts_total` | Sync attempts that found a newer document revision during transfer. Search keeps the subscription open and requests the updated batch. |
 | Search | `muninn_subscription_retries_total` | Subscription retries, including errors while applying changes |
 | Vault, Search | `muninn_sequence` | Last computed journal sequence on Vault or installed sequence on Search. Compare only within a Vault epoch. |
+| Vault | `muninn_duplicate_note_ids` | IDs that more than one file uses, as of startup or the last request. Those notes cannot be opened. |
 | Search | `muninn_peer_recoveries_total` | Peer snapshots accepted on startup or promotion, including private bases for catch-up |
 | Search | `muninn_checkpoint_sequence` | Sequence of the last successful checkpoint or recovery. Sequences can repeat across Vault epochs. |
 | Search | `muninn_checkpoint_pending` | 1 while the live view awaits a successful checkpoint, including retries. Use this gauge across epoch changes. |

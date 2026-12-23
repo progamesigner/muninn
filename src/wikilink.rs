@@ -288,7 +288,8 @@ pub(crate) fn post_rename_index(
     for entry in index.all_entries() {
         if entry.clean_path == source_clean_path {
             post.insert(&destination.clean_path, destination.region);
-        } else {
+        } else if entry.clean_path != destination.clean_path {
+            // A killed rename may have left a copy there; it must not make links ambiguous.
             post.insert(&entry.clean_path, entry.region);
         }
     }
