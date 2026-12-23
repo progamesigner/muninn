@@ -1393,14 +1393,19 @@ impl Toolbox {
                     virtual_path: vpath.as_str().to_string(),
                 });
             }
+            // Writing repeats both checks, but failing there would leave earlier entries applied.
+            resolver.validate_links(&physical, &content)?;
+            let existing = match append.then(|| self.storage.read(&physical)).transpose() {
+                Err(MuninnError::NotFound { .. }) => None,
+                other => other?,
+            };
             if let Some(spec) = core_spec {
                 if append {
-                    let combined_clean = match self.storage.read(&physical) {
-                        Ok(existing) => {
+                    let combined_clean = match existing {
+                        Some(existing) => {
                             format!("{}{raw_content}", self.strip_links_for(&scope, &existing))
                         }
-                        Err(MuninnError::NotFound { .. }) => raw_content.clone(),
-                        Err(e) => return Err(e),
+                        None => raw_content.clone(),
                     };
                     Self::check_core_bounds(spec, &combined_clean, &content)?;
                 } else {
@@ -3097,6 +3102,34 @@ mod tests {
         assert_eq!(retry.unwrap_err().code().as_str(), "duplicate_note_id");
         assert_eq!(std::fs::read_to_string(copy).unwrap(), edited);
         assert_eq!(std::fs::read_to_string(root.join(RENAMED)).unwrap(), source);
+    }
+
+    #[test]
+    fn a_batch_with_an_unusable_entry_changes_nothing() {
+        // `held` links a note that now lives in another agent's folder, so it cannot be read.
+        let append = json!({"path": "Agents/@/notes/held.md", "content": "more", "append": true});
+        let link = json!({"path": "Agents/@/notes/new.md", "content": "[[x.cccccccccccccccc]]"});
+        for unusable in [append, link] {
+            let tmp = assert_fs::TempDir::new().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            put(&root, "Agents/@bot/notes/log.aaaaaaaaaaaaaaaa.md", "start");
+            put(
+                &root,
+                "Agents/@bot/notes/held.bbbbbbbbbbbbbbbb.md",
+                "[[x.cccccccccccccccc]]",
+            );
+            put(
+                &root,
+                "Agents/@other/x.cccccccccccccccc.md",
+                "moved here in Obsidian",
+            );
+            let first = json!({"path": "Agents/@/notes/log.md", "content": "ONCE", "append": true});
+            let batch = json!({"notes": [first, unusable]});
+            let (toolbox, _locks) = vault_toolbox(&root);
+            assert!(call(&toolbox, "write_memory_notes", batch).is_err());
+            let log = root.join("Agents/@bot/notes/log.aaaaaaaaaaaaaaaa.md");
+            assert_eq!(std::fs::read_to_string(log).unwrap(), "start");
+        }
     }
 
     #[test]
