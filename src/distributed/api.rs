@@ -1,4 +1,4 @@
-use super::{Call, Empty, Grant, MuninnServer, Peer, Role, config};
+use super::{Call, Empty, Grant, MuninnServer, Peer, Role, VaultTime, config};
 use crate::MuninnError;
 use anyhow::Result;
 use rmcp::{
@@ -12,6 +12,11 @@ use std::sync::{
 };
 use std::{collections::BTreeMap, time::Duration};
 use tokio::time::{Instant, timeout, timeout_at};
+
+/// How long API waits for the result of a write.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long Vault may queue a write. The rest of the timeout is for running it and answering.
+const WRITE_QUEUE: Duration = Duration::from_secs(25);
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Route {
@@ -78,6 +83,7 @@ impl Remote {
             tool: method.into(),
             arguments: serde_json::to_vec(scope).expect("scope"),
             grant: serde_json::to_vec(grant).expect("grant"),
+            start_before: None,
         };
         let data = tokio::runtime::Handle::current()
             .block_on(self.search(call))
@@ -93,10 +99,11 @@ impl Remote {
     ) -> Result<CallToolResult, ErrorData> {
         let route = route(name)
             .ok_or_else(|| ErrorData::invalid_params(format!("unknown tool '{name}'"), None))?;
-        let call = Call {
+        let mut call = Call {
             tool: name.to_string(),
             arguments: serde_json::to_vec(args).expect("JSON arguments"),
             grant: serde_json::to_vec(grant).expect("grant"),
+            start_before: None,
         };
         if route != Route::Search {
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -104,22 +111,46 @@ impl Remote {
             loop {
                 let mut client = self.vault.client();
                 // Probe a pooled connection before dispatch. Only the probe may be replayed.
-                if route == Route::Fresh
-                    || matches!(
-                        timeout_at(deadline, client.probe(self.vault.request(Empty {}))).await,
-                        Ok(Ok(_))
-                    )
-                {
+                let ready = route == Route::Fresh
+                    || match timeout_at(deadline, client.probe(self.vault.request(Empty {}))).await
+                    {
+                        Ok(Ok(now)) => {
+                            let now = now.into_inner();
+                            // Vault versions without a clock ignore the limit.
+                            call.start_before = (!now.epoch.is_empty()).then(|| VaultTime {
+                                millis: now.millis + WRITE_QUEUE.as_millis() as u64,
+                                ..now
+                            });
+                            true
+                        }
+                        _ => false,
+                    };
+                if ready {
                     // Never replay a mutation after handing its bytes to the transport.
                     let reply = timeout(
-                        Duration::from_secs(if route == Route::Fresh { 5 } else { 30 }),
+                        if route == Route::Fresh {
+                            Duration::from_secs(5)
+                        } else {
+                            WRITE_TIMEOUT
+                        },
                         client.execute(self.vault.request(call.clone())),
                     )
                     .await;
+                    // Only Vault itself answers a write with this status; the transport never does.
+                    let not_started =
+                        matches!(&reply, Ok(Err(e)) if e.code() == tonic::Code::Aborted);
                     if let Ok(Ok(response)) = reply
                         && let Ok(result) = serde_json::from_slice(&response.into_inner().result)
                     {
                         return Ok(result);
+                    }
+                    if route == Route::Write && not_started {
+                        super::metrics::REFUSED_WRITES.fetch_add(1, Ordering::Relaxed);
+                        return Ok(failure(
+                            "vault_unavailable",
+                            "Vault is busy. No changes were made. Retry shortly.",
+                            true,
+                        ));
                     }
                     if route == Route::Write {
                         super::metrics::UNKNOWN_WRITES.fetch_add(1, Ordering::Relaxed);
@@ -135,6 +166,7 @@ impl Remote {
                     break;
                 }
                 if Instant::now() >= deadline {
+                    super::metrics::REFUSED_WRITES.fetch_add(1, Ordering::Relaxed);
                     return Ok(failure(
                         "vault_unavailable",
                         "Vault unavailable. No changes were sent. Retry shortly.",

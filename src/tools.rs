@@ -453,6 +453,17 @@ impl Toolbox {
         args: &JsonObject,
         grant: &Grant,
     ) -> Option<Result<CallToolResult, MuninnError>> {
+        self.call_if(name, args, grant, || Ok(()))
+    }
+
+    /// Ask `may_start` once the call holds the catalog lock, before it reads or changes a note.
+    pub(crate) fn call_if(
+        &self,
+        name: &str,
+        args: &JsonObject,
+        grant: &Grant,
+        may_start: impl FnOnce() -> Result<(), MuninnError>,
+    ) -> Option<Result<CallToolResult, MuninnError>> {
         let handler: fn(&Toolbox, &JsonObject) -> Result<CallToolResult, MuninnError> = match name {
             "list_memory_notes" => Toolbox::list_memory_notes,
             "read_memory_note" => Toolbox::read_memory_note,
@@ -487,7 +498,7 @@ impl Toolbox {
                 Ok(lock) => lock,
                 Err(e) => return Some(Err(e)),
             };
-            Some(handler(&request, args))
+            Some(may_start().and_then(|()| handler(&request, args)))
         }
     }
 

@@ -2,7 +2,7 @@ syntax = "proto3";
 package muninn.v1;
 
 service Cluster {
-  rpc Probe(Empty) returns (Empty);
+  rpc Probe(Empty) returns (VaultTime);
   rpc Subscribe(Empty) returns (stream Empty);
   rpc Campaign(stream Candidate) returns (stream Leader);
   rpc Verify(Leader) returns (Empty);
@@ -21,6 +21,14 @@ message Call {
   string tool = 1;
   bytes arguments = 2;
   bytes grant = 3;
+  // Vault refuses to start a mutation after this time. Absent from older API versions.
+  VaultTime start_before = 4;
+}
+// Vault's own clock, so API and Vault never compare the clocks of two hosts.
+message VaultTime {
+  // Changes when Vault restarts. Empty from older Vault versions.
+  string epoch = 1;
+  uint64 millis = 2;
 }
 message Reply { bytes result = 1; }
 

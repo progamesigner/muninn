@@ -512,6 +512,50 @@ mod wire {
     tonic::include_proto!("muninn.v1");
 }
 
+/// A write that waits too long for another one must be refused for good, not applied later.
+#[tokio::test]
+async fn a_write_answered_while_queued_never_lands_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vault");
+    std::fs::create_dir(&root).unwrap();
+    let http = Client::new();
+    let mut vault = Role::new(env!("CARGO_BIN_EXE_muninn-vault"), dir.path());
+    let locks = dir.path().join("vault-locks");
+    vault
+        .command
+        .env("MUNINN_ROOT_DIR", &root)
+        .env("MUNINN_LOCK_DIR", &locks);
+    let _vault = vault.start(&http).await;
+    let mut api = Role::new(env!("CARGO_BIN_EXE_muninn-api"), dir.path());
+    api.command
+        .env("MUNINN_VAULT_URL", &vault.url)
+        .env("MUNINN_SEARCH_URL", "http://127.0.0.1:1");
+    let _api = api.start(&http).await;
+
+    // Stands in for any long operation of another writer.
+    let busy = std::fs::File::create(locks.join("notes.lock")).unwrap();
+    busy.lock().unwrap();
+    let write = json!({"path": "Agents/@/notes/log.md", "content": "ONCE", "append": true});
+    let started = Instant::now();
+    let answer = api.call(&http, "write_memory_note", write.clone()).await;
+    assert!(started.elapsed() < Duration::from_secs(40));
+    busy.unlock().unwrap();
+    sleep(Duration::from_secs(1)).await;
+    let read = json!({"path": "Agents/@/notes/log.md"});
+    let note = api.call(&http, "read_memory_note", read.clone()).await;
+    assert_eq!(
+        note["structuredContent"]["code"], "not_found",
+        "answered {answer}, then applied"
+    );
+    assert_eq!(answer["structuredContent"]["code"], "vault_unavailable");
+    assert_eq!(answer["structuredContent"]["retryable"], true);
+    assert_eq!(api.metric(&http, "refused_writes_total").await, 1);
+
+    api.call(&http, "write_memory_note", write).await;
+    let note = api.call(&http, "read_memory_note", read).await;
+    assert_eq!(note["structuredContent"]["content"], "ONCE");
+}
+
 /// A restart is when someone looks for the leftovers of an interrupted rename.
 #[tokio::test]
 async fn duplicate_ids_are_counted_before_the_first_request() {

@@ -13,8 +13,8 @@ mod wire {
     tonic::include_proto!("muninn.v1");
 }
 
-use crate::MuninnServer;
 use crate::config::{Cli, Config, Grant, RecallBackendKind, Transport};
+use crate::{MuninnError, MuninnServer};
 use anyhow::{Context, Result, ensure};
 pub(crate) use api::Remote;
 pub use api::api;
@@ -22,8 +22,11 @@ use axum::{Router, http::StatusCode, routing::get};
 use clap::Parser;
 use journal::{Cursor, Journal};
 use snapshot::Store;
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{
+    Arc, RwLock,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
 use tonic::{Request, Response, Status, transport::Channel};
 use wire::{
     cluster_client::ClusterClient,
@@ -112,7 +115,15 @@ struct Node {
     active: Active,
     journal: Option<Journal>,
     store: Option<Arc<Store>>,
+    started: Instant,
+    /// The journal's epoch, readable while a rescan holds the journal. Empty on Search.
+    epoch: String,
 }
+
+/// Vault gave up a queued mutation before it started, so nothing changed and nothing will.
+#[derive(Debug, thiserror::Error)]
+#[error("write not started")]
+struct NotStarted;
 
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T> + Send + 'static,
@@ -125,6 +136,9 @@ async fn blocking<T: Send + 'static>(
             if error.is::<journal::RevisionChanged>() {
                 return Status::aborted("file revision changed");
             }
+            if error.is::<NotStarted>() {
+                return Status::aborted("write not started");
+            }
             tracing::warn!(%error, "internal request failed");
             Status::internal("internal request failed")
         })
@@ -132,12 +146,15 @@ async fn blocking<T: Send + 'static>(
 
 #[tonic::async_trait]
 impl Cluster for Arc<Node> {
-    async fn probe(&self, request: Request<Empty>) -> Result<Response<Empty>, Status> {
+    async fn probe(&self, request: Request<Empty>) -> Result<Response<VaultTime>, Status> {
         check(&request, Role::Api)?;
         self.journal
             .as_ref()
             .ok_or_else(|| Status::failed_precondition("not Vault"))?;
-        Ok(Response::new(Empty {}))
+        Ok(Response::new(VaultTime {
+            epoch: self.epoch.clone(),
+            millis: self.started.elapsed().as_millis() as u64,
+        }))
     }
     type SubscribeStream =
         std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<Empty, Status>> + Send>>;
@@ -187,7 +204,18 @@ impl Cluster for Arc<Node> {
             .clone()
             .ok_or_else(|| Status::unavailable("warming"))?;
         let vault = self.journal.is_some();
-        blocking(move || {
+        let start_before = match &call.start_before {
+            Some(time) if time.epoch == self.epoch => {
+                Some(self.started + Duration::from_millis(time.millis))
+            }
+            // API asked the previous Vault process.
+            Some(_) => return Err(Status::aborted("write not started")),
+            None => None,
+        };
+        // Either the worker or the deadline claims the mutation, never both.
+        let claimed = Arc::new(AtomicBool::new(false));
+        let claim = claimed.clone();
+        let work = blocking(move || {
             let grant: Grant = serde_json::from_slice(&call.grant)?;
             let tools = &view.server.toolbox;
             let result = match call.tool.as_str() {
@@ -209,16 +237,40 @@ impl Cluster for Arc<Node> {
                     let route = api::route(name).context("unknown tool")?;
                     ensure!(vault || route != api::Route::Write, "read-only node");
                     let args = serde_json::from_slice(&call.arguments)?;
+                    let mut refused = false;
                     let result = tools
-                        .call(name, &args, &grant)
-                        .context("unsupported tool")?
-                        .unwrap_or_else(|e| e.into_tool_result());
-                    serde_json::to_vec(&result)?
+                        .call_if(name, &args, &grant, || {
+                            refused = start_before.is_some_and(|t| Instant::now() >= t)
+                                || claim.swap(true, Ordering::AcqRel);
+                            if refused {
+                                return Err(MuninnError::Transport {
+                                    message: NotStarted.to_string(),
+                                });
+                            }
+                            Ok(())
+                        })
+                        .context("unsupported tool")?;
+                    if refused {
+                        return Err(NotStarted.into());
+                    }
+                    serde_json::to_vec(&result.unwrap_or_else(|e| e.into_tool_result()))?
                 }
             };
             Ok(Reply { result })
-        })
-        .await
+        });
+        let Some(deadline) = start_before else {
+            return work.await;
+        };
+        tokio::pin!(work);
+        tokio::select! {
+            reply = &mut work => return reply,
+            () = tokio::time::sleep_until(deadline.into()) => {}
+        }
+        if claimed.swap(true, Ordering::AcqRel) {
+            return work.await;
+        }
+        // The worker still waits for the lock, but it can no longer claim the mutation.
+        Err(Status::aborted("write not started"))
     }
 
     async fn head(&self, request: Request<HeadRequest>) -> Result<Response<HeadReply>, Status> {
@@ -414,6 +466,8 @@ pub async fn vault() -> Result<()> {
     serve(
         config,
         Node {
+            started: Instant::now(),
+            epoch: journal.epoch(),
             authority: None,
             active: Arc::new(RwLock::new(Some(Arc::new(view)))),
             wake: journal.wake.clone(),
@@ -450,6 +504,8 @@ pub async fn search() -> Result<()> {
     let result = serve(
         config,
         Node {
+            started: Instant::now(),
+            epoch: String::new(),
             authority: if std::env::var_os("MUNINN_INDEXER_URL").is_none()
                 && std::env::var_os("MUNINN_ADVERTISE_URL").is_none()
             {
