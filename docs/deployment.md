@@ -116,8 +116,8 @@ runtime directories, containers or mount paths, set `MUNINN_LOCK_DIR` explicitly
 to the same shared storage. Exclude active locks from temporary file cleanup.
 
 The lock directory contains at most one file per stripe, plus `layout`,
-`layout.lock` and `notes.lock`. Initialization can additionally leave one `layout.pending` after
-a crash, which the next initializer replaces. The default is at most 259 steady
+`layout.lock`, `notes.lock` and `notes.queue`. Initialization can additionally leave one `layout.pending` after
+a crash, which the next initializer replaces. The default is at most 260 steady
 files, regardless of note count. Each lock manager has exactly 256 mutexes by
 default and at most one open stripe descriptor per mutex; descriptors close when
 the operation returns, errors or unwinds. Initialization holds at most three

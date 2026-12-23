@@ -3,7 +3,9 @@
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Instant;
 
 use crate::MuninnError;
 
@@ -14,6 +16,18 @@ pub const MAX_STRIPES: usize = 65_536;
 pub struct WriteLocks {
     dir: PathBuf,
     stripes: Vec<Mutex<()>>,
+    /// When each request of this process started waiting for the note catalog.
+    waiting: Mutex<Vec<Instant>>,
+    renames: AtomicUsize,
+}
+
+/// Marks a rename as unfinished until dropped.
+pub(crate) struct Renaming<'a>(&'a AtomicUsize);
+
+impl Drop for Renaming<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 pub struct WriteGuard<'a> {
@@ -51,14 +65,44 @@ fn open_lock(path: &Path) -> Result<File, MuninnError> {
 
 impl WriteLocks {
     pub(crate) fn catalog_lock(&self, read: bool) -> Result<File, MuninnError> {
+        // Everyone queues here first, so new readers cannot keep passing a waiting writer.
+        let queue = open_lock(&self.dir.join("notes.queue"))?;
         let file = open_lock(&self.dir.join("notes.lock"))?;
-        (if read {
-            file.lock_shared()
+        let started = Instant::now();
+        self.waiting().push(started);
+        let locked = if read {
+            queue.lock_shared().and_then(|()| file.lock_shared())
         } else {
-            file.lock()
-        })
-        .map_err(|e| MuninnError::io("locking note catalog", &e))?;
+            queue.lock().and_then(|()| file.lock())
+        };
+        let mut waiting = self.waiting();
+        if let Some(i) = waiting.iter().position(|t| *t == started) {
+            waiting.swap_remove(i);
+        }
+        drop(waiting);
+        locked.map_err(|e| MuninnError::io("locking note catalog", &e))?;
         Ok(file)
+    }
+
+    fn waiting(&self) -> MutexGuard<'_, Vec<Instant>> {
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// How long the oldest request still waiting for the note catalog has waited.
+    #[cfg(feature = "distributed")]
+    pub(crate) fn longest_wait(&self) -> std::time::Duration {
+        let oldest = self.waiting().iter().min().copied();
+        oldest.map(|t| t.elapsed()).unwrap_or_default()
+    }
+
+    pub(crate) fn start_rename(&self) -> Renaming<'_> {
+        self.renames.fetch_add(1, Ordering::AcqRel);
+        Renaming(&self.renames)
+    }
+
+    #[cfg(any(test, feature = "distributed"))]
+    pub(crate) fn renaming(&self) -> bool {
+        self.renames.load(Ordering::Acquire) > 0
     }
 
     pub fn new(dir: &Path, stripes: usize) -> Result<Self, MuninnError> {
@@ -111,6 +155,8 @@ impl WriteLocks {
         Ok(Self {
             dir: dir.to_path_buf(),
             stripes: (0..stripes).map(|_| Mutex::new(())).collect(),
+            waiting: Mutex::default(),
+            renames: AtomicUsize::new(0),
         })
     }
 
@@ -145,5 +191,33 @@ impl WriteLocks {
             guard._files.push(file);
         }
         Ok(guard)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn overlapping_readers_do_not_starve_a_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let locks = WriteLocks::new(dir.path(), 4).unwrap();
+        let end = Instant::now() + Duration::from_secs(3);
+        std::thread::scope(|s| {
+            for i in 0..4 {
+                let locks = &locks;
+                s.spawn(move || {
+                    std::thread::sleep(Duration::from_millis(5 * i));
+                    while Instant::now() < end {
+                        let _lock = locks.catalog_lock(true).unwrap();
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                });
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            drop(locks.catalog_lock(false).unwrap());
+            assert!(Instant::now() + Duration::from_secs(1) < end);
+        });
     }
 }

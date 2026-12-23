@@ -20,6 +20,7 @@ pub(super) static SYNC_MICROS: AtomicU64 = AtomicU64::new(0);
 pub(super) static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 pub(super) static UNKNOWN_WRITES: AtomicU64 = AtomicU64::new(0);
 pub(super) static REFUSED_WRITES: AtomicU64 = AtomicU64::new(0);
+pub(super) static LOCK_WAIT_MICROS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static DUPLICATE_IDS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) async fn scrape() -> impl axum::response::IntoResponse {
@@ -60,6 +61,12 @@ pub(crate) async fn scrape() -> impl axum::response::IntoResponse {
         body,
         "# TYPE muninn_last_sync_seconds gauge\nmuninn_last_sync_seconds {:.6}",
         LAST_SYNC_MICROS.load(Relaxed) as f64 / 1e6
+    )
+    .unwrap();
+    writeln!(
+        body,
+        "# TYPE muninn_lock_wait_seconds gauge\nmuninn_lock_wait_seconds {:.6}",
+        LOCK_WAIT_MICROS.load(Relaxed) as f64 / 1e6
     )
     .unwrap();
     writeln!(

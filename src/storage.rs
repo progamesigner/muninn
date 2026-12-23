@@ -234,6 +234,10 @@ impl Storage {
         ids
     }
 
+    pub(crate) fn locks(&self) -> &crate::write_locks::WriteLocks {
+        &self.locks
+    }
+
     pub(crate) fn note_id<'a>(&self, p: &'a PhysicalPath) -> Option<&'a str> {
         if !p
             .as_path()

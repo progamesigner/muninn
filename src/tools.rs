@@ -502,6 +502,11 @@ impl Toolbox {
         }
     }
 
+    #[cfg(feature = "distributed")]
+    pub(crate) fn locks(&self) -> &crate::write_locks::WriteLocks {
+        self.storage.locks()
+    }
+
     /// Check the scope keys present in `args` against the per-request grant.
     /// Only well-formed keys are checked here — missing or malformed scope keys
     /// fall through to [`Toolbox::scope_map`]'s own validation and its standard
@@ -1583,6 +1588,7 @@ impl Toolbox {
         let scope = self.resolve_scope(args, &["path", "new_path"])?;
         let vpath = VirtualPath::new(&require_str(args, "path")?)?;
         let new_vpath = VirtualPath::new(&require_str(args, "new_path")?)?;
+        let _renaming = self.storage.locks().start_rename();
         let resolver = self.storage.resolver();
         // Before the checks below, which resolve the source and refuse a shared ID.
         let resuming = resolver.resume_move(&scope, &vpath, &new_vpath);
@@ -3168,5 +3174,28 @@ mod tests {
             "see [[n1.0000000000000001]]",
         );
         assert_eq!(found(), (4, 3), "the next query must scan again");
+    }
+
+    #[test]
+    fn a_running_rename_is_visible_to_the_health_check() {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        linked_notes(&root);
+        let (toolbox, dir) = vault_toolbox(&root);
+        // Another process holds every stripe, so the rename has to wait halfway.
+        let other = crate::write_locks::WriteLocks::new(dir.path(), 4).unwrap();
+        let names: Vec<_> = (0..64).map(|i| i.to_string()).collect();
+        let held = other.acquire(names.iter().map(String::as_str)).unwrap();
+        std::thread::scope(|s| {
+            let rename = s.spawn(|| call(&toolbox, "rename_memory_note", half_renamed_args()));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !toolbox.storage.locks().renaming() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            drop(held);
+            rename.join().unwrap().unwrap();
+        });
+        assert!(!toolbox.storage.locks().renaming());
     }
 }

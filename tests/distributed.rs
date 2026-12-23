@@ -556,6 +556,54 @@ async fn a_write_answered_while_queued_never_lands_later() {
     assert_eq!(note["structuredContent"]["content"], "ONCE");
 }
 
+/// Health checks once stayed green for ten minutes while every request waited for one writer.
+#[tokio::test]
+async fn health_checks_notice_requests_stuck_behind_a_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vault");
+    std::fs::create_dir(&root).unwrap();
+    let http = Client::new();
+    let mut vault = Role::new(env!("CARGO_BIN_EXE_muninn-vault"), dir.path());
+    let locks = dir.path().join("vault-locks");
+    vault
+        .command
+        .env("MUNINN_ROOT_DIR", &root)
+        .env("MUNINN_LOCK_DIR", &locks);
+    let _vault = vault.start(&http).await;
+    let mut api = Role::new(env!("CARGO_BIN_EXE_muninn-api"), dir.path());
+    api.command
+        .env("MUNINN_VAULT_URL", &vault.url)
+        .env("MUNINN_SEARCH_URL", "http://127.0.0.1:1");
+    let _api = api.start(&http).await;
+    let status = async |path: &str| {
+        let url = format!("{}/{path}", vault.url);
+        http.get(url).send().await.unwrap().status().as_u16()
+    };
+    let write = |name: &str| json!({"path": format!("Agents/@/notes/{name}.md"), "content": "x"});
+
+    let busy = std::fs::File::create(locks.join("notes.lock")).unwrap();
+    busy.lock().unwrap();
+    let queued = api.call(&http, "write_memory_note", write("queued"));
+    let watch = async {
+        let started = Instant::now();
+        while status("readyz").await == 200 {
+            assert!(started.elapsed() < Duration::from_secs(20), "still ready");
+            sleep(Duration::from_millis(200)).await;
+        }
+        assert_eq!(status("healthz").await, 200);
+        let next = api.call(&http, "write_memory_note", write("next")).await;
+        assert_eq!(next["structuredContent"]["code"], "vault_unavailable");
+        assert!(started.elapsed() < Duration::from_secs(24), "{next}");
+        busy.unlock().unwrap();
+    };
+    let (queued, ()) = tokio::join!(queued, watch);
+    assert_eq!(queued["isError"], false, "{queued}");
+    assert_eq!(api.metric(&http, "refused_writes_total").await, 1);
+    assert_eq!(status("readyz").await, 200);
+    let next = api.call(&http, "write_memory_note", write("next")).await;
+    assert_eq!(next["isError"], false, "{next}");
+}
+
 /// A restart is when someone looks for the leftovers of an interrupted rename.
 #[tokio::test]
 async fn duplicate_ids_are_counted_before_the_first_request() {

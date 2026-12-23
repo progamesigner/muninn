@@ -35,6 +35,10 @@ use wire::{
 };
 
 const MAX_RPC: usize = 128 * 1024 * 1024;
+/// Vault takes no new writes while a request has waited this long for the note catalog.
+const BUSY: Duration = Duration::from_secs(10);
+/// Vault asks to be restarted once a request has waited this long.
+const STUCK: Duration = Duration::from_secs(5 * 60);
 
 fn check<T>(request: &Request<T>, role: Role) -> Result<(), Status> {
     if security::authorize(request, &[role]) {
@@ -108,6 +112,17 @@ struct View {
 
 type Active = Arc<RwLock<Option<Arc<View>>>>;
 
+fn longest_wait(active: &Active) -> Duration {
+    let view = active.read().unwrap();
+    view.as_ref()
+        .map_or(Duration::ZERO, |v| v.server.toolbox.locks().longest_wait())
+}
+
+/// A restart would cut off a rename between its files, so an unfinished one always vetoes it.
+fn needs_restart(wait: Duration, renaming: bool) -> bool {
+    wait >= STUCK && !renaming
+}
+
 struct Node {
     authority: Option<Peer>,
     wake: watch::Sender<()>,
@@ -151,6 +166,9 @@ impl Cluster for Arc<Node> {
         self.journal
             .as_ref()
             .ok_or_else(|| Status::failed_precondition("not Vault"))?;
+        if longest_wait(&self.active) >= BUSY {
+            return Err(Status::unavailable("requests are waiting"));
+        }
         Ok(Response::new(VaultTime {
             epoch: self.epoch.clone(),
             millis: self.started.elapsed().as_millis() as u64,
@@ -408,13 +426,35 @@ async fn serve(config: Config, node: Node) -> Result<()> {
     let service = ClusterServer::new(Arc::new(node))
         .max_decoding_message_size(MAX_RPC)
         .max_encoding_message_size(MAX_RPC);
+    let (gauges, liveness) = (active.clone(), active.clone());
     let probes = Router::new()
-        .route("/metrics", get(metrics::scrape))
-        .route("/healthz", get(|| async { "ok" }))
+        .route(
+            "/metrics",
+            get(move || {
+                let wait = longest_wait(&gauges).as_micros() as u64;
+                metrics::LOCK_WAIT_MICROS.store(wait, Ordering::Relaxed);
+                metrics::scrape()
+            }),
+        )
+        .route(
+            "/healthz",
+            get(move || async move {
+                let renaming = liveness
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|v| v.server.toolbox.locks().renaming());
+                if needs_restart(longest_wait(&liveness), renaming) {
+                    (StatusCode::SERVICE_UNAVAILABLE, "stuck")
+                } else {
+                    (StatusCode::OK, "ok")
+                }
+            }),
+        )
         .route(
             "/readyz",
             get(move || async move {
-                if active.read().unwrap().is_some() {
+                if active.read().unwrap().is_some() && longest_wait(&active) < BUSY {
                     StatusCode::OK
                 } else {
                     StatusCode::SERVICE_UNAVAILABLE
@@ -525,4 +565,11 @@ pub async fn search() -> Result<()> {
     let _ = replication.await;
     worker.await?;
     result
+}
+
+#[test]
+fn only_a_long_wait_without_a_rename_asks_for_a_restart() {
+    assert!(needs_restart(STUCK, false));
+    assert!(!needs_restart(STUCK, true));
+    assert!(!needs_restart(BUSY, false));
 }
