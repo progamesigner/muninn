@@ -1119,3 +1119,53 @@ fn a_note_renamed_onto_a_deleted_path_does_not_take_over_its_links() {
     );
     assert!(stale.as_str().unwrap().starts_with("[[INDEX."), "{stale}");
 }
+
+/// Markdown tables need `\\|` inside a link, because a bare `|` would start a new cell.
+#[test]
+fn a_link_in_a_table_keeps_its_escaped_separator() {
+    let tmp = TempDir::new().unwrap();
+    let tb = toolbox(&tmp, Policy::Namespaced);
+    let note = "Agents/@/notes/table.md";
+    write(&tb, TONY, "Agents/team/Plan.md", "plan").unwrap();
+    let row = |target: &str| {
+        format!("| [[{target}\\|The plan]] | ![[{target}#Part\\|P]] | [[{target}\\|100]] |")
+    };
+    write(&tb, TONY, note, &row("Agents/team/Plan")).unwrap();
+    let shown = |path: &str| {
+        let args = json!({"path": path, "backlinks": true});
+        let result = call(&tb, TONY, "read_memory_note", args).unwrap();
+        result.structured_content.unwrap()
+    };
+    assert_eq!(shown(note)["content"], row("Agents/team/Plan"));
+    assert_eq!(
+        strings(&shown("Agents/team/Plan.md")["backlinks"]),
+        vec![note]
+    );
+    let stored = std::fs::read_to_string(only_note(&tmp, "Agents/@jarvis.tony/notes")).unwrap();
+    let file = only_note(&tmp, "Agents/team");
+    let stem = file.file_stem().unwrap().to_str().unwrap().to_owned();
+    assert_eq!(stored, row(&stem));
+
+    // Moving the target and then the note rewrites the path and nothing else.
+    for (from, to) in [
+        ("Agents/team/Plan.md", "Agents/team/sub/Goal.md"),
+        (note, "Agents/@/other/table.md"),
+    ] {
+        let args = json!({"path": from, "new_path": to});
+        call(&tb, TONY, "rename_memory_note", args).unwrap();
+    }
+    let moved = shown("Agents/@/other/table.md");
+    assert_eq!(moved["content"], row("Agents/team/sub/Goal"));
+    // Saving what was read changes nothing.
+    write(
+        &tb,
+        TONY,
+        "Agents/@/other/table.md",
+        moved["content"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        shown("Agents/@/other/table.md")["content"],
+        moved["content"]
+    );
+}

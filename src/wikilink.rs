@@ -588,9 +588,13 @@ where
 }
 
 /// Split a wikilink body into its target and the preserved remainder
-/// (`#heading`, `|alias`, or both). `rust#h|a` → (`rust`, `#h|a`).
+/// (`#heading`, `|alias`, or both). `rust#h|a` → (`rust`, `#h|a`). In a table the
+/// separator is written `\|`, so `rust\|a` → (`rust`, `\|a`).
 fn split_wikilink_inner(inner: &str) -> (&str, &str) {
-    let cut = inner.find(['#', '|']).unwrap_or(inner.len());
+    let mut cut = inner.find(['#', '|']).unwrap_or(inner.len());
+    if inner[cut..].starts_with('|') && inner[..cut].ends_with('\\') {
+        cut -= 1;
+    }
     (&inner[..cut], &inner[cut..])
 }
 
