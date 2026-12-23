@@ -854,3 +854,103 @@ fn old_filenames_are_ignored_and_never_imported() {
     assert!(read(&tb, TONY, "Agents/@/topics/a.md").is_err());
     assert!(recall(&tb, TONY, json!({"query":"old","filters":[]})).is_empty());
 }
+
+/// Moves and rewrites must leave a link to a missing file alone, so it works again
+/// when a sync client brings the file back.
+#[test]
+fn a_link_to_a_missing_note_survives_moves_and_rewrites() {
+    let body = "---\nup: '[[gone]]'\n---\n[[gone]] [[gone|Alias]] [[gone#Part|P]] ![[gone]] [md](gone.md) [[here]]";
+    for (gone, source, stops) in [
+        (
+            "Agents/@/topics/gone.md",
+            "Agents/@/notes/a.md",
+            ["Agents/@/other/b.md", "Agents/@/notes/c.md"],
+        ),
+        (
+            "Agents/team/topics/gone.md",
+            "Agents/team/a.md",
+            ["Agents/team/x/b.md", "Agents/team/c.md"],
+        ),
+        (
+            "Agents/team/topics/gone.md",
+            "Agents/@/notes/a.md",
+            ["Agents/team/x/b.md", "Agents/team/c.md"],
+        ),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let tb = toolbox(&tmp, Policy::Namespaced);
+        let dir = gone.rsplit_once('/').unwrap().0;
+        let target = gone.strip_suffix(".md").unwrap();
+        let here = format!("{dir}/here");
+        write(&tb, TONY, gone, "gone").unwrap();
+        write(&tb, TONY, &format!("{here}.md"), "here").unwrap();
+        let body = body
+            .replace("(gone.md)", &format!("({target}.md)"))
+            .replace("[[gone", &format!("[[{target}"))
+            .replace("[[here", &format!("[[{here}"));
+        write(&tb, TONY, source, &body).unwrap();
+        let before = read(&tb, TONY, source).unwrap()["content"].clone();
+
+        // The file vanishes behind the server's back.
+        let real = dir.replace("@", "@jarvis.tony");
+        let file = std::fs::read_dir(tmp.path().join(&real))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with("gone.")
+            })
+            .unwrap();
+        let away = tmp.path().join("away.md");
+        std::fs::rename(&file, &away).unwrap();
+        let missing = read(&tb, TONY, source).unwrap()["content"].clone();
+
+        let mut at = source;
+        for next in stops {
+            call(
+                &tb,
+                TONY,
+                "rename_memory_note",
+                json!({"path": at, "new_path": next}),
+            )
+            .unwrap();
+            at = next;
+            assert_eq!(read(&tb, TONY, at).unwrap()["content"], missing, "{at}");
+        }
+        // Writing back exactly what was read changes nothing either.
+        write(&tb, TONY, at, missing.as_str().unwrap()).unwrap();
+        assert_eq!(read(&tb, TONY, at).unwrap()["content"], missing, "{at}");
+
+        std::fs::rename(&away, &file).unwrap();
+        assert_eq!(read(&tb, TONY, at).unwrap()["content"], before, "{at}");
+    }
+}
+
+/// A made-up ID must not turn the link check into a test for channels or private notes.
+#[test]
+fn a_link_to_a_missing_id_reveals_no_channel_and_no_private_path() {
+    let tmp = TempDir::new().unwrap();
+    let tb = toolbox(&tmp, Policy::Namespaced);
+    let refused = |source: &str, link: &str| {
+        let error = write(&tb, TONY, source, link).unwrap_err();
+        assert_eq!(error.code().as_str(), "path_not_permitted", "{link}");
+        error.to_string()
+    };
+    let id = "0000000000000000";
+    let hidden = refused("Agents/@/notes/a.md", &format!("[[Agents/ops/x.{id}]]"));
+    let absent = refused("Agents/@/notes/a.md", &format!("[[Agents/nope/x.{id}]]"));
+    assert_eq!(hidden.replace("ops", "nope"), absent);
+    for private in ["@jarvis.tony", "@friday.pepper"] {
+        refused(
+            "Agents/team/a.md",
+            &format!("[x](Agents/{private}/x.{id}.md)"),
+        );
+    }
+    refused(
+        "Agents/@/notes/a.md",
+        &format!("[x](Agents/@friday.pepper/x.{id}.md)"),
+    );
+}

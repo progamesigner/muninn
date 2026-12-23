@@ -347,6 +347,35 @@ impl PathResolver {
         None
     }
 
+    /// Whether a note in `from` may keep `target`, a link whose ID no file in the vault has.
+    pub(crate) fn keeps_missing_link(&self, scope: &str, from: Region, target: &str) -> bool {
+        let missing = crate::notes::link_id(target).is_some_and(|id| {
+            self.with_catalog(|c| Ok(!c.contains_id(id)))
+                .unwrap_or(false)
+        });
+        if !missing || target.starts_with('/') {
+            return false;
+        }
+        let path = Utf8Path::new(target);
+        if !path.starts_with(&self.agents_dir) {
+            return true;
+        }
+        if path.starts_with(self.agents_dir.join(format!("@{scope}"))) {
+            return from == Region::InsideAgentsFolder;
+        }
+        // Accepting a channel the caller cannot read would reveal that it exists.
+        match self.channels.region_of(path) {
+            Some(to @ Region::Channel(channel)) => {
+                self.can_link(from, to)
+                    && self
+                        .scheme
+                        .decode_scope(scope)
+                        .is_some_and(|map| self.channels.access(&map).can_read(channel))
+            }
+            _ => false,
+        }
+    }
+
     pub fn new(
         vault_root: std::path::PathBuf,
         agents_dir: Utf8PathBuf,

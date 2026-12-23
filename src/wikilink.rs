@@ -79,6 +79,10 @@ fn unified_target(
             }
         });
     let Some(entry) = candidates.next() else {
+        // The ID finds the file if it returns; a guessed folder would name a note that never existed.
+        if resolver.keeps_missing_link(scope, from, clean) {
+            return Ok(None);
+        }
         if explicit && Utf8Path::new(path).starts_with(resolver.agents_dir()) {
             let vp = VirtualPath::new(path)?;
             if resolver.detect_region(&vp) == from && from != Region::UnconfiguredChannel {
