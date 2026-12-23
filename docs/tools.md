@@ -63,6 +63,8 @@ For a link to `Agents/@/topics/plan.md`, Muninn stores `[[plan.1234567890abcdef|
 
 Every reader of the source must be able to read the target. Muninn checks this when writing and renaming notes. After an external move, it checks stored IDs against the current channel permissions before returning content.
 
+If the target file is deleted, the link shows the stored name, such as `[[plan.1234567890abcdef|plan]]`. Renaming or rewriting the source keeps that link as it is, and it works again if the same file returns. A different note created at or renamed to the old path has another ID, so the link does not follow it. Edit the link to point to the new note. To replace a note without breaking links to it, overwrite its content instead of deleting it.
+
 ## Edit files in Obsidian
 
 In Obsidian, keep the final `.<id>.md` when moving or renaming a managed note. The ID consists of 16 random lowercase Crockford Base32 characters. The destination folder determines who can read the note. Keep Obsidian's link updates enabled when changing the basename. To make a copy, create a new note through MCP so it receives a fresh ID. Duplicate IDs and duplicate virtual paths cause errors. If an interrupted rename left two files with the same ID, repeat that rename. It removes the old copy when both say the same and keeps both files when they differ. At startup Muninn logs the IDs that more than one file uses. Files without IDs are invisible inside the managed folder.

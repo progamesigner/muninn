@@ -954,3 +954,32 @@ fn a_link_to_a_missing_id_reveals_no_channel_and_no_private_path() {
         &format!("[x](Agents/@friday.pepper/x.{id}.md)"),
     );
 }
+
+/// Swapping a placeholder for the real note: moving either note leaves the stale link readable as is.
+#[test]
+fn a_note_renamed_onto_a_deleted_path_does_not_take_over_its_links() {
+    let tmp = TempDir::new().unwrap();
+    let tb = toolbox(&tmp, Policy::Namespaced);
+    let rename = |path: &str, new_path: &str| {
+        let args = json!({"path": path, "new_path": new_path});
+        call(&tb, TONY, "rename_memory_note", args).unwrap()
+    };
+    write(&tb, TONY, "Agents/team/INDEX.md", "placeholder").unwrap();
+    write(&tb, TONY, "Agents/@/set/INDEX.md", "real").unwrap();
+    write(&tb, TONY, "Agents/@/set/one.md", "[[Agents/team/INDEX|Up]]").unwrap();
+    call(
+        &tb,
+        TONY,
+        "delete_memory_note",
+        json!({"path": "Agents/team/INDEX.md"}),
+    )
+    .unwrap();
+    let stale = read(&tb, TONY, "Agents/@/set/one.md").unwrap()["content"].clone();
+    rename("Agents/@/set/INDEX.md", "Agents/team/INDEX.md");
+    rename("Agents/@/set/one.md", "Agents/team/one.md");
+    assert_eq!(
+        read(&tb, TONY, "Agents/team/one.md").unwrap()["content"],
+        stale
+    );
+    assert!(stale.as_str().unwrap().starts_with("[[INDEX."), "{stale}");
+}
