@@ -1,8 +1,10 @@
 # Muninn
 
-Muninn gives MCP clients a place to keep notes between sessions. It stores
-Markdown files in a directory you choose (the *vault*). You can open that same
-directory in Obsidian or a text editor.
+Muninn is a memory server for people who run AI agents. It gives Claude, Codex
+and other MCP clients a place to keep notes between sessions. The notes are
+Markdown files in a directory you choose (the *vault*), so you can open the
+same directory in Obsidian or a text editor and read or correct what your
+agents remember.
 
 Each request names a scope, by default an agent and a user. For example,
 `Agents/@/topics/plan.md` opens a different private plan for each pair.
@@ -70,10 +72,20 @@ Use the shorter path shown above in MCP. Repeating the create call returns
 
 ## Connect your client
 
-Point a Streamable HTTP client at `http://127.0.0.1:8000/mcp` and ask it to
-read the plan with `agent=demo` and `user=alex`. Stop the server with Ctrl+C.
-For everyday use, set `MUNINN_ROOT_DIR` to a permanent directory. A client
-can also launch Muninn itself over stdio.
+Leave the server running and point a Streamable HTTP client at
+`http://127.0.0.1:8000/mcp`. In Claude Code, for example:
+
+```sh
+claude mcp add --transport http muninn http://127.0.0.1:8000/mcp
+```
+
+Ask the client to read the plan with `agent=demo` and `user=alex`. The
+[client examples](docs/clients.md) cover Claude Desktop, Codex, Copilot,
+OpenCode and others. They also show how a client can launch Muninn itself
+over stdio, so you do not have to keep a server running.
+
+When you are done, stop the server with Ctrl+C. For everyday use, set
+`MUNINN_ROOT_DIR` to a permanent directory.
 
 ## Documentation
 
@@ -94,6 +106,20 @@ For agents, call `tools/list` to discover the active scope keys and argument
 schemas. Use the scope supplied by the client. Call `load_session_context`
 with `include_layout: true` for vault conventions and readable channels.
 Reuse the virtual paths from `list_memory_notes`.
+
+## Development
+
+From a checkout, run the checks before you send a change:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+CI repeats clippy and the tests with `--all-features`. The
+[architecture guide](docs/architecture.md#trace-a-change) lists every check
+and says which test covers which behavior.
 
 ## License
 
