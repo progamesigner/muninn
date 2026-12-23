@@ -97,8 +97,12 @@ Callers cannot select a different private folder by spelling its physical path.
 
 A managed note's ID identifies the note across moves. Its current folder controls
 access. Muninn checks the source's readers against the target's readers before
-writing links. An external move can invalidate an existing link. In that case
-Muninn withholds the referring content until the link or permissions are repaired.
+writing links. A later move, or a change to the channel permissions, can leave a
+link whose target some readers of the source cannot read. Muninn then shows
+`unavailable:<id>` instead of the target's name and path to every reader of the
+source, and leaves the target out of search. The alias, the heading and the rest
+of the note stay visible, so an alias that repeats the target's title is still
+shown. The placeholder also tells a reader that a note with this ID still exists.
 Anyone with direct filesystem access can bypass the MCP policy.
 
 ## The four policies and their guarantees outside the agents folder

@@ -12,6 +12,18 @@ pub(crate) fn link_id(target: &str) -> Option<&str> {
     valid_id(id).then_some(id)
 }
 
+/// The ID in a link that [`crate::path::PathResolver::mask_links`] hid.
+pub(crate) fn masked_id(target: &str) -> Option<&str> {
+    let id = target
+        .strip_suffix(".md")
+        .unwrap_or(target)
+        .strip_prefix(MASK)?;
+    valid_id(id).then_some(id)
+}
+
+/// No note can have this stored name: a managed name ends in `.<id>`.
+pub(crate) const MASK: &str = "unavailable:";
+
 fn valid_id(id: &str) -> bool {
     id.len() == 16 && id.bytes().all(|b| ALPHABET.contains(&b))
 }

@@ -340,9 +340,16 @@ impl Storage {
         &self.include_hidden_glob_patterns
     }
 
-    /// Read a file's UTF-8 contents.
+    /// Read a note with the links hidden that not all of its readers may follow. Writes put the
+    /// stored targets back, so text from here can be edited and saved.
     pub fn read(&self, physical: &PhysicalPath) -> Result<String, MuninnError> {
-        let body = match std::fs::read(physical.as_path()) {
+        let stored = self.read_stored(physical)?;
+        self.resolver.mask_links(physical, stored)
+    }
+
+    /// Read a file's UTF-8 contents exactly as stored. Never show this to a caller.
+    pub(crate) fn read_stored(&self, physical: &PhysicalPath) -> Result<String, MuninnError> {
+        match std::fs::read(physical.as_path()) {
             Ok(bytes) => String::from_utf8(bytes).map_err(|_| MuninnError::Io {
                 kind: std::io::ErrorKind::InvalidData,
                 context: "reading note (not valid UTF-8)",
@@ -351,9 +358,22 @@ impl Storage {
                 virtual_path: self.display_path(physical),
             }),
             Err(e) => Err(MuninnError::io("reading note", &e)),
-        }?;
-        self.resolver.validate_links(physical, &body)?;
-        Ok(body)
+        }
+    }
+
+    /// The bytes to store at `physical` for `content`, or an error if it adds a link that not
+    /// every reader may follow. `source` is the note's file, which a rename has yet to move.
+    pub(crate) fn unmask(
+        &self,
+        physical: &PhysicalPath,
+        source: &PhysicalPath,
+        content: &str,
+    ) -> Result<String, MuninnError> {
+        self.resolver.unmask_links(physical, content, || {
+            self.resolver
+                .same_audience(physical, source)
+                .then(|| self.read_stored(source).ok())?
+        })
     }
 
     /// Atomically compare and replace a note across Storage instances and
@@ -402,7 +422,10 @@ impl Storage {
                 })?),
                 None => None,
             };
-            let next = f(current_text)?;
+            let current_text = current_text
+                .map(|text| self.resolver.mask_links(physical, text))
+                .transpose()?;
+            let next = self.unmask(physical, physical, &f(current_text)?)?;
             let version = self.version(physical, next.as_bytes());
             let written = self.write_atomic_locked(physical, &next)?;
             Ok((written, version))
@@ -437,6 +460,9 @@ impl Storage {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => return Err(MuninnError::io("reading note", &e)),
             };
+            let current = current
+                .map(|text| self.resolver.mask_links(physical, text))
+                .transpose()?;
             let next = f(current)?;
             self.write_atomic_locked(physical, &next)
         })
@@ -462,18 +488,23 @@ impl Storage {
     ) -> Result<(), MuninnError> {
         let targets: Vec<_> = files.iter().map(|(p, _)| p.as_path()).collect();
         let _guard = self.lock_paths(&targets)?;
-        self.write_atomic_many_locked(files, sync, || Ok(()), on_persist)
+        self.write_atomic_many_locked(files, None, sync, || Ok(()), on_persist)
     }
 
     fn write_atomic_many_locked(
         &self,
         files: &[(&PhysicalPath, &str)],
+        moved_from: Option<&PhysicalPath>,
         sync: &(dyn Fn(&std::fs::File) -> std::io::Result<()> + Sync),
         before_persist: impl FnOnce() -> Result<(), MuninnError>,
         mut on_persist: impl FnMut(usize),
     ) -> Result<(), MuninnError> {
         let write = |(physical, content): &(&PhysicalPath, &str)| {
-            self.resolver.validate_links(physical, content)?;
+            // The first file of a rename is the moved note, whose stored text is still at the source.
+            let source = moved_from
+                .filter(|_| *physical == files[0].0)
+                .unwrap_or(physical);
+            let content = self.unmask(physical, source, content)?;
             let mut temp = self.open_temp_for(physical, &|_| {})?;
             temp.write_all(content.as_bytes())
                 .map_err(|e| MuninnError::io("writing temp file", &e))?;
@@ -507,7 +538,7 @@ impl Storage {
         physical: &PhysicalPath,
         content: &str,
     ) -> Result<usize, MuninnError> {
-        self.resolver.validate_links(physical, content)?;
+        let content = self.unmask(physical, physical, content)?;
         let mut temp = self.open_temp_for(physical, &|_| {})?;
         temp.write_all(content.as_bytes())
             .map_err(|e| MuninnError::io("writing temp file", &e))?;
@@ -1017,6 +1048,7 @@ impl Storage {
         let mut moved = false;
         self.write_atomic_many_locked(
             &writes,
+            Some(source),
             sync,
             || {
                 // An editor that ignores the locks may have saved during the syncs.

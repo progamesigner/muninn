@@ -242,7 +242,8 @@ fn compute_link_edges(
     let mut referenced_ids = Vec::new();
     // Collector mode: the callback never rewrites and never errors.
     let _ = wikilink::rewrite_links(content, |kind, target| {
-        if let Some(id) = crate::notes::link_id(target) {
+        // A hidden link counts too: it must be read again once its target can be.
+        if let Some(id) = crate::notes::link_id(target).or(crate::notes::masked_id(target)) {
             referenced_ids.push(id.to_string());
         }
         let stripped = wikilink::strip_target(kind, target, rendered_scope, resolver);

@@ -39,6 +39,15 @@ fn physical_target(
     })
 }
 
+/// What a reader sees in place of a link target that is not theirs to read.
+pub(crate) fn masked_target(kind: LinkKind, id: &str) -> String {
+    let extension = match kind {
+        LinkKind::Wikilink => "",
+        LinkKind::Markdown => ".md",
+    };
+    format!("{}{id}{extension}", crate::notes::MASK)
+}
+
 pub(crate) fn bind_pending(
     body: &str,
     entry: &LinkEntry,
@@ -62,7 +71,7 @@ fn unified_target(
     scope: &str,
     resolver: &PathResolver,
 ) -> Result<Option<String>, MuninnError> {
-    if target.is_empty() {
+    if target.is_empty() || crate::notes::masked_id(target).is_some() {
         return Ok(None);
     }
     let clean = target.strip_suffix(".md").unwrap_or(target);
@@ -150,7 +159,7 @@ pub(crate) fn strip_links_with_ids(
     let mut ids = Vec::new();
     // strip_links never errors: an unrecognised target is simply left as-is.
     let stripped = rewrite_links(content, |kind, target| {
-        if let Some(id) = crate::notes::link_id(target) {
+        if let Some(id) = crate::notes::link_id(target).or(crate::notes::masked_id(target)) {
             ids.push(id.to_string());
         }
         Ok::<_, MuninnError>(strip_target(kind, target, rendered_scope, resolver))
@@ -229,6 +238,9 @@ pub(crate) fn strip_target(
     rendered_scope: &str,
     resolver: &PathResolver,
 ) -> Option<String> {
+    if crate::notes::masked_id(target).is_some() {
+        return None;
+    }
     let Some(id) = crate::notes::link_id(target) else {
         let clean = target.strip_suffix(".md").unwrap_or(target);
         let path = Utf8Path::new(clean);

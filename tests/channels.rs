@@ -751,8 +751,144 @@ fn unified_quarantines_shared_referrers_after_manual_move() {
     let dst = tmp.path().join("Agents/@jarvis.tony/topics");
     std::fs::create_dir_all(&dst).unwrap();
     std::fs::rename(&f, dst.join(f.file_name().unwrap())).unwrap();
-    assert!(read(&tb, PEPPER, "Agents/team/Todo.md").is_err());
-    assert!(recall(&tb, PEPPER, json!({"query":"needle","filters":[]})).is_empty());
+    for who in [TONY, PEPPER] {
+        let todo = read(&tb, who, "Agents/team/Todo.md").unwrap();
+        assert_hidden(todo["content"].as_str().unwrap(), "needle [[", "|Plan]]");
+    }
+    // Search finds the note by its own words, never by where the link leads.
+    let hits = |q: &str| recall(&tb, PEPPER, json!({"query":q,"filters":[]}));
+    assert_eq!(hits("needle"), vec!["Agents/team/Todo.md"]);
+    assert!(hits("topics").is_empty());
+}
+
+/// A link target shown as `unavailable:<id>` between `before` and `after`, and nothing else.
+fn assert_hidden(content: &str, before: &str, after: &str) {
+    let id = content
+        .strip_prefix(before)
+        .and_then(|s| s.strip_suffix(after))
+        .and_then(|s| s.strip_prefix("unavailable:"));
+    assert!(id.is_some_and(|id| id.len() == 16), "{content}");
+}
+
+#[test]
+fn a_rename_into_a_private_folder_leaves_other_scopes_notes_readable() {
+    let tmp = TempDir::new().unwrap();
+    let tb = unified(&tmp);
+    write(&tb, TONY, "Agents/team/Plan.md", "plan").unwrap();
+    write(
+        &tb,
+        PEPPER,
+        "Agents/@/notes/index.md",
+        "see [[Agents/team/Plan|Plan]]",
+    )
+    .unwrap();
+    let args = json!({"path": "Agents/team/Plan.md", "new_path": "Agents/@/topics/Hidden.md"});
+    call(&tb, TONY, "rename_memory_note", args).unwrap();
+    let index = read(&tb, PEPPER, "Agents/@/notes/index.md").unwrap();
+    assert_hidden(index["content"].as_str().unwrap(), "see [[", "|Plan]]");
+}
+
+/// Another scope can move a shared note into its own folder without seeing who links to it.
+#[test]
+fn a_link_the_reader_lost_access_to_hides_only_itself() {
+    let tmp = TempDir::new().unwrap();
+    let tb = unified(&tmp);
+    let (shared, taken) = ("Agents/ops/Plan.md", "Agents/@/topics/Hidden.md");
+    let (a, b) = ("Agents/@/notes/a.md", "Agents/@/notes/b.md");
+    write(&tb, PEPPER, shared, "plan").unwrap();
+    // A private note of Pepper's with every kind of link, seen by the owner who loses access.
+    let body = "---\nup: '[[Agents/ops/Plan|Up]]'\n---\nneedle [[Agents/ops/Plan#Part|P]] ![[Agents/ops/Plan]] [md](Agents/ops/Plan.md)\nend";
+    write(&tb, PEPPER, a, body).unwrap();
+    let stored = |dir: &str| std::fs::read_to_string(only_note(&tmp, dir)).unwrap();
+    let mine = "Agents/@friday.pepper/notes";
+    let before = stored(mine);
+    let shown = read(&tb, PEPPER, a).unwrap()["content"].clone();
+
+    // Another user's private folder takes the file.
+    let file = only_note(&tmp, "Agents/ops");
+    let theirs = tmp.path().join("Agents/@ultron.x/topics");
+    std::fs::create_dir_all(&theirs).unwrap();
+    let id = file
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .strip_prefix("Plan.")
+        .unwrap()
+        .to_owned();
+    let moved = theirs.join(format!("Hidden.{id}"));
+    std::fs::rename(&file, &moved).unwrap();
+    assert_eq!(read(&tb, STRANGER, taken).unwrap()["content"], "plan");
+
+    let args = json!({"path": a, "include_version": true});
+    let seen = call(&tb, PEPPER, "read_memory_note", args)
+        .unwrap()
+        .structured_content
+        .unwrap();
+    let hidden = seen["content"].as_str().unwrap().to_owned();
+    let id = id.strip_suffix(".md").unwrap();
+    let mask = format!("unavailable:{id}");
+    assert_eq!(
+        hidden,
+        shown.as_str().unwrap().replace("Agents/ops/Plan", &mask)
+    );
+    let hits = recall(&tb, PEPPER, json!({"query":"needle","filters":[]}));
+    assert_eq!(hits, vec![a]);
+
+    // Every way to save the note keeps the stored links, byte for byte.
+    let edit = json!({"path": a, "search_string": "end", "replace_string": "END",
+        "expected_version": seen["version"]});
+    call(&tb, PEPPER, "edit_memory_note", edit).unwrap();
+    assert_eq!(stored(mine), before.replace("end", "END"));
+    // An edit across a hidden link works on the text the reader saw.
+    let across = json!({"path": a, "search_string": "|P]] !", "replace_string": "|Q]] !"});
+    call(&tb, PEPPER, "edit_memory_note", across).unwrap();
+    let expected = before.replace("end", "END").replace("|P]]", "|Q]]");
+    assert_eq!(stored(mine), expected);
+    write(&tb, PEPPER, a, &hidden).unwrap();
+    assert_eq!(stored(mine), before);
+    let append = json!({"path": a, "content": "more", "append": true});
+    call(&tb, PEPPER, "write_memory_note", append).unwrap();
+    assert_eq!(stored(mine), format!("{before}more"));
+    write(&tb, PEPPER, a, &hidden).unwrap();
+    let props = json!({"path": a, "properties_json": "{\"done\":true}"});
+    call(&tb, PEPPER, "update_note_properties", props).unwrap();
+    let after = stored(mine);
+    let body_of = |s: &str| s.rsplit_once("---").unwrap().1.to_owned();
+    assert_eq!(body_of(&after), body_of(&before));
+    assert!(!after.contains("unavailable:"), "{after}");
+    let rename = |new: &str| {
+        call(
+            &tb,
+            PEPPER,
+            "rename_memory_note",
+            json!({"path": a, "new_path": new}),
+        )
+    };
+
+    // The link cannot be copied to a note that lacks it, nor carried to other readers.
+    for copy in [format!("[[{mask}]]"), format!("[[x.{id}]]")] {
+        let error = write(&tb, PEPPER, b, &copy).unwrap_err();
+        assert_eq!(error.code().as_str(), "path_not_permitted");
+        assert!(error.to_string().contains(&mask), "{error}");
+        assert!(!error.to_string().contains("Hidden"), "{error}");
+    }
+    assert_eq!(code(rename("Agents/ops/a.md")), "path_not_permitted");
+    assert_eq!(stored(mine), after);
+
+    // A move within the private folder keeps it, and access brings the link back.
+    rename("Agents/@/moved/a.md").unwrap();
+    assert_eq!(stored("Agents/@friday.pepper/moved"), after);
+    std::fs::rename(&moved, &file).unwrap();
+    let back = read(&tb, PEPPER, "Agents/@/moved/a.md").unwrap();
+    let back = back["content"].as_str().unwrap();
+    assert_eq!(body_of(back), body_of(shown.as_str().unwrap()));
+    let links = json!({"path": shared, "backlinks": true});
+    let plan = call(&tb, PEPPER, "read_memory_note", links)
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert_eq!(strings(&plan["backlinks"]), vec!["Agents/@/moved/a.md"]);
 }
 
 #[test]

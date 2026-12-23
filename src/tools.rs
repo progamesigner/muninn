@@ -1054,8 +1054,13 @@ impl Toolbox {
 
     /// Gate and read one note's stored bytes for `scope`: policy gate by region,
     /// ID resolution, visibility check, read — no link transform. Shared by
-    /// every reader so their gating cannot drift.
-    fn read_raw(&self, scope: &Caller, vpath: &VirtualPath) -> Result<String, MuninnError> {
+    /// every reader so their gating cannot drift. Only for the version token:
+    /// show callers [`Self::read_raw`], which hides links they may not follow.
+    fn read_stored(
+        &self,
+        scope: &Caller,
+        vpath: &VirtualPath,
+    ) -> Result<(PhysicalPath, String), MuninnError> {
         let resolver = self.storage.resolver();
         let region = resolver.detect_region(vpath);
         self.gate_read(scope, region, vpath)?;
@@ -1065,7 +1070,14 @@ impl Toolbox {
                 virtual_path: vpath.as_str().to_string(),
             });
         }
-        self.storage.read(&physical)
+        let stored = self.storage.read_stored(&physical)?;
+        Ok((physical, stored))
+    }
+
+    /// [`Self::read_stored`] with unavailable links hidden.
+    fn read_raw(&self, scope: &Caller, vpath: &VirtualPath) -> Result<String, MuninnError> {
+        let (physical, stored) = self.read_stored(scope, vpath)?;
+        self.storage.resolver().mask_links(&physical, stored)
     }
 
     /// Read one note for `scope` with full single-read semantics: [`Self::read_raw`]
@@ -1108,8 +1120,10 @@ impl Toolbox {
         let want_version = opt_bool(args, "include_version")?.unwrap_or(false);
         // Read exactly once: the token and transformed/sliced content must identify
         // the same snapshot even when another process replaces the file concurrently.
-        let raw = self.read_raw(&scope, &vpath)?;
-        let clean = self.strip_links_for(&scope, &raw);
+        let (physical, raw) = self.read_stored(&scope, &vpath)?;
+        let version = want_version.then(|| self.storage.version(&physical, raw.as_bytes()));
+        let masked = self.storage.resolver().mask_links(&physical, raw)?;
+        let clean = self.strip_links_for(&scope, &masked);
         let (content, total_lines) = match range {
             Some(range) => {
                 let (content, total) = slice_lines(&clean, range);
@@ -1118,11 +1132,8 @@ impl Toolbox {
             None => (clean, None),
         };
         let mut structured = json!({ "content": &content });
-        if want_version {
-            structured["version"] = json!(self.storage.version(
-                &self.storage.resolver().resolve(&scope, &vpath)?,
-                raw.as_bytes()
-            ));
+        if let Some(version) = version {
+            structured["version"] = json!(version);
         }
         if let Some(total) = total_lines {
             structured["total_lines"] = json!(total);
@@ -1399,7 +1410,7 @@ impl Toolbox {
                 });
             }
             // Writing repeats both checks, but failing there would leave earlier entries applied.
-            resolver.validate_links(&physical, &content)?;
+            self.storage.unmask(&physical, &physical, &content)?;
             let existing = match append.then(|| self.storage.read(&physical)).transpose() {
                 Err(MuninnError::NotFound { .. }) => None,
                 other => other?,
@@ -1987,7 +1998,8 @@ impl Toolbox {
             }
             self.gate_write(scope, region, &src)?;
             let physical = resolver.resolve(scope, &src)?;
-            let old = self.storage.read(&physical)?;
+            // The version below covers the stored bytes.
+            let old = self.storage.read_stored(&physical)?;
             let next = crate::wikilink::bind_pending(&old, &entry, scope, resolver)?;
             if next == old {
                 continue;
@@ -3112,18 +3124,15 @@ mod tests {
 
     #[test]
     fn a_batch_with_an_unusable_entry_changes_nothing() {
-        // `held` links a note that now lives in another agent's folder, so it cannot be read.
+        // `held` is damaged, and `new` links a note that lives in another agent's folder.
         let append = json!({"path": "Agents/@/notes/held.md", "content": "more", "append": true});
         let link = json!({"path": "Agents/@/notes/new.md", "content": "[[x.cccccccccccccccc]]"});
         for unusable in [append, link] {
             let tmp = assert_fs::TempDir::new().unwrap();
             let root = tmp.path().canonicalize().unwrap();
             put(&root, "Agents/@bot/notes/log.aaaaaaaaaaaaaaaa.md", "start");
-            put(
-                &root,
-                "Agents/@bot/notes/held.bbbbbbbbbbbbbbbb.md",
-                "[[x.cccccccccccccccc]]",
-            );
+            let held = root.join("Agents/@bot/notes/held.bbbbbbbbbbbbbbbb.md");
+            std::fs::write(held, b"\xff").unwrap();
             put(
                 &root,
                 "Agents/@other/x.cccccccccccccccc.md",

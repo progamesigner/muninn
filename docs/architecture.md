@@ -45,8 +45,8 @@ MCP and preserve the suffix only for moves.
 An ID grants no access. Suppose a team plan links to a team checklist.
 Moving the checklist into a private channel leaves the same ID but changes
 its readers. Muninn checks whether everyone who can read the plan can also
-read the checklist. An invalid external move can make the plan unreadable
-until you repair the link or restore access. The same rule applies to links
+read the checklist. If a move breaks that rule, the plan stays readable and
+Muninn hides only the link to the checklist. The same rule applies to links
 in [frontmatter](../src/frontmatter.rs). See [link syntax](tools.md#cross-note-links).
 
 ## What can race?

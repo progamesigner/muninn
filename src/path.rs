@@ -260,72 +260,120 @@ impl PathResolver {
         Some(rel.with_file_name(format!("{name}.md")).to_string())
     }
 
-    pub(crate) fn validate_links(
+    /// The private folder or channel whose readers can read the managed note at `source`.
+    fn audience(&self, source: &PhysicalPath) -> Option<(Utf8PathBuf, Option<Region>)> {
+        let root = self.vault_root.join(&self.agents_dir);
+        let rel = Utf8Path::from_path(source.as_path().strip_prefix(&root).ok()?)?;
+        let first = rel.iter().next()?;
+        Some(if first.starts_with('@') {
+            (first.into(), None)
+        } else {
+            let region = self.channels.region_of(&self.agents_dir.join(rel));
+            (Utf8PathBuf::new(), region)
+        })
+    }
+
+    /// Whether every reader of `a` can read `b` and the other way round.
+    pub(crate) fn same_audience(&self, a: &PhysicalPath, b: &PhysicalPath) -> bool {
+        self.audience(a) == self.audience(b)
+    }
+
+    /// Whether a file has `id` but some reader of `source` may not read it.
+    fn link_denied(&self, source: &PhysicalPath, id: &str) -> Result<bool, MuninnError> {
+        let Some((owner, region)) = self.audience(source) else {
+            return Ok(false);
+        };
+        let own = source.as_path().file_name().and_then(|n| n.to_str());
+        if own
+            .and_then(crate::notes::split)
+            .is_some_and(|(_, own)| own == id)
+        {
+            return Ok(false);
+        }
+        let Some(dest) = self.with_catalog(|catalog| {
+            Ok(catalog
+                .contains_id(id)
+                .then(|| catalog.path(id).map(Utf8Path::to_owned)))
+        })?
+        else {
+            // A deleted target stays dangling even if its name is reused.
+            return Ok(false);
+        };
+        // Two files share the ID, so nobody can say which one is meant.
+        let Some(dest) = dest else {
+            return Ok(true);
+        };
+        let target = self.channels.region_of(&dest);
+        let allowed = if let Some(scope) = owner.as_str().strip_prefix('@') {
+            dest.starts_with(self.agents_dir.join(&owner))
+                || matches!(target, Some(Region::Channel(id)) if self
+                    .scheme
+                    .decode_scope(scope)
+                    .is_some_and(|map| self.channels.access(&map).can_read(id)))
+        } else {
+            matches!((region, target), (Some(Region::Channel(a)), Some(Region::Channel(b)))
+                if self.channels.covers(a, b))
+        };
+        Ok(!allowed)
+    }
+
+    /// Hide the name and path of every link that some reader of `source` may not follow.
+    pub(crate) fn mask_links(
         &self,
         source: &PhysicalPath,
-        body: &str,
-    ) -> Result<(), MuninnError> {
-        let root = self.vault_root.join(&self.agents_dir);
-        let Ok(rel) = source.as_path().strip_prefix(&root) else {
-            return Ok(());
-        };
-        let src = self.agents_dir.join(Utf8Path::from_path(rel).unwrap());
-        let owner = rel
-            .iter()
-            .next()
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.strip_prefix('@'));
-        let denied = || MuninnError::PathNotPermitted {
-            virtual_path: "unavailable link".into(),
-        };
-        crate::wikilink::rewrite_links(body, |_, target| {
+        stored: String,
+    ) -> Result<String, MuninnError> {
+        if self.audience(source).is_none() {
+            return Ok(stored);
+        }
+        crate::wikilink::rewrite_links(&stored, |kind, target| {
             let Some(id) = crate::notes::link_id(target) else {
                 return Ok(None);
             };
-            if src
-                .file_name()
-                .and_then(crate::notes::split)
-                .is_some_and(|(_, own)| own == id)
-            {
-                return Ok(None);
-            }
-            let Some(dest) = self.with_catalog(|catalog| {
-                if !catalog.contains_id(id) {
-                    return Ok(None);
+            let masked = || crate::wikilink::masked_target(kind, id);
+            Ok(self.link_denied(source, id)?.then(masked))
+        })
+    }
+
+    /// The bytes to store for `content`: hidden links get back the target they have in `previous`,
+    /// the stored text being replaced. A link that `previous` lacks must be one every reader of
+    /// `source` may follow.
+    pub(crate) fn unmask_links(
+        &self,
+        source: &PhysicalPath,
+        content: &str,
+        previous: impl FnOnce() -> Option<String>,
+    ) -> Result<String, MuninnError> {
+        if self.audience(source).is_none() {
+            return Ok(content.to_owned());
+        }
+        let previous = std::cell::LazyCell::new(|| {
+            let mut targets = std::collections::HashMap::new();
+            let _ = crate::wikilink::rewrite_links(&previous().unwrap_or_default(), |kind, t| {
+                if let Some(id) = crate::notes::link_id(t) {
+                    let key = crate::wikilink::masked_target(kind, id);
+                    targets.entry(key).or_insert_with(|| t.to_owned());
                 }
-                catalog
-                    .path(id)
-                    .map(|path| Some(path.to_owned()))
-                    .ok_or_else(denied)
-            })?
-            else {
-                // A deleted target stays dangling even if its name is reused.
-                return Ok(None);
-            };
-            let allowed = if let Some(scope) = owner {
-                if dest.starts_with(self.agents_dir.join(format!("@{scope}"))) {
-                    true
-                } else if let Some(Region::Channel(id)) = self.channels.region_of(&dest) {
-                    self.scheme
-                        .decode_scope(scope)
-                        .is_some_and(|map| self.channels.access(&map).can_read(id))
-                } else {
-                    false
-                }
-            } else if let (Some(Region::Channel(a)), Some(Region::Channel(b))) = (
-                self.channels.region_of(&src),
-                self.channels.region_of(&dest),
-            ) {
-                self.channels.covers(a, b)
+                Ok(None)
+            });
+            targets
+        });
+        crate::wikilink::rewrite_links(content, |kind, target| {
+            let key = if crate::notes::masked_id(target).is_some() {
+                target.to_owned()
             } else {
-                false
+                match crate::notes::link_id(target) {
+                    Some(id) if self.link_denied(source, id)? => {
+                        crate::wikilink::masked_target(kind, id)
+                    }
+                    _ => return Ok(None),
+                }
             };
-            if !allowed {
-                return Err(denied());
+            match previous.get(&key) {
+                Some(stored) => Ok(Some(stored.clone())),
+                None => Err(MuninnError::PathNotPermitted { virtual_path: key }),
             }
-            Ok(None)
-        })?;
-        Ok(())
+        })
     }
 
     pub(crate) fn link_path(&self, scope: &str, id: &str) -> Option<String> {

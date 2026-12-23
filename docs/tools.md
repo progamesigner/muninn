@@ -61,7 +61,9 @@ A short link such as `[[plan]]` searches the source channel. Use `[[topics/plan]
 
 For a link to `Agents/@/topics/plan.md`, Muninn stores `[[plan.1234567890abcdef|plan]]` and returns `[[Agents/@/topics/plan|plan]]` to MCP. It preserves aliases, headings and embeds. Markdown links use paths with the `.md` extension. Edits match the MCP view.
 
-Every reader of the source must be able to read the target. Muninn checks this when writing and renaming notes. After an external move, it checks stored IDs against the current channel permissions before returning content.
+Every reader of the source must be able to read the target. Muninn checks this when writing and renaming notes. After a move, it checks stored IDs against the current channel permissions before returning content.
+
+If a note you link to moves where some readers of your note cannot read it, only that link changes: it reads `[[unavailable:1234567890abcdef|plan]]`. You can still read, edit and move the note within the same private folder or channel. Keep the placeholder as it is when you save, and Muninn stores the original link again, so it works once access returns. To drop the link, delete it or point it to another note. Saving the placeholder in a note that did not have that link, or moving the note to another channel, returns `path_not_permitted` with the placeholder.
 
 If the target file is deleted, the link shows the stored name, such as `[[plan.1234567890abcdef|plan]]`. Renaming or rewriting the source keeps that link as it is, and it works again if the same file returns. A different note created at or renamed to the old path has another ID, so the link does not follow it. Edit the link to point to the new note. To replace a note without breaking links to it, overwrite its content instead of deleting it.
 
