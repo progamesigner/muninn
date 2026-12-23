@@ -187,6 +187,40 @@ pub struct Storage {
     locks: Arc<crate::write_locks::WriteLocks>,
 }
 
+/// Files a rename writes and syncs together, and so the most it keeps open.
+const SYNC_GROUP: usize = 512;
+
+/// Ask the kernel to start writing a file out. Only a hint: the later sync waits and reports.
+fn start_writeback(file: &std::fs::File) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the call reads no memory, and `file` keeps the descriptor open.
+        unsafe { libc::sync_file_range(file.as_raw_fd(), 0, 0, libc::SYNC_FILE_RANGE_WRITE) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = file;
+}
+
+/// Run `f` for every item on a few threads and keep the order of the results.
+fn in_parallel<T: Sync, R: Send>(
+    items: &[T],
+    f: impl Fn(&T) -> Result<R, MuninnError> + Sync,
+) -> Result<Vec<R>, MuninnError> {
+    const MAX_THREADS: usize = 16;
+    let (f, chunk) = (&f, items.len().div_ceil(MAX_THREADS).max(1));
+    std::thread::scope(|s| {
+        let workers: Vec<_> = items
+            .chunks(chunk)
+            .map(|part| s.spawn(move || part.iter().map(f).collect::<Vec<_>>()))
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().expect("temp writer panicked"))
+            .collect()
+    })
+}
+
 #[cfg(test)]
 thread_local! {
     /// Disk steps left before a rename panics, as if the process died there.
@@ -438,27 +472,25 @@ impl Storage {
         before_persist: impl FnOnce() -> Result<(), MuninnError>,
         mut on_persist: impl FnMut(usize),
     ) -> Result<(), MuninnError> {
-        const MAX_THREADS: usize = 16;
-        let prepare = |(physical, content): &(&PhysicalPath, &str)| {
+        let write = |(physical, content): &(&PhysicalPath, &str)| {
             self.resolver.validate_links(physical, content)?;
             let mut temp = self.open_temp_for(physical, &|_| {})?;
             temp.write_all(content.as_bytes())
                 .map_err(|e| MuninnError::io("writing temp file", &e))?;
-            sync(temp.as_file()).map_err(|e| MuninnError::io("syncing temp file", &e))?;
-            Ok::<_, MuninnError>(temp)
+            start_writeback(temp.as_file());
+            Ok(temp)
         };
-        let chunk = files.len().div_ceil(MAX_THREADS).max(1);
+        let sync = |temp: &tempfile::NamedTempFile| {
+            sync(temp.as_file()).map_err(|e| MuninnError::io("syncing temp file", &e))
+        };
         // Dropping the prepared temps on any error removes them all.
-        let temps = std::thread::scope(|s| {
-            let workers: Vec<_> = files
-                .chunks(chunk)
-                .map(|part| s.spawn(move || part.iter().map(prepare).collect::<Vec<_>>()))
-                .collect();
-            workers
-                .into_iter()
-                .flat_map(|w| w.join().expect("temp writer panicked"))
-                .collect::<Result<Vec<_>, _>>()
-        })?;
+        let mut temps = Vec::with_capacity(files.len());
+        for group in files.chunks(SYNC_GROUP) {
+            // Written before the first sync, the files share a few journal commits.
+            let written = in_parallel(group, write)?;
+            in_parallel(&written, sync)?;
+            temps.extend(written.into_iter().map(|temp| temp.into_temp_path()));
+        }
         before_persist()?;
         for (i, ((physical, _), temp)) in files.iter().zip(temps).enumerate() {
             #[cfg(test)]
@@ -1161,6 +1193,42 @@ mod tests {
         }
     }
 
+    /// Syncs are only cheap together, and no file may move while another could still be lost.
+    #[test]
+    fn write_atomic_many_writes_then_syncs_then_moves() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const FILES: usize = SYNC_GROUP + 8;
+        let tmp = TempDir::new().unwrap();
+        let s = storage(&tmp, "Agents", "", true, false);
+        let targets: Vec<PhysicalPath> = (0..FILES)
+            .map(|i| s.resolver().resolve("", &vp(&format!("n{i}.md"))).unwrap())
+            .collect();
+        let files: Vec<(&PhysicalPath, &str)> = targets.iter().map(|p| (p, "new")).collect();
+
+        let (synced, written_first) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let sync = |_: &std::fs::File| {
+            if synced.fetch_add(1, Ordering::SeqCst) == 0 {
+                let entries = std::fs::read_dir(tmp.path()).unwrap().flatten();
+                let whole = entries.filter(|e| e.metadata().is_ok_and(|m| m.len() == 3));
+                written_first.store(whole.count(), Ordering::SeqCst);
+            }
+            Ok(())
+        };
+        let mut moved = 0;
+        s.write_atomic_many_with(&files, &sync, |_| {
+            assert_eq!(
+                synced.load(Ordering::SeqCst),
+                FILES,
+                "moved before the last sync"
+            );
+            moved += 1;
+        })
+        .unwrap();
+        assert_eq!(moved, FILES);
+        assert_eq!(written_first.load(Ordering::SeqCst), SYNC_GROUP);
+    }
+
     #[test]
     fn write_atomic_many_changes_nothing_when_a_sync_fails() {
         let tmp = TempDir::new().unwrap();
@@ -1204,7 +1272,7 @@ mod tests {
     fn a_rename_refuses_files_that_changed_while_it_synced() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        const LINKS: usize = 2;
+        const LINKS: usize = SYNC_GROUP + 1;
         let (old, new) = (vp("Agents/@/old.md"), vp("Agents/@/new.md"));
         let link = |i: usize| format!("n{i}.{:016}.md", i + 2);
         for edited in [

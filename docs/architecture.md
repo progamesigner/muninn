@@ -99,7 +99,7 @@ the change, then update the linked guide if a user would see a difference.
 |---|---|---|
 | Transports and schema | [MCP](../src/mcp.rs) | `http_transport`, `stdio_transport`, `schema_snapshots`, `liveness_under_build` |
 | Paths, permissions and note tools | [Tools](../src/tools.rs) | `tools`, `channels`, `wikilinks` |
-| Versions, locks and interrupted writes | [Storage](../src/storage.rs) | `conditional_storage`, `striped_locks`, `crash_safety` |
+| Versions, locks and interrupted writes | [Storage](../src/storage.rs) | `conditional_storage`, `striped_locks`, `crash_safety`, `open_files` |
 | Search and backlink startup | [Recall](../src/recall/), [backlinks](../src/backlink.rs) | `recall_eviction`, `recall_build_logs`, `backlink_build_logs` |
 | [Session rendering](session-context.md) | [Renderer](../src/session_context.rs), [templates](../src/template.rs) | `session_context` |
 | [Vault upgrades](deployment.md#upgrading-from-v170) | [Migration](../src/migration.rs) | `migrate` |

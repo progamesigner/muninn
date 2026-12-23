@@ -124,6 +124,10 @@ the operation returns, errors or unwinds. Initialization holds at most three
 additional descriptors. The layout records the hash protocol and stripe count,
 and concurrent initializers serialize before publishing it atomically.
 
+A rename also opens up to 512 notes at a time, however many notes link to the
+renamed one. With the default stripes, allow at least 1,024 open files
+(`ulimit -n`). A rename that reaches a lower limit fails before it changes a note.
+
 Keep the lock directory writable only by trusted operators and Muninn. Do not
 remove or replace lock files, change the directory, or change the stripe count
 while any writer is running. To upgrade, **stop every old writer first**, configure
