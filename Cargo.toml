@@ -1,7 +1,7 @@
 [package]
 name = "muninn"
 default-run = "muninn"
-version = "1.10.6"
+version = "1.10.7"
 edition = "2024"
 description = "An MCP server fronting a plain-markdown vault for multi-tenant agent memory."
 authors = ["Yang Sheng Han <progamesigner@gmail.com>"]
