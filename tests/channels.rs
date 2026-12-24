@@ -1169,3 +1169,26 @@ fn a_link_in_a_table_keeps_its_escaped_separator() {
         moved["content"]
     );
 }
+
+/// No note can be outside the vault, so such a link is only text and must not block a save or a move.
+#[test]
+fn a_link_that_leaves_the_vault_never_blocks_the_note() {
+    let body = "[a](../out.md) [b](/../out.md) [[../out|c]] [[x/../../out]] [d](Agents/../../out.md) [[/]]";
+    for (dir, new) in [
+        ("Agents/@jarvis.tony/notes", "Agents/@/other/n.md"),
+        ("Agents/@jarvis.tony/notes", "Agents/team/n.md"),
+        ("Agents/team/notes", "Agents/team/other/n.md"),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let tb = toolbox(&tmp, Policy::Namespaced);
+        // Written by an editor, not through the server.
+        seed(&tmp, &format!("{dir}/n.md"), body);
+        let path = format!("{}/n.md", dir.replace("@jarvis.tony", "@"));
+        let shown = read(&tb, TONY, &path).unwrap()["content"].clone();
+        let args = json!({"path": path, "new_path": new});
+        call(&tb, TONY, "rename_memory_note", args).unwrap();
+        assert_eq!(read(&tb, TONY, new).unwrap()["content"], shown);
+        write(&tb, TONY, new, shown.as_str().unwrap()).unwrap();
+        assert_eq!(read(&tb, TONY, new).unwrap()["content"], shown);
+    }
+}

@@ -57,7 +57,7 @@ Versions identify stored bytes (SHA-256), not ordered revisions: identical conte
 
 ## Cross-note links
 
-A short link such as `[[plan]]` searches the source channel. Use `[[topics/plan]]` to disambiguate within that channel. Use `[[Agents/team/plan]]` to select another channel or `[[/Actions/plan]]` for a vault note outside the managed folder. A missing local target stays local.
+A short link such as `[[plan]]` searches the source channel. Use `[[topics/plan]]` to disambiguate within that channel. Use `[[Agents/team/plan]]` to select another channel or `[[/Actions/plan]]` for a vault note outside the managed folder. A missing local target stays local. A link that leads out of the vault, such as `[plan](/../plan.md)`, is kept as plain text and opens nothing.
 
 For a link to `Agents/@/topics/plan.md`, Muninn stores `[[plan.1234567890abcdef|plan]]` and returns `[[Agents/@/topics/plan|plan]]` to MCP. It preserves aliases, headings and embeds. In a Markdown table, escape the separator, as in `[[plan\|the plan]]`, and always give an alias: Muninn adds an unescaped `|plan` to a link without one, which splits the table cell. Markdown links use paths with the `.md` extension. Edits match the MCP view.
 

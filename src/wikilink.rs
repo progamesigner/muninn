@@ -76,6 +76,13 @@ fn unified_target(
     }
     let clean = target.strip_suffix(".md").unwrap_or(target);
     let path = clean.strip_prefix('/').unwrap_or(clean);
+    if VirtualPath::new(path).is_err() {
+        // No note can have this path, so keep the text, less the '/' that reading adds.
+        let stored = target.strip_prefix('/').filter(|s| {
+            from != Region::OutsideAgentsFolder && !path.is_empty() && !s.starts_with('/')
+        });
+        return Ok(stored.map(Into::into));
+    }
     let explicit = clean.starts_with('/') || Utf8Path::new(path).starts_with(resolver.agents_dir());
     let mut candidates = index
         .entries_for_basename(last_segment(path))
