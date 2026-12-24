@@ -1192,3 +1192,52 @@ fn a_link_that_leaves_the_vault_never_blocks_the_note() {
         assert_eq!(read(&tb, TONY, new).unwrap()["content"], shown);
     }
 }
+
+/// The name Muninn adds to a link without an alias must not start a new table cell.
+#[test]
+fn an_added_alias_is_escaped_in_a_table_row() {
+    let tmp = TempDir::new().unwrap();
+    let tb = toolbox(&tmp, Policy::Namespaced);
+    let note = "Agents/@/notes/table.md";
+    write(&tb, TONY, "Agents/@/topics/plan.md", "plan").unwrap();
+    let text =
+        "[[plan]]\n| a | b |\n|---|---|\n| [[plan]] | [[plan#Part]] |\n> | [[plan]] | x |\ncell";
+    write(&tb, TONY, note, text).unwrap();
+    let link = "[[Agents/@/topics/plan";
+    let expected = format!(
+        "{link}|plan]]\n| a | b |\n|---|---|\n| {link}\\|plan]] | {link}#Part\\|plan]] |\n> | {link}\\|plan]] | x |\ncell"
+    );
+    let content = || {
+        read(&tb, TONY, note).unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(content(), expected);
+
+    // An edit sees only part of the row, or only the text after it.
+    let edit = |search: &str, replace: &str| {
+        let args = json!({"path": note, "search_string": search, "replace_string": replace});
+        call(&tb, TONY, "edit_memory_note", args).unwrap();
+    };
+    edit(" x |", " [[plan]] |");
+    edit("cell", "[[plan]]");
+    let expected = expected
+        .replace(" x |", &format!(" {link}\\|plan]] |"))
+        .replace("cell", &format!("{link}|plan]]"));
+    assert_eq!(content(), expected);
+
+    // A link written before its target exists gets its alias when the target is created.
+    write(
+        &tb,
+        TONY,
+        "Agents/@/notes/early.md",
+        "| [[Agents/@/topics/late]] |",
+    )
+    .unwrap();
+    write(&tb, TONY, "Agents/@/topics/late.md", "late").unwrap();
+    assert_eq!(
+        read(&tb, TONY, "Agents/@/notes/early.md").unwrap()["content"],
+        "| [[Agents/@/topics/late\\|late]] |"
+    );
+}

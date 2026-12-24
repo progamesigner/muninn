@@ -484,7 +484,7 @@ where
                             && !rest.contains('|')
                             && let Some((name, _)) = crate::notes::split(&format!("{new}.md"))
                         {
-                            out.push('|');
+                            out.push_str(if in_table_row(content, i) { "\\|" } else { "|" });
                             out.push_str(last_segment(name));
                         }
                         out.push_str("]]");
@@ -590,8 +590,17 @@ where
     let (raw_lo, raw_hi) = (to_raw(lo), to_raw(hi));
 
     let region = format!("{}{}{}", &clean[lo..start], replace, &clean[end..hi]);
-    let expanded = expand(&region)?;
+    // `expand` sees only this part of the line, so tell it when the line is a table row.
+    let row = if in_table_row(&clean, lo) { "|" } else { "" };
+    let expanded = expand(&format!("{row}{region}"))?;
+    let expanded = &expanded[row.len()..];
     Ok(format!("{}{}{}", &raw[..raw_lo], expanded, &raw[raw_hi..]))
+}
+
+/// Whether the line up to `at` starts like a table row, possibly inside a quote or callout.
+fn in_table_row(content: &str, at: usize) -> bool {
+    let line = content[..at].rsplit('\n').next().unwrap_or_default();
+    line.trim_start_matches([' ', '\t', '>']).starts_with('|')
 }
 
 /// Split a wikilink body into its target and the preserved remainder
