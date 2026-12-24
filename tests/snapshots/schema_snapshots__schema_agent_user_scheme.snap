@@ -68,7 +68,7 @@ expression: "schemas_for(\"<agent>.<user>\")"
     }
   },
   "edit_memory_note": {
-    "description": "Atomically replace the unique occurrence of `search_string` in a note. Supports optional `expected_version` CAS (required for `AGENTS.md`). Use Agents/@/ for private notes or Agents/<channel>/ for shared notes. Reuse listed paths without IDs.",
+    "description": "Atomically replace the unique occurrence of `search_string` in a note. Supports optional `expected_version` CAS (required for `AGENTS.md`). Copy `search_string` from what a read returns: in table rows, `|` inside a `[[link]]` is stored as `\\|`. Use Agents/@/ for private notes or Agents/<channel>/ for shared notes. Reuse listed paths without IDs.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
@@ -450,7 +450,7 @@ expression: "schemas_for(\"<agent>.<user>\")"
     }
   },
   "write_memory_note": {
-    "description": "Atomically write or append (`append: true`) a note. Supports optional `expected_version` or `expected_absent: true` CAS (required for `AGENTS.md`). Use Agents/@/ for private notes or Agents/<channel>/ for shared notes. Reuse listed paths without IDs.",
+    "description": "Atomically write or append (`append: true`) a note. Supports optional `expected_version` or `expected_absent: true` CAS (required for `AGENTS.md`). In table rows, `|` inside a `[[link]]` is stored as `\\|`, so the note reads back that way. Use Agents/@/ for private notes or Agents/<channel>/ for shared notes. Reuse listed paths without IDs.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
@@ -507,7 +507,7 @@ expression: "schemas_for(\"<agent>.<user>\")"
     }
   },
   "write_memory_notes": {
-    "description": "Write 1 to 20 notes in one call, validated all-or-nothing before writes; supports cross-links within the batch. Cannot target `AGENTS.md`. Use Agents/@/ for private notes or Agents/<channel>/ for shared notes. Reuse listed paths without IDs.",
+    "description": "Write 1 to 20 notes in one call, validated all-or-nothing before writes; supports cross-links within the batch. In table rows, `|` inside a `[[link]]` is stored as `\\|`. Cannot target `AGENTS.md`. Use Agents/@/ for private notes or Agents/<channel>/ for shared notes. Reuse listed paths without IDs.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {

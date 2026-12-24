@@ -326,7 +326,7 @@ impl PathResolver {
         if self.audience(source).is_none() {
             return Ok(stored);
         }
-        crate::wikilink::rewrite_links(&stored, |kind, target| {
+        crate::wikilink::rewrite_links_and_code(&stored, |kind, target| {
             let Some(id) = crate::notes::link_id(target) else {
                 return Ok(None);
             };
@@ -349,16 +349,19 @@ impl PathResolver {
         }
         let previous = std::cell::LazyCell::new(|| {
             let mut targets = std::collections::HashMap::new();
-            let _ = crate::wikilink::rewrite_links(&previous().unwrap_or_default(), |kind, t| {
-                if let Some(id) = crate::notes::link_id(t) {
-                    let key = crate::wikilink::masked_target(kind, id);
-                    targets.entry(key).or_insert_with(|| t.to_owned());
-                }
-                Ok(None)
-            });
+            let _ = crate::wikilink::rewrite_links_and_code(
+                &previous().unwrap_or_default(),
+                |kind, t| {
+                    if let Some(id) = crate::notes::link_id(t) {
+                        let key = crate::wikilink::masked_target(kind, id);
+                        targets.entry(key).or_insert_with(|| t.to_owned());
+                    }
+                    Ok(None)
+                },
+            );
             targets
         });
-        crate::wikilink::rewrite_links(content, |kind, target| {
+        crate::wikilink::rewrite_links_and_code(content, |kind, target| {
             let key = if crate::notes::masked_id(target).is_some() {
                 target.to_owned()
             } else {

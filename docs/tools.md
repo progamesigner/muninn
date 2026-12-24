@@ -59,7 +59,11 @@ Versions identify stored bytes (SHA-256), not ordered revisions: identical conte
 
 A short link such as `[[plan]]` searches the source channel. Use `[[topics/plan]]` to disambiguate within that channel. Use `[[Agents/team/plan]]` to select another channel or `[[/Actions/plan]]` for a vault note outside the managed folder. A missing local target stays local. A link that leads out of the vault, such as `[plan](/../plan.md)`, is kept as plain text and opens nothing.
 
-For a link to `Agents/@/topics/plan.md`, Muninn stores `[[plan.1234567890abcdef|plan]]` and returns `[[Agents/@/topics/plan|plan]]` to MCP. It preserves aliases, headings and embeds. In a Markdown table, escape the separator, as in `[[plan\|the plan]]`. When Muninn adds the alias itself, it escapes the separator in rows that start with `|`. In a table without leading pipes, give every link an alias. Markdown links use paths with the `.md` extension. Edits match the MCP view.
+For a link to `Agents/@/topics/plan.md`, Muninn stores `[[plan.1234567890abcdef|plan]]` and returns `[[Agents/@/topics/plan|plan]]` to MCP. It preserves aliases, headings and embeds. Markdown links use paths with the `.md` extension. Edits match the MCP view.
+
+In a Markdown table, an unescaped `|` inside a link splits the cell. When you write, append or edit text in a table, Muninn stores `[[plan|the plan]]` as `[[plan\|the plan]]`, and that is what you read back and what a later `search_string` must match. A table needs its `|---|` line: Muninn leaves the aliases you write in other lines alone. It changes only the text you send, so rows that were already there, or that someone edits outside Muninn, stay as they are.
+
+Muninn keeps `[[...]]` and `[text](note.md)` in code blocks and inline code exactly as written. They are not links: they have no backlinks, and a rename does not update them. Versions before 1.10.9 changed them when saving, for example from `[[bin]]` to `[[Agents/@/bin]]`. Muninn cannot tell what the note said before, so correct those notes by hand.
 
 Every reader of the source must be able to read the target. Muninn checks this when writing and renaming notes. After a move, it checks stored IDs against the current channel permissions before returning content.
 

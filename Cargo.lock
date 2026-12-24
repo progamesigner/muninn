@@ -1705,6 +1705,7 @@ dependencies = [
  "notify",
  "prost",
  "protoc-bin-vendored",
+ "pulldown-cmark",
  "regex",
  "reqwest",
  "rmcp",

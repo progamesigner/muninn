@@ -1,5 +1,8 @@
 //! Translate Note IDs into virtual paths and limit short links to their source channel.
 
+use std::cell::LazyCell;
+use std::ops::Range;
+
 use camino::Utf8Path;
 
 use crate::error::MuninnError;
@@ -152,6 +155,29 @@ pub fn expand_links(
     .map(|(out, _)| out)
 }
 
+/// [`expand_links`] for the caller's text at `written` in `note`, the whole note as it will be.
+/// Returns that text only. Links in table rows also get their `|` escaped.
+pub(crate) fn expand_written(
+    note: &str,
+    written: Range<usize>,
+    rendered_scope: &str,
+    file_region: Region,
+    resolver: &PathResolver,
+    index: &LinkIndex,
+) -> Result<String, MuninnError> {
+    let scan = Scan {
+        add_alias: true,
+        escape: true,
+    };
+    scan_links(note, written, scan, |kind, target, in_code| {
+        if in_code {
+            return Ok(None);
+        }
+        unified_target(index, kind, target, file_region, rendered_scope, resolver)
+    })
+    .map(|(out, _)| out)
+}
+
 /// Render managed IDs and vault paths in the MCP view.
 pub fn strip_links(content: &str, rendered_scope: &str, resolver: &PathResolver) -> String {
     strip_links_with_ids(content, rendered_scope, resolver).0
@@ -165,17 +191,38 @@ pub(crate) fn strip_links_with_ids(
 ) -> (String, Vec<String>) {
     let mut ids = Vec::new();
     // strip_links never errors: an unrecognised target is simply left as-is.
-    let stripped = rewrite_links(content, |kind, target| {
+    let stripped = strip_with_spans(content, rendered_scope, resolver, |target| {
         if let Some(id) = crate::notes::link_id(target).or(crate::notes::masked_id(target)) {
             ids.push(id.to_string());
         }
-        Ok::<_, MuninnError>(strip_target(kind, target, rendered_scope, resolver))
     })
+    .map(|(out, _)| out)
     // The closure is infallible, so unwrap is safe.
     .unwrap_or_else(|_| content.to_string());
     ids.sort();
     ids.dedup();
     (stripped, ids)
+}
+
+/// The MCP view of `content`. In code only managed IDs, which older versions stored, are replaced.
+fn strip_with_spans(
+    content: &str,
+    rendered_scope: &str,
+    resolver: &PathResolver,
+    mut seen: impl FnMut(&str),
+) -> Result<(String, Vec<LinkSpan>), MuninnError> {
+    scan_links(
+        content,
+        0..content.len(),
+        Scan::default(),
+        |kind, target, in_code| {
+            seen(target);
+            if in_code && crate::notes::link_id(target).is_none() {
+                return Ok(None);
+            }
+            Ok(strip_target(kind, target, rendered_scope, resolver))
+        },
+    )
 }
 
 /// Expand every link occurrence in every string leaf of `value` to its on-disk
@@ -459,43 +506,101 @@ pub(crate) fn rewrite_links_with_spans<F>(
 where
     F: FnMut(LinkKind, &str) -> Result<Option<String>, MuninnError>,
 {
+    let scan = Scan {
+        add_alias,
+        escape: false,
+    };
+    scan_links(content, 0..content.len(), scan, |kind, target, in_code| {
+        if in_code { Ok(None) } else { f(kind, target) }
+    })
+}
+
+/// [`rewrite_links`] that also visits code, for access checks: an ID there names a note too.
+pub(crate) fn rewrite_links_and_code<F>(content: &str, mut f: F) -> Result<String, MuninnError>
+where
+    F: FnMut(LinkKind, &str) -> Result<Option<String>, MuninnError>,
+{
+    scan_links(
+        content,
+        0..content.len(),
+        Scan::default(),
+        |kind, target, _| f(kind, target),
+    )
+    .map(|(out, _)| out)
+}
+
+#[derive(Clone, Copy, Default)]
+struct Scan {
+    /// Give a rewritten wikilink without an alias the note's name.
+    add_alias: bool,
+    /// Escape `|` in every wikilink of a table row.
+    escape: bool,
+}
+
+/// Rewrite the links that start in `range` and return that part of `content`. `f` also learns
+/// whether the link is in code. The rest of `content` only tells what is code or a table.
+fn scan_links<F>(
+    content: &str,
+    range: Range<usize>,
+    scan: Scan,
+    mut f: F,
+) -> Result<(String, Vec<LinkSpan>), MuninnError>
+where
+    F: FnMut(LinkKind, &str, bool) -> Result<Option<String>, MuninnError>,
+{
+    let code = LazyCell::new(|| code_ranges(content));
+    let rows = LazyCell::new(|| table_rows(content));
+    let code_end = |at: usize| range_end(&code, at);
+    let whole = content;
+    let content = &whole[..range.end];
     let bytes = content.as_bytes();
-    let mut out = String::with_capacity(content.len());
+    let mut out = String::with_capacity(range.len());
     let mut spans = Vec::new();
-    let mut i = 0;
+    let mut i = range.start;
     while i < bytes.len() {
         // Wikilink or embed: optional leading '!' then "[[".
         let embed = bytes[i] == b'!' && bytes[i + 1..].starts_with(b"[[");
         if bytes[i..].starts_with(b"[[") || embed {
             let open = if embed { i + 1 } else { i };
-            if let Some(close_rel) = find(&bytes[open + 2..], b"]]") {
-                let inner = &content[open + 2..open + 2 + close_rel];
+            let code_end = code_end(i);
+            let limit = code_end.unwrap_or(bytes.len()).min(bytes.len());
+            let inner = bytes
+                .get(open + 2..limit)
+                .and_then(|rest| find(rest, b"]]"))
+                .map(|len| &content[open + 2..open + 2 + len])
+                // No note name has these, so the brackets belong to other text.
+                .filter(|inner| !split_wikilink_inner(inner).0.contains(['\n', '[']));
+            if let Some(inner) = inner {
+                let link_end = open + 2 + inner.len() + 2;
                 let (target, rest) = split_wikilink_inner(inner);
-                match f(LinkKind::Wikilink, target)? {
-                    Some(new) => {
-                        let out_start = out.len();
-                        if embed {
-                            out.push('!');
-                        }
-                        out.push_str("[[");
-                        out.push_str(&new);
-                        out.push_str(rest);
-                        if add_alias
-                            && !rest.contains('|')
-                            && let Some((name, _)) = crate::notes::split(&format!("{new}.md"))
-                        {
-                            out.push_str(if in_table_row(content, i) { "\\|" } else { "|" });
-                            out.push_str(last_segment(name));
-                        }
-                        out.push_str("]]");
-                        spans.push(LinkSpan {
-                            input: (i, open + 2 + close_rel + 2),
-                            output: (out_start, out.len()),
-                        });
+                let new = f(LinkKind::Wikilink, target, code_end.is_some())?;
+                let in_table =
+                    || code_end.is_none() && scan.escape && range_end(&rows, i).is_some();
+                let rest = if rest.contains('|') && in_table() {
+                    escape_pipes(rest)
+                } else {
+                    rest.into()
+                };
+                out.push_str(&content[i..open + 2]);
+                let out_start = out.len() - (open + 2 - i);
+                out.push_str(new.as_deref().unwrap_or(target));
+                out.push_str(&rest);
+                if let Some(new) = new {
+                    if scan.add_alias
+                        && !rest.contains('|')
+                        && let Some((name, _)) = crate::notes::split(&format!("{new}.md"))
+                    {
+                        let row = in_table_row(content, i) || in_table();
+                        out.push_str(if row { "\\|" } else { "|" });
+                        out.push_str(last_segment(name));
                     }
-                    None => out.push_str(&content[i..open + 2 + close_rel + 2]),
+                    spans.push(LinkSpan {
+                        input: (i, link_end),
+                        output: (out_start, out.len() + 2),
+                    });
                 }
-                i = open + 2 + close_rel + 2;
+                out.push_str("]]");
+                i = link_end;
                 continue;
             }
         }
@@ -507,7 +612,7 @@ where
         {
             let (text_end, target, link_end) = parsed;
             if is_rewritable_markdown_target(target) {
-                match f(LinkKind::Markdown, target)? {
+                match f(LinkKind::Markdown, target, code_end(i).is_some())? {
                     Some(new) => {
                         let out_start = out.len();
                         out.push_str(&content[i..text_end]); // "[text]("
@@ -538,7 +643,7 @@ where
 /// Replace the unique occurrence of `search` in the clean (stripped) view of the
 /// stored `raw` content, the same text a reader sees. The matched range widens
 /// to whole links where it cuts through one; only that range is re-expanded by
-/// `expand`, so every other stored byte is kept.
+/// `expand`, which gets the whole edited note and that range, so every other stored byte is kept.
 pub(crate) fn edit_clean_view<E>(
     raw: &str,
     rendered_scope: &str,
@@ -548,11 +653,9 @@ pub(crate) fn edit_clean_view<E>(
     expand: E,
 ) -> Result<String, MuninnError>
 where
-    E: FnOnce(&str) -> Result<String, MuninnError>,
+    E: FnOnce(&str, Range<usize>) -> Result<String, MuninnError>,
 {
-    let (clean, spans) = rewrite_links_with_spans(raw, false, |kind, target| {
-        Ok(strip_target(kind, target, rendered_scope, resolver))
-    })?;
+    let (clean, spans) = strip_with_spans(raw, rendered_scope, resolver, |_| ())?;
     if search.is_empty() {
         return Err(MuninnError::EditSearchNotFound);
     }
@@ -590,11 +693,79 @@ where
     let (raw_lo, raw_hi) = (to_raw(lo), to_raw(hi));
 
     let region = format!("{}{}{}", &clean[lo..start], replace, &clean[end..hi]);
-    // `expand` sees only this part of the line, so tell it when the line is a table row.
-    let row = if in_table_row(&clean, lo) { "|" } else { "" };
-    let expanded = expand(&format!("{row}{region}"))?;
-    let expanded = &expanded[row.len()..];
-    Ok(format!("{}{}{}", &raw[..raw_lo], expanded, &raw[raw_hi..]))
+    let (before, after) = (&raw[..raw_lo], &raw[raw_hi..]);
+    let edited = raw_lo..raw_lo + region.len();
+    let expanded = expand(&format!("{before}{region}{after}"), edited)?;
+    Ok(format!("{before}{expanded}{after}"))
+}
+
+/// The end of the range that contains `at`; `ranges` are sorted and do not overlap.
+fn range_end(ranges: &[Range<usize>], at: usize) -> Option<usize> {
+    let next = ranges.partition_point(|range| range.end <= at);
+    ranges.get(next).filter(|r| r.start <= at).map(|r| r.end)
+}
+
+/// The byte ranges of code blocks and inline code.
+fn code_ranges(content: &str) -> Vec<Range<usize>> {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    // Without the last two, front matter and a footnote's paragraphs could look like code.
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+        | Options::ENABLE_FOOTNOTES;
+    Parser::new_ext(content, options)
+        .into_offset_iter()
+        .filter(|(event, _)| matches!(event, Event::Code(_) | Event::Start(Tag::CodeBlock(_))))
+        .map(|(_, range)| range)
+        .collect()
+}
+
+/// The byte ranges of table rows. A Markdown parser cannot tell: an unescaped `|` in a header
+/// link gives the header more cells than the line below it, and then there is no table.
+fn table_rows(content: &str) -> Vec<Range<usize>> {
+    let mut rows = Vec::new();
+    let mut header: Option<Range<usize>> = None;
+    let mut in_table = false;
+    let mut start = 0;
+    for line in content.split_inclusive('\n') {
+        let range = start..start + line.len();
+        start = range.end;
+        let line = line.trim_start_matches([' ', '\t', '>']).trim_end();
+        if !line.contains('|') {
+            (header, in_table) = (None, false);
+        } else if in_table {
+            rows.push(range);
+        } else if is_delimiter_row(line) && header.is_some() {
+            rows.extend(header.take());
+            in_table = true;
+        } else {
+            header = Some(range);
+        }
+    }
+    rows
+}
+
+/// Whether `line` is the `|---|:-:|` line below a table's header.
+fn is_delimiter_row(line: &str) -> bool {
+    let line = line.strip_prefix('|').unwrap_or(line);
+    let line = line.strip_suffix('|').unwrap_or(line);
+    line.split('|').all(|cell| {
+        let cell = cell.trim();
+        let cell = cell.strip_prefix(':').unwrap_or(cell);
+        let cell = cell.strip_suffix(':').unwrap_or(cell);
+        !cell.is_empty() && cell.bytes().all(|b| b == b'-')
+    })
+}
+
+/// Put a backslash before every `|` that has none.
+fn escape_pipes(rest: &str) -> std::borrow::Cow<'_, str> {
+    let mut out = String::with_capacity(rest.len() + 1);
+    for c in rest.chars() {
+        if c == '|' && !out.ends_with('\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.into()
 }
 
 /// Whether the line up to `at` starts like a table row, possibly inside a quote or callout.

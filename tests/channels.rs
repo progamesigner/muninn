@@ -1241,3 +1241,181 @@ fn an_added_alias_is_escaped_in_a_table_row() {
         "| [[Agents/@/topics/late\\|late]] |"
     );
 }
+
+fn stored(tmp: &TempDir, dir: &str) -> String {
+    let mut files = std::fs::read_dir(tmp.path().join(dir)).unwrap();
+    std::fs::read_to_string(files.next().unwrap().unwrap().path()).unwrap()
+}
+
+/// `[[bin]]` in a TOML example is not a link, on disk or in what a caller reads.
+#[test]
+fn links_in_code_are_kept_as_written() {
+    let body = "[[plan|p]]\n\n```toml\n[[bin]]\n[a](plan.md)\n```\n\n~~~\n[[plan]]\n~~~\n\n> ```\n> [[plan]]\n> ```\n\n\
+        - item\n  ```\n  [[tool.zz.overrides]]\n  ```\n\n    more [[plan|p]]\n\ntext `[[foo.bar]]` ``a ` [[plan]]`` [[plan|p]]\n\n    [[indented]]\n";
+    for (dir, shown) in [
+        ("Agents/@jarvis.tony/code", "Agents/@"),
+        ("Agents/team/code", "Agents/team"),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let tb = toolbox(&tmp, Policy::Namespaced);
+        let note = format!("{shown}/code/n.md");
+        write(&tb, TONY, &format!("{shown}/topics/plan.md"), "plan").unwrap();
+        write(&tb, TONY, &note, body).unwrap();
+        let view = body.replace("[[plan|p]]", &format!("[[{shown}/topics/plan|p]]"));
+        let content = |path: &str| {
+            read(&tb, TONY, path).unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(content(&note), view);
+        let disk = stored(&tmp, dir);
+        assert_eq!(disk.matches("[[plan.").count(), 3, "{disk}");
+        assert!(disk.contains("\n[[bin]]\n[a](plan.md)\n"), "{disk}");
+
+        // Appended text can be inside a block that the note already opened; an edit can too.
+        let args = json!({"path": note, "content": "\n```\n[[one]]\n"});
+        let append = |args: &Value| {
+            let mut args = args.clone();
+            args["append"] = json!(true);
+            call(&tb, TONY, "write_memory_note", args).unwrap();
+        };
+        append(&args);
+        append(&json!({"path": note, "content": "[[two]]\n"}));
+        let entry =
+            json!({"path": note, "content": "[[three]]\n```\n[[plan|p]]\n", "append": true});
+        call(&tb, TONY, "write_memory_notes", json!({"notes": [entry]})).unwrap();
+        let edit = json!({"path": note, "search_string": "[[bin]]", "replace_string": "[[lib]]"});
+        call(&tb, TONY, "edit_memory_note", edit).unwrap();
+        let view = format!(
+            "{}\n```\n[[one]]\n[[two]]\n[[three]]\n```\n[[{shown}/topics/plan|p]]\n",
+            view.replace("[[bin]]", "[[lib]]")
+        );
+        assert_eq!(content(&note), view);
+
+        // A rename changes neither the examples in the moved note nor those that name it.
+        let moved = format!("{shown}/moved/n.md");
+        let args = json!({"path": note, "new_path": moved});
+        call(&tb, TONY, "rename_memory_note", args).unwrap();
+        assert_eq!(content(&moved), view);
+        write(&tb, TONY, &format!("{shown}/code/lib.md"), "lib").unwrap();
+        assert_eq!(content(&moved), view);
+    }
+}
+
+/// A link stored by an older version inside code still must not name a note the reader cannot open.
+#[test]
+fn a_stored_link_in_code_stays_hidden_and_counts_as_no_backlink() {
+    let tmp = TempDir::new().unwrap();
+    let tb = toolbox(&tmp, Policy::Namespaced);
+    write(&tb, TONY, "Agents/@/topics/secret.md", "x").unwrap();
+    let secret = std::fs::read_dir(tmp.path().join("Agents/@jarvis.tony/topics")).unwrap();
+    let file = secret
+        .last()
+        .unwrap()
+        .unwrap()
+        .file_name()
+        .into_string()
+        .unwrap();
+    let target = file.strip_suffix(".md").unwrap();
+    seed(&tmp, "Agents/team/n.md", &format!("`[[{target}|s]]`"));
+    seed(
+        &tmp,
+        "Agents/@jarvis.tony/notes/n.md",
+        &format!("`[[{target}|s]]`"),
+    );
+    let team = read(&tb, TONY, "Agents/team/n.md").unwrap();
+    assert!(
+        !team["content"].as_str().unwrap().contains("secret"),
+        "{team}"
+    );
+    let own = read(&tb, TONY, "Agents/@/notes/n.md").unwrap();
+    assert_eq!(own["content"], "`[[Agents/@/topics/secret|s]]`");
+    let args = json!({"path": "Agents/@/topics/secret.md", "backlinks": true});
+    let note = call(&tb, TONY, "read_memory_note", args)
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert_eq!(note["backlinks"], json!([]));
+}
+
+/// Text that opens `[[` without closing it must not swallow a later example.
+#[test]
+fn an_unclosed_bracket_does_not_reach_into_code() {
+    let tmp = TempDir::new().unwrap();
+    let tb = toolbox(&tmp, Policy::Namespaced);
+    let body =
+        "use [[ in bash\n\n```\n[[bin]]\n```\n\nor [[ as in `[[ -f x ]]`, `[[` and [[/real]]\n";
+    write(&tb, TONY, "Agents/@/notes/n.md", body).unwrap();
+    assert_eq!(
+        read(&tb, TONY, "Agents/@/notes/n.md").unwrap()["content"],
+        body
+    );
+}
+
+/// An unescaped `|` splits the cell, so Muninn escapes it in every link of a table it writes.
+#[test]
+fn a_written_alias_is_escaped_in_a_table() {
+    let tmp = TempDir::new().unwrap();
+    let tb = toolbox(&tmp, Policy::Namespaced);
+    let note = "Agents/@/notes/table.md";
+    write(&tb, TONY, "Agents/@/topics/plan.md", "plan").unwrap();
+    let p = "[[Agents/@/topics/plan";
+    let content = |path: &str| {
+        read(&tb, TONY, path).unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let text = [
+        format!("{p}|a]]\n| no table {p}|a]] |\n"),
+        format!("| {p}|a]] | b |\n|:--|--:|\n"),
+        format!("| {p}|`f` 的事]] | {p}#H|a]] `[[x|y]]` |\n| {p}\\|a]] | ![[/pic.png|a|100]] |\n"),
+        format!("> | a | b |\n> |---|---|\n> | {p}|a]] | [[/gone|a]] |\n"),
+        format!("a | b\n--- | ---\n{p}|a]] | c\n\n{p}|a]]\n"),
+        format!("```\n| a |\n|---|\n| {p}|a]] |\n```\n"),
+    ];
+    write(&tb, TONY, note, &text.join("\n")).unwrap();
+    let expected = [
+        text[0].clone(),
+        format!("| {p}\\|a]] | b |\n|:--|--:|\n"),
+        format!(
+            "| {p}\\|`f` 的事]] | {p}#H\\|a]] `[[x|y]]` |\n| {p}\\|a]] | ![[/pic.png\\|a\\|100]] |\n"
+        ),
+        format!("> | a | b |\n> |---|---|\n> | {p}\\|a]] | [[/gone\\|a]] |\n"),
+        format!("a | b\n--- | ---\n{p}\\|a]] | c\n\n{p}|a]]\n"),
+        text[5].clone(),
+    ];
+    // The third part has no header of its own, so it is only a table when it follows the second.
+    let joined = |parts: &[String]| parts.join("\n");
+    let mut parts = expected.to_vec();
+    parts[2] = text[2].clone();
+    assert_eq!(content(note), joined(&parts));
+
+    // Rows that arrive on their own belong to the table that is already there.
+    let grow = "Agents/@/notes/grow.md";
+    write(&tb, TONY, grow, "| a | b |\n|---|---|\n| old | c |\n").unwrap();
+    let row = |n: &str| format!("| {p}|{n}]] | c |\n");
+    let args = json!({"path": grow, "content": row("one"), "append": true});
+    call(&tb, TONY, "write_memory_note", args).unwrap();
+    let entry = json!({"path": grow, "content": row("two"), "append": true});
+    call(&tb, TONY, "write_memory_notes", json!({"notes": [entry]})).unwrap();
+    let args =
+        json!({"path": grow, "search_string": "old", "replace_string": format!("{p}|new]]")});
+    call(&tb, TONY, "edit_memory_note", args).unwrap();
+    let rows: String = ["new", "one", "two"]
+        .iter()
+        .map(|n| format!("| {p}\\|{n}]] | c |\n"))
+        .collect();
+    assert_eq!(content(grow), format!("| a | b |\n|---|---|\n{rows}"));
+
+    // What a caller reads is what an edit must search for.
+    let args =
+        json!({"path": grow, "search_string": format!("{p}\\|one]]"), "replace_string": "x"});
+    call(&tb, TONY, "edit_memory_note", args).unwrap();
+
+    // The diary has its own path to disk.
+    let args = json!({"content": format!("| a |\n|---|\n| {p}|a]] |")});
+    call(&tb, TONY, "append_diary_entry", args).unwrap();
+    assert!(stored(&tmp, "Agents/@jarvis.tony/diary").contains("\\|a]] |"));
+}

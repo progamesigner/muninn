@@ -903,7 +903,7 @@ impl BacklinkEngine {
 /// layout or to how stored edges are resolved; snapshots carrying another version
 /// are discarded and rebuilt.
 #[cfg(feature = "recall-tantivy")]
-const SNAPSHOT_VERSION: u32 = 5;
+const SNAPSHOT_VERSION: u32 = 6;
 
 /// The snapshot file inside a scope's persisted directory.
 #[cfg(feature = "recall-tantivy")]

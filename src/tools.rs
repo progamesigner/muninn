@@ -872,12 +872,14 @@ impl Toolbox {
         Ok(())
     }
 
-    /// Apply the write-side link transform to `content` for a note at `vpath`.
+    /// Apply the write-side link transform to the text at `written` in `note`, the whole note at
+    /// `vpath` as it will be, and return that text.
     fn expand_links_for(
         &self,
         scope: &Caller,
         vpath: &VirtualPath,
-        content: &str,
+        note: &str,
+        written: std::ops::Range<usize>,
     ) -> Result<String, MuninnError> {
         let resolver = self.storage.resolver();
         let region = resolver.detect_region(vpath);
@@ -886,7 +888,20 @@ impl Toolbox {
         if !index.contains(vpath.as_str().strip_suffix(".md").unwrap_or(vpath.as_str())) {
             index.insert(vpath.as_str(), region)
         }
-        crate::wikilink::expand_links(content, scope, region, resolver, &index)
+        crate::wikilink::expand_written(note, written, scope, region, resolver, &index)
+    }
+
+    /// `existing` with `content` appended, its links expanded.
+    fn append_links_for(
+        &self,
+        scope: &Caller,
+        vpath: &VirtualPath,
+        existing: &str,
+        content: &str,
+    ) -> Result<String, MuninnError> {
+        let note = format!("{existing}{content}");
+        let expanded = self.expand_links_for(scope, vpath, &note, existing.len()..note.len())?;
+        Ok(format!("{existing}{expanded}"))
     }
 
     fn strip_links_for(&self, scope: &str, content: &str) -> String {
@@ -1273,7 +1288,12 @@ impl Toolbox {
         // reports its policy error rather than a leak-guard `write_denied`.
         let region = self.storage.resolver().detect_region(&vpath);
         self.gate_write(&scope, region, &vpath)?;
-        let expanded = self.expand_links_for(&scope, &vpath, &raw_content)?;
+        // Appended text is expanded with the note it joins, under the write lock.
+        let expanded = if append {
+            String::new()
+        } else {
+            self.expand_links_for(&scope, &vpath, &raw_content, 0..raw_content.len())?
+        };
         if let Some(spec) = core_spec
             && !append
         {
@@ -1299,10 +1319,9 @@ impl Toolbox {
         self.gated_write(&scope, &vpath, |physical, storage| {
             if append {
                 storage.read_modify_write(physical, |current| {
-                    let combined = match current {
-                        Some(existing) => format!("{existing}{expanded}"),
-                        None => expanded.clone(),
-                    };
+                    let existing = current.unwrap_or_default();
+                    let combined =
+                        self.append_links_for(&scope, &vpath, &existing, &raw_content)?;
                     if let Some(spec) = core_spec {
                         let clean_combined = self.strip_links_for(&scope, &combined);
                         Self::check_core_bounds(spec, &clean_combined, &combined)?;
@@ -1401,20 +1420,23 @@ impl Toolbox {
                 });
             }
             self.gate_write(&scope, region, &vpath)?;
-            let content =
-                crate::wikilink::expand_links(&raw_content, &scope, region, resolver, &index)?;
             let physical = resolver.resolve(&scope, &vpath)?;
             if !self.storage.is_visible(&physical) {
                 return Err(MuninnError::PathNotPermitted {
                     virtual_path: vpath.as_str().to_string(),
                 });
             }
-            // Writing repeats both checks, but failing there would leave earlier entries applied.
-            self.storage.unmask(&physical, &physical, &content)?;
             let existing = match append.then(|| self.storage.read(&physical)).transpose() {
                 Err(MuninnError::NotFound { .. }) => None,
                 other => other?,
             };
+            let before = existing.as_deref().unwrap_or_default();
+            let note = format!("{before}{raw_content}");
+            let written = before.len()..note.len();
+            let content =
+                crate::wikilink::expand_written(&note, written, &scope, region, resolver, &index)?;
+            // Writing repeats both checks, but failing there would leave earlier entries applied.
+            self.storage.unmask(&physical, &physical, &content)?;
             if let Some(spec) = core_spec {
                 if append {
                     let combined_clean = match existing {
@@ -1513,10 +1535,14 @@ impl Toolbox {
         }
 
         let compute_next = |raw: &str| -> Result<String, MuninnError> {
-            let next =
-                crate::wikilink::edit_clean_view(raw, &scope, resolver, &search, &replace, |s| {
-                    self.expand_links_for(&scope, &vpath, s)
-                })?;
+            let next = crate::wikilink::edit_clean_view(
+                raw,
+                &scope,
+                resolver,
+                &search,
+                &replace,
+                |s, at| self.expand_links_for(&scope, &vpath, s, at),
+            )?;
             if let Some(spec) = core_spec {
                 let clean_next = self.strip_links_for(&scope, &next);
                 Self::check_core_bounds(spec, &clean_next, &next)?;
@@ -1936,7 +1962,6 @@ impl Toolbox {
 
         let region = self.storage.resolver().detect_region(&vpath);
         self.gate_write(&scope, region, &vpath)?;
-        let content = self.expand_links_for(&scope, &vpath, &content)?;
         let resolver = self.storage.resolver();
         let physical = resolver.resolve(&scope, &vpath)?;
         if !self.storage.is_visible(&physical) {
@@ -1945,10 +1970,11 @@ impl Toolbox {
             });
         }
         let written = self.storage.read_modify_write(&physical, |current| {
-            Ok(match current {
-                Some(existing) => format!("{existing}\n{heading}\n{content}\n"),
-                None => format!("# {date}\n\n{heading}\n{content}\n"),
-            })
+            let before = match current {
+                Some(existing) => format!("{existing}\n{heading}\n"),
+                None => format!("# {date}\n\n{heading}\n"),
+            };
+            self.append_links_for(&scope, &vpath, &before, &format!("{content}\n"))
         })?;
         self.recall_on_write(&scope, region, &physical);
         self.backlinks_on_write(&scope, region, &physical);
@@ -2555,17 +2581,17 @@ fn build_tools(scheme: &Scheme, recall_enabled: bool) -> Vec<Tool> {
         ),
         tool(
             "write_memory_note",
-            "Atomically write or append (`append: true`) a note. Supports optional `expected_version` or `expected_absent: true` CAS (required for `AGENTS.md`).",
+            "Atomically write or append (`append: true`) a note. Supports optional `expected_version` or `expected_absent: true` CAS (required for `AGENTS.md`). In table rows, `|` inside a `[[link]]` is stored as `\\|`, so the note reads back that way.",
             merge_schema(scheme, fields_schema::<WriteFields>()),
         ),
         tool(
             "write_memory_notes",
-            "Write 1 to 20 notes in one call, validated all-or-nothing before writes; supports cross-links within the batch. Cannot target `AGENTS.md`.",
+            "Write 1 to 20 notes in one call, validated all-or-nothing before writes; supports cross-links within the batch. In table rows, `|` inside a `[[link]]` is stored as `\\|`. Cannot target `AGENTS.md`.",
             merge_schema(scheme, fields_schema::<BatchWriteFields>()),
         ),
         tool(
             "edit_memory_note",
-            "Atomically replace the unique occurrence of `search_string` in a note. Supports optional `expected_version` CAS (required for `AGENTS.md`).",
+            "Atomically replace the unique occurrence of `search_string` in a note. Supports optional `expected_version` CAS (required for `AGENTS.md`). Copy `search_string` from what a read returns: in table rows, `|` inside a `[[link]]` is stored as `\\|`.",
             merge_schema(scheme, fields_schema::<EditFields>()),
         ),
         tool(
