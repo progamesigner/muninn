@@ -712,11 +712,25 @@ fn code_ranges(content: &str) -> Vec<Range<usize>> {
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
         | Options::ENABLE_FOOTNOTES;
-    Parser::new_ext(content, options)
-        .into_offset_iter()
-        .filter(|(event, _)| matches!(event, Event::Code(_) | Event::Start(Tag::CodeBlock(_))))
-        .map(|(_, range)| range)
-        .collect()
+    let mut ranges = Vec::new();
+    let mut row_end = 0;
+    for (event, range) in Parser::new_ext(content, options).into_offset_iter() {
+        match event {
+            // The parser ends code at a `|`, but there it may belong to a link: read the row whole.
+            Event::Start(Tag::TableHead | Tag::TableRow) => {
+                row_end = range.end;
+                let row = Parser::new(&content[range.clone()]).into_offset_iter();
+                ranges.extend(
+                    row.filter(|(event, _)| matches!(event, Event::Code(_)))
+                        .map(|(_, code)| range.start + code.start..range.start + code.end),
+                );
+            }
+            Event::Code(_) if range.start >= row_end => ranges.push(range),
+            Event::Start(Tag::CodeBlock(_)) => ranges.push(range),
+            _ => {}
+        }
+    }
+    ranges
 }
 
 /// The byte ranges of table rows. A Markdown parser cannot tell: an unescaped `|` in a header

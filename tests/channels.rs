@@ -1339,6 +1339,25 @@ fn a_stored_link_in_code_stays_hidden_and_counts_as_no_backlink() {
     assert_eq!(note["backlinks"], json!([]));
 }
 
+/// The `|` of a link example also separates cells, which must not hide that it is in code.
+#[test]
+fn links_in_code_in_a_table_are_kept_as_written() {
+    let tmp = TempDir::new().unwrap();
+    let tb = toolbox(&tmp, Policy::Namespaced);
+    write(&tb, TONY, "Agents/@/topics/plan.md", "plan").unwrap();
+    let p = "[[Agents/@/topics/plan";
+    let code = "`[[a|b]]` | `x` ``[[c|d]] ` [[e]]``";
+    let body = |bar: &str| {
+        format!(
+            "| {code} | {p}{bar}p]] |\n|---|---|\n| {p}{bar}`f` p]] | {code} {p}{bar}p]] |\n\n\
+             > | a |\n> |---|\n> | {code} {p}{bar}p]] |\n\na | b\n--|--\n{code} | {p}{bar}p]]\n"
+        )
+    };
+    write(&tb, TONY, "Agents/@/notes/n.md", &body("|")).unwrap();
+    let note = read(&tb, TONY, "Agents/@/notes/n.md").unwrap();
+    assert_eq!(note["content"], body("\\|"));
+}
+
 /// Text that opens `[[` without closing it must not swallow a later example.
 #[test]
 fn an_unclosed_bracket_does_not_reach_into_code() {
