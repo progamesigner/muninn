@@ -54,12 +54,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once};
 #[cfg(any(test, feature = "recall-tantivy"))]
 use std::time::Duration;
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
+#[cfg(any(test, feature = "recall-tantivy"))]
+use std::time::SystemTime;
 
 use crate::config::RecallConfig;
 use crate::error::MuninnError;
 use crate::path::{PathResolver, PhysicalPath, VirtualPath};
 use crate::policy::Region;
+use crate::source::SourceMeta;
 use crate::storage::{LinkIndex, Storage};
 use crate::wikilink;
 
@@ -118,8 +121,7 @@ struct ReferrerEdges {
 struct FileMeta {
     /// The note's clean virtual path (extension retained).
     vpath: String,
-    mtime: SystemTime,
-    size: u64,
+    source: SourceMeta,
     // None when loaded from an older snapshot that did not store link IDs.
     referenced_ids: Option<Vec<String>>,
 }
@@ -704,13 +706,13 @@ impl BacklinkEngine {
         for (physical, vpath) in &current_entries {
             let key = physical.as_path().to_path_buf();
             seen.insert(key.clone(), ());
-            let Ok(meta) = std::fs::metadata(physical.as_path()) else {
+            let Ok(mut source) = SourceMeta::stat(storage, physical) else {
                 continue;
             };
-            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            let size = meta.len();
-            let prev = sb.manifest.get(&key);
-            let unchanged = prev.is_some_and(|p| p.mtime == mtime && p.size == size);
+            let mut prev = sb.manifest.get_mut(&key);
+            let unchanged = prev.as_deref_mut().is_some_and(|p| {
+                p.vpath == *vpath && p.source.unchanged(source, storage, physical)
+            });
             let affected = full_rescan
                 || catalog_diff
                     .as_ref()
@@ -719,6 +721,7 @@ impl BacklinkEngine {
                 continue;
             }
             if let Ok(body) = storage.read(physical) {
+                source.record(&body);
                 self.ingested.fetch_add(1, Ordering::AcqRel);
                 let from = referrer_region(resolver, vpath);
                 let (edges, ids) =
@@ -728,8 +731,7 @@ impl BacklinkEngine {
                     key,
                     FileMeta {
                         vpath: vpath.clone(),
-                        mtime,
-                        size,
+                        source,
                         referenced_ids: Some(ids),
                     },
                 );
@@ -842,15 +844,14 @@ impl BacklinkEngine {
             return;
         };
         let clean = vpath.strip_suffix(".md").unwrap_or(&vpath).to_string();
-        match std::fs::metadata(physical.as_path()) {
-            Ok(meta) => {
-                let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                let size = meta.len();
+        match SourceMeta::stat(storage, physical) {
+            Ok(mut source) => {
                 let is_new = !sb.forward.contains(&clean);
                 if is_new {
                     sb.forward.insert(&vpath, region);
                 }
                 if let Ok(body) = storage.read(physical) {
+                    source.record(&body);
                     self.ingested.fetch_add(1, Ordering::AcqRel);
                     let (edges, ids) =
                         compute_link_edges(&body, &sb.scope, region, resolver, &sb.forward);
@@ -859,8 +860,7 @@ impl BacklinkEngine {
                         key,
                         FileMeta {
                             vpath: vpath.clone(),
-                            mtime,
-                            size,
+                            source,
                             referenced_ids: Some(ids),
                         },
                     );
@@ -903,7 +903,7 @@ impl BacklinkEngine {
 /// layout or to how stored edges are resolved; snapshots carrying another version
 /// are discarded and rebuilt.
 #[cfg(feature = "recall-tantivy")]
-const SNAPSHOT_VERSION: u32 = 7;
+const SNAPSHOT_VERSION: u32 = 8;
 
 /// The snapshot file inside a scope's persisted directory.
 #[cfg(feature = "recall-tantivy")]
@@ -933,6 +933,8 @@ struct NoteRecord {
     mtime_secs: u64,
     mtime_nanos: u32,
     size: u64,
+    identity: [u64; 3],
+    checksum: u64,
     /// Resolved out-edge targets (clean paths, `.md` stripped).
     targets: Vec<String>,
     /// Raw link-target basenames (shift-detection keys).
@@ -1053,9 +1055,13 @@ impl BacklinkEngine {
                         physical.as_path().to_path_buf(),
                         FileMeta {
                             vpath: rec.vpath,
-                            mtime: SystemTime::UNIX_EPOCH
-                                + Duration::new(rec.mtime_secs, rec.mtime_nanos),
-                            size: rec.size,
+                            source: SourceMeta {
+                                mtime: SystemTime::UNIX_EPOCH
+                                    + Duration::new(rec.mtime_secs, rec.mtime_nanos),
+                                size: rec.size,
+                                identity: rec.identity,
+                                checksum: rec.checksum,
+                            },
                             referenced_ids: rec.referenced_ids,
                         },
                     );
@@ -1090,6 +1096,7 @@ impl BacklinkEngine {
                 continue;
             };
             let (mtime_secs, mtime_nanos) = meta
+                .source
                 .mtime
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .map(|d| (d.as_secs(), d.subsec_nanos()))
@@ -1098,7 +1105,9 @@ impl BacklinkEngine {
                 vpath: meta.vpath.clone(),
                 mtime_secs,
                 mtime_nanos,
-                size: meta.size,
+                size: meta.source.size,
+                identity: meta.source.identity,
+                checksum: meta.source.checksum,
                 targets: edges.targets.iter().cloned().collect(),
                 basenames: edges.basenames.iter().cloned().collect(),
                 referenced_ids: meta.referenced_ids.clone(),
@@ -1988,9 +1997,6 @@ mod tests {
         names
     }
 
-    /// Restarting over an unchanged vault must read no note content at all: the
-    /// manifest recovered from the persisted snapshot makes every file compare
-    /// equal under the stat-diff.
     #[cfg(feature = "recall-tantivy")]
     #[test]
     fn restart_over_an_unchanged_vault_reindexes_nothing() {
@@ -2008,7 +2014,7 @@ mod tests {
         assert_eq!(
             warm.ingested_count(),
             0,
-            "a restart over an unchanged vault must not re-read any note"
+            "a restart over an unchanged vault must not reindex any note"
         );
         let after = warm.backlinks("jarvis.tony", "Agents/@/topics/rust");
         assert_eq!(before, after);
@@ -2167,7 +2173,7 @@ mod tests {
         assert_eq!(
             warm.ingested_count(),
             0,
-            "a restart must not re-read any note"
+            "a restart must not reindex any note"
         );
     }
 
@@ -2222,6 +2228,35 @@ mod tests {
         let rust = warm.backlinks("jarvis.tony", "Agents/@/topics/rust");
         assert!(!rust.contains(&"Agents/@/notes/md.md".to_string()));
         assert_eq!(rust, vec!["Agents/@/notes/memo.md"]);
+    }
+
+    #[cfg(feature = "recall-tantivy")]
+    #[test]
+    fn old_link_parser_snapshots_are_discarded_even_for_unchanged_files() {
+        let vault = fixture_vault();
+        let index = TempDir::new().unwrap();
+        let open = || persisted_engine(vault.path(), Some(index.path()), 256, "<agent>.<user>");
+        open().warm();
+        for file in walk_files(index.path()) {
+            if file.file_name().is_some_and(|n| n == SNAPSHOT_FILE) {
+                let mut snap: ScopeSnapshot =
+                    serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+                snap.version = 7;
+                for note in &mut snap.notes {
+                    note.targets.clear();
+                }
+                std::fs::write(file, serde_json::to_vec(&snap).unwrap()).unwrap();
+            }
+        }
+        let engine = open();
+        engine.warm();
+        assert_eq!(engine.ingested_count(), 10);
+        assert_eq!(
+            engine
+                .backlinks("jarvis.tony", "Agents/@/topics/rust")
+                .len(),
+            2
+        );
     }
 
     /// A damaged snapshot is discarded rather than trusted or fatal.

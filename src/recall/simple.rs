@@ -160,6 +160,8 @@ mod tests {
     fn meta() -> SourceMeta {
         SourceMeta {
             mtime: std::time::SystemTime::UNIX_EPOCH,
+            identity: [0; 3],
+            checksum: 0,
             size: 0,
         }
     }

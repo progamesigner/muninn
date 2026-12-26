@@ -9,7 +9,7 @@
 //! parsed at index time and stored as JSON for filtering.
 //!
 //! Persistence carries its own manifest: every document records its source file's
-//! mtime and size in the index, so opening a persisted index recovers exactly the
+//! freshness metadata in the index, so opening a persisted index recovers exactly the
 //! stat-diff bookkeeping the engine needs — no sidecar file, and tantivy's atomic
 //! commits keep index and manifest impossible to desync. Any failure along the
 //! persistent open path (unreadable directory, schema mismatch, held writer lock,
@@ -118,6 +118,8 @@ struct Fields {
     props_json: Field,
     mtime: Field,
     size: Field,
+    identity: [Field; 3],
+    checksum: Field,
 }
 
 /// Build the recall schema. Any change here must bump
@@ -143,12 +145,12 @@ fn schema() -> Schema {
     builder.add_text_field("body", text | STORED);
     // `props_json`: the serialized frontmatter properties, stored for post-filtering.
     builder.add_text_field("props_json", STORED);
-    // `mtime`/`size`: the source file's stat metadata. Never queried — they exist
-    // only to rebuild the reconcile manifest when a persisted index is reopened, so
-    // they are columnar (`FAST`) rather than stored: recovery then reads three
-    // columns instead of decompressing every document's body.
+    // Recover the manifest without decompressing stored bodies.
     builder.add_u64_field("mtime", FAST);
     builder.add_u64_field("size", FAST);
+    for name in ["device", "inode", "ctime", "checksum"] {
+        builder.add_u64_field(name, FAST);
+    }
     builder.build()
 }
 
@@ -162,6 +164,12 @@ impl Fields {
             props_json: schema.get_field("props_json")?,
             mtime: schema.get_field("mtime")?,
             size: schema.get_field("size")?,
+            identity: [
+                schema.get_field("device")?,
+                schema.get_field("inode")?,
+                schema.get_field("ctime")?,
+            ],
+            checksum: schema.get_field("checksum")?,
         })
     }
 }
@@ -329,13 +337,7 @@ impl TantivyIndex {
         self.reader.reload()
     }
 
-    /// Read `(clean_path, mtime, size)` off every live document, straight from the
-    /// columnar fast fields. No note body is decompressed and nothing is
-    /// re-tokenized, which is what makes a reopen cheap next to a rebuild — reading
-    /// the same three values out of the document store instead costs roughly the
-    /// same as re-reading the vault, because the store holds each body alongside
-    /// them. A document whose metadata is unreadable is skipped; the caller's
-    /// stat-diff then treats that file as changed and re-indexes it.
+    /// Recover the live documents from fast fields without reading their bodies.
     fn recover_manifest(&self) -> Result<Vec<RecoveredDoc>, TantivyError> {
         let searcher = self.reader.searcher();
         let mut out = Vec::with_capacity(searcher.num_docs() as usize);
@@ -348,16 +350,33 @@ impl TantivyIndex {
             };
             let mtimes = fast.u64("mtime")?;
             let sizes = fast.u64("size")?;
+            let devices = fast.u64("device")?;
+            let inodes = fast.u64("inode")?;
+            let times = fast.u64("ctime")?;
+            let checksums = fast.u64("checksum")?;
             let alive = segment.alive_bitset();
             for doc in 0..segment.max_doc() {
                 if alive.is_some_and(|bitset| !bitset.is_alive(doc)) {
                     continue;
                 }
-                let (Some(ord), Some(mtime), Some(size)) = (
+                let (
+                    Some(ord),
+                    Some(mtime),
+                    Some(size),
+                    Some(device),
+                    Some(inode),
+                    Some(ctime),
+                    Some(checksum),
+                ) = (
                     paths.term_ords(doc).next(),
                     mtimes.first(doc),
                     sizes.first(doc),
-                ) else {
+                    devices.first(doc),
+                    inodes.first(doc),
+                    times.first(doc),
+                    checksums.first(doc),
+                )
+                else {
                     continue;
                 };
                 clean_path.clear();
@@ -368,6 +387,8 @@ impl TantivyIndex {
                     clean_path: clean_path.clone(),
                     meta: SourceMeta {
                         mtime: nanos_to_mtime(mtime),
+                        identity: [device, inode, ctime],
+                        checksum,
                         size,
                     },
                 });
@@ -452,6 +473,10 @@ impl BackendIndex for TantivyIndex {
         doc.add_text(self.fields.props_json, &props_json);
         doc.add_u64(self.fields.mtime, mtime_to_nanos(meta.mtime));
         doc.add_u64(self.fields.size, meta.size);
+        for (field, value) in self.fields.identity.into_iter().zip(meta.identity) {
+            doc.add_u64(field, value);
+        }
+        doc.add_u64(self.fields.checksum, meta.checksum);
         if let Err(err) = writer.add_document(doc) {
             self.fail(err);
         }
@@ -746,6 +771,8 @@ mod tests {
     fn meta(secs: u64, size: u64) -> SourceMeta {
         SourceMeta {
             mtime: SystemTime::UNIX_EPOCH + Duration::from_secs(secs),
+            identity: [1, 2, 3],
+            checksum: 4,
             size,
         }
     }
@@ -958,6 +985,8 @@ mod tests {
         let written = SourceMeta {
             mtime: stat.modified().unwrap(),
             size: stat.len(),
+            identity: [11, 22, 33],
+            checksum: 44,
         };
 
         {
@@ -974,8 +1003,7 @@ mod tests {
         let (idx, recovered) = TantivyIndex::new(Some(dir), false);
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].clean_path, "Agents/topics/rust.md");
-        assert_eq!(recovered[0].meta.mtime, written.mtime);
-        assert_eq!(recovered[0].meta.size, written.size);
+        assert_eq!(recovered[0].meta, written);
         // The documents themselves came back too, queryable without re-indexing.
         let scan = idx.query(&compiled(Some("borrow"), None, vec![]), usize::MAX);
         assert_eq!(scan.hits.len(), 1);

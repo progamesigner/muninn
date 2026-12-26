@@ -12,8 +12,7 @@
 //! sets `MUNINN_RECALL_INDEX_DIR` under the tantivy backend. With persistence on,
 //! each region's index is memory-mapped under that directory and its reconcile
 //! manifest is recovered from the index itself on open (see [`persist`] and the
-//! tantivy backend), so a restart re-reads only what changed while the server was
-//! down instead of the whole vault.
+//! tantivy backend), so a restart can skip reindexing unchanged notes.
 //!
 //! The backend is configurable. The default [`SimpleIndex`] supports
 //! case-insensitive substring and regex matching; the opt-in tantivy backend (the
@@ -40,6 +39,7 @@ use crate::config::{RecallBackendKind, RecallConfig};
 use crate::error::MuninnError;
 use crate::path::PhysicalPath;
 use crate::policy::Region;
+use crate::source::SourceMeta;
 use crate::storage::{Cursor, Storage};
 
 /// The maximum number of snippets returned per hit.
@@ -140,16 +140,6 @@ pub(crate) struct CompiledQuery {
     pub filters: Vec<PropertyFilter>,
 }
 
-/// The source file's stat metadata, handed to the backend alongside the body. A
-/// disk-backed backend stores it so the manifest can be recovered when the index is
-/// reopened; in-memory backends ignore it.
-#[cfg_attr(not(feature = "recall-tantivy"), allow(dead_code))]
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct SourceMeta {
-    pub mtime: SystemTime,
-    pub size: u64,
-}
-
 /// One document read back out of a persisted index, used to seed a region's
 /// reconcile manifest before its first stat-diff.
 #[cfg_attr(not(feature = "recall-tantivy"), allow(dead_code))]
@@ -197,8 +187,7 @@ pub(crate) trait BackendIndex: Send {
 /// Per-file metadata used for stat-diff reconciliation.
 struct FileMeta {
     clean_path: String,
-    mtime: SystemTime,
-    size: u64,
+    source: SourceMeta,
     // None when seeded from a persisted index without reading the body.
     referenced_ids: Option<Vec<String>>,
 }
@@ -251,6 +240,7 @@ impl Touched {
 struct RegionIndex {
     region: IndexRegion,
     manifest: BTreeMap<PathBuf, FileMeta>,
+    unresolved: Vec<String>,
     backend: Box<dyn BackendIndex>,
     catalog_revision: Option<[u8; 32]>,
     catalog_paths: Option<HashMap<String, camino::Utf8PathBuf>>,
@@ -654,7 +644,7 @@ impl RecallEngine {
                     push_normalized(&mut merged, scan.hits);
                 }
                 for meta in idx.manifest.values() {
-                    mtimes.insert(meta.clean_path.clone(), meta.mtime);
+                    mtimes.insert(meta.clean_path.clone(), meta.source.mtime);
                 }
             }
         }
@@ -674,7 +664,7 @@ impl RecallEngine {
                     push_normalized(&mut merged, scan.hits);
                 }
                 for meta in idx.manifest.values() {
-                    mtimes.insert(meta.clean_path.clone(), meta.mtime);
+                    mtimes.insert(meta.clean_path.clone(), meta.source.mtime);
                 }
             }
         }
@@ -688,7 +678,7 @@ impl RecallEngine {
                 push_normalized(&mut merged, scan.hits);
             }
             for meta in idx.manifest.values() {
-                mtimes.insert(meta.clean_path.clone(), meta.mtime);
+                mtimes.insert(meta.clean_path.clone(), meta.source.mtime);
             }
         }
         if let Some(started) = retry {
@@ -788,6 +778,8 @@ impl RecallEngine {
         let mut manifest = BTreeMap::new();
         #[cfg_attr(not(feature = "distributed"), allow(unused_mut))]
         let mut catalog_paths = None;
+        #[cfg_attr(not(feature = "recall-tantivy"), allow(unused_mut))]
+        let mut unresolved = Vec::new();
         let backend: Box<dyn BackendIndex> = match self.effective {
             RecallBackendKind::Simple => Box::new(simple::SimpleIndex::default()),
             #[cfg(feature = "recall-tantivy")]
@@ -798,7 +790,7 @@ impl RecallEngine {
                 #[cfg(not(feature = "distributed"))]
                 let staged = false;
                 let (index, recovered) = tantivy::TantivyIndex::new(dir, staged);
-                manifest = self.seed_manifest(&region, recovered);
+                manifest = self.seed_manifest(&region, recovered, &mut unresolved);
                 #[cfg(feature = "distributed")]
                 let mut index = index;
                 #[cfg(feature = "distributed")]
@@ -825,6 +817,7 @@ impl RecallEngine {
         RegionIndex {
             region,
             manifest,
+            unresolved,
             catalog_revision,
             catalog_paths,
             backend,
@@ -835,15 +828,13 @@ impl RecallEngine {
     }
 
     /// Turn documents recovered from a persisted index into a reconcile manifest.
-    /// The manifest is keyed by physical path, so each recovered clean path is run
-    /// back through the resolver — the same mapping `current_files` applies — and an
-    /// entry that no longer resolves is dropped (the file is then simply absent from
-    /// the diff's "unchanged" set and gets re-indexed or removed).
+    /// Unresolved paths have no physical key, so queue their removal separately.
     #[cfg(feature = "recall-tantivy")]
     fn seed_manifest(
         &self,
         region: &IndexRegion,
         recovered: Vec<RecoveredDoc>,
+        unresolved: &mut Vec<String>,
     ) -> BTreeMap<PathBuf, FileMeta> {
         let snapshot = uses_catalog(region).then(|| self.storage.scan_snapshot());
         let resolver = snapshot
@@ -858,17 +849,18 @@ impl RecallEngine {
         let mut manifest = BTreeMap::new();
         for doc in recovered {
             let Ok(vpath) = crate::path::VirtualPath::new(&doc.clean_path) else {
+                unresolved.push(doc.clean_path);
                 continue;
             };
             let Ok(physical) = resolver.resolve(scope, &vpath) else {
+                unresolved.push(doc.clean_path);
                 continue;
             };
             manifest.insert(
                 physical.as_path().to_path_buf(),
                 FileMeta {
                     clean_path: doc.clean_path,
-                    mtime: doc.meta.mtime,
-                    size: doc.meta.size,
+                    source: doc.meta,
                     referenced_ids: None,
                 },
             );
@@ -916,7 +908,7 @@ impl RecallEngine {
                     return;
                 }
             };
-            idx.manifest = self.seed_manifest(&idx.region, recovered);
+            idx.manifest = self.seed_manifest(&idx.region, recovered, &mut idx.unresolved);
             idx.catalog_revision = tracks_catalog.then(|| idx.backend.revision()).flatten();
             idx.catalog_paths = None;
         }
@@ -977,8 +969,10 @@ fn read_for_index(
     idx: &RegionIndex,
     physical: &PhysicalPath,
     storage: &Storage,
+    source: &mut SourceMeta,
 ) -> Result<(String, Vec<String>), MuninnError> {
     let body = storage.read(physical)?;
+    source.record(&body);
     Ok(match &idx.region {
         IndexRegion::Scoped(scope) => {
             crate::wikilink::strip_links_with_ids(&body, scope, storage.resolver())
@@ -1012,8 +1006,7 @@ fn current_files(idx: &RegionIndex, storage: &Storage) -> Vec<(PhysicalPath, Str
 }
 
 /// Stat-diff reconcile: upsert new/changed files, drop deleted ones. `ingested`
-/// counts the bodies actually read, so a restart over a persisted index can be
-/// asserted to read nothing.
+/// counts reindexed bodies, excluding checksum verification.
 fn reconcile_with(idx: &mut RegionIndex, storage: &Storage, ingested: &AtomicU64) {
     let tracks_catalog = uses_catalog(&idx.region);
     let current = current_files(idx, storage);
@@ -1036,18 +1029,21 @@ fn reconcile_with(idx: &mut RegionIndex, storage: &Storage, ingested: &AtomicU64
     };
     let full_rescan = revision_changed && catalog_diff.is_none();
     let mut seen: BTreeMap<PathBuf, ()> = BTreeMap::new();
-    let mut dirty = false;
+    let mut dirty = !idx.unresolved.is_empty();
+    for path in idx.unresolved.drain(..) {
+        idx.backend.remove(&path);
+    }
 
     for (physical, clean) in &current {
         let key = physical.as_path().to_path_buf();
         seen.insert(key.clone(), ());
-        let meta = std::fs::metadata(physical.as_path());
-        let (mtime, size) = match meta {
-            Ok(m) => (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()),
-            Err(_) => continue,
+        let Ok(mut source) = SourceMeta::stat(storage, physical) else {
+            continue;
         };
-        let prev = idx.manifest.get(&key);
-        let unchanged = prev.is_some_and(|p| p.mtime == mtime && p.size == size);
+        let mut prev = idx.manifest.get_mut(&key);
+        let unchanged = prev.as_deref_mut().is_some_and(|p| {
+            p.clean_path == *clean && p.source.unchanged(source, storage, physical)
+        });
         let affected = full_rescan
             || catalog_diff
                 .as_ref()
@@ -1055,15 +1051,14 @@ fn reconcile_with(idx: &mut RegionIndex, storage: &Storage, ingested: &AtomicU64
         if unchanged && !affected {
             continue;
         }
-        if let Ok((body, ids)) = read_for_index(idx, physical, storage) {
+        if let Ok((body, ids)) = read_for_index(idx, physical, storage, &mut source) {
             ingested.fetch_add(1, Ordering::AcqRel);
-            idx.backend.upsert(clean, &body, SourceMeta { mtime, size });
+            idx.backend.upsert(clean, &body, source);
             idx.manifest.insert(
                 key,
                 FileMeta {
                     clean_path: clean.clone(),
-                    mtime,
-                    size,
+                    source,
                     referenced_ids: Some(ids),
                 },
             );
@@ -1138,27 +1133,24 @@ fn apply_path_with(
     ingested: &AtomicU64,
 ) {
     let key = physical.as_path().to_path_buf();
-    match std::fs::metadata(physical.as_path()) {
-        Ok(m) => {
-            let mtime = m.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            let size = m.len();
+    match SourceMeta::stat(storage, physical) {
+        Ok(mut source) => {
             // Recompute the clean path for the manifest entry.
             let clean = idx
                 .manifest
                 .get(&key)
                 .map(|meta| meta.clean_path.clone())
                 .or_else(|| clean_path_for(idx, physical, storage));
-            if let (Some(clean), Ok((body, ids))) = (clean, read_for_index(idx, physical, storage))
+            if let (Some(clean), Ok((body, ids))) =
+                (clean, read_for_index(idx, physical, storage, &mut source))
             {
                 ingested.fetch_add(1, Ordering::AcqRel);
-                idx.backend
-                    .upsert(&clean, &body, SourceMeta { mtime, size });
+                idx.backend.upsert(&clean, &body, source);
                 idx.manifest.insert(
                     key,
                     FileMeta {
                         clean_path: clean,
-                        mtime,
-                        size,
+                        source,
                         referenced_ids: Some(ids),
                     },
                 );
@@ -1291,6 +1283,22 @@ mod tests {
         (tmp, engine)
     }
 
+    #[test]
+    fn preserved_stamp_checksum_catches_identical_stat_values() {
+        let (_vault, engine) = engine();
+        let storage = &engine.storage;
+        let path = crate::path::VirtualPath::new("Actions/release.md").unwrap();
+        let note = storage.resolver().resolve("", &path).unwrap();
+        let mut current = SourceMeta::stat(storage, &note).unwrap();
+        current.checksum = 1;
+        let mut cached = current;
+        let body = storage.read(&note).unwrap();
+        cached.record(&body);
+        assert!(cached.unchanged(current, storage, &note));
+        std::fs::write(note.as_path(), "x".repeat(body.len())).unwrap();
+        assert!(!cached.unchanged(current, storage, &note));
+    }
+
     /// A watcher event must reach every index, not just the one the next query
     /// happens to open: another scope's query may run first.
     #[test]
@@ -1298,6 +1306,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let note = tmp.child("Agents/@jarvis.sam/topics/plan.6493cb8aa0cf84d7.md");
         note.write_str("old words").unwrap();
+        set_mtime(note.path(), 9000);
         tmp.child("Agents/@jarvis.tony/topics/x.962d0d3f45a258fb.md")
             .write_str("tony")
             .unwrap();
@@ -1337,7 +1346,8 @@ mod tests {
                 .is_empty()
         );
 
-        note.write_str("fresh words").unwrap();
+        note.write_str("fresh ink").unwrap();
+        set_mtime(note.path(), 9000);
         engine.mark_dirty();
         engine.recall("jarvis.tony", BOTH, &query("tony")).unwrap();
         assert!(
@@ -2131,6 +2141,15 @@ mod tests {
             engine.ingested_count()
         };
         assert_eq!(warm(), 5);
+        let stage = TempDir::new().unwrap();
+        std::fs::hard_link(
+            vault.path().join("Actions/release.md"),
+            stage.path().join("release.md"),
+        )
+        .unwrap();
+        assert_eq!(warm(), 0, "staging changes ctime without changing content");
+        drop(stage);
+        assert_eq!(warm(), 0);
         vault
             .child("Agents/@jarvis.tony/topics/new.383d24a2011d14ac.md")
             .write_str("first addition")
@@ -2200,6 +2219,89 @@ mod tests {
             .write_str("The roadmap lists the next milestones.")
             .unwrap();
         tmp
+    }
+
+    #[cfg(feature = "recall-tantivy")]
+    fn check_preserved_stamp(restart: bool, replace: bool) {
+        let vault = persistence_vault();
+        let index = TempDir::new().unwrap();
+        let path = vault
+            .path()
+            .join("Agents/@jarvis.tony/topics/rust.fb38eb5891dde5f0.md");
+        let old = "canary  [[async.f6b71d0a9cd8da6d]]";
+        let new = format!("{:width$}", "changed", width = old.len());
+        std::fs::write(&path, old).unwrap();
+        set_mtime(&path, 9000);
+        let open = || {
+            let engine = persisted_engine(vault.path(), Some(index.path()), 256, "<agent>.<user>");
+            let links = crate::backlink::BacklinkEngine::new(
+                engine.storage.clone(),
+                BOTH.to_vec(),
+                &engine.config,
+            );
+            engine.warm();
+            links.warm();
+            (engine, links)
+        };
+        let scope = "jarvis.tony";
+        let target = "Agents/@/topics/async";
+        let pair = open();
+        assert_eq!(pair.1.backlinks(scope, target).len(), 1);
+        assert_eq!(
+            pair.0
+                .recall(scope, BOTH, &query("canary"))
+                .unwrap()
+                .hits
+                .len(),
+            1
+        );
+        let live = (!restart).then_some(pair);
+        let tmp = path.with_extension("tmp");
+        let dest = if replace { &tmp } else { &path };
+        std::fs::write(dest, new).unwrap();
+        set_mtime(dest, 9000);
+        if replace {
+            std::fs::rename(tmp, &path).unwrap();
+        }
+        let (engine, links) = live.unwrap_or_else(open);
+        engine.mark_dirty();
+        links.mark_dirty();
+        let stale = engine.recall(scope, BOTH, &regex_query("canary")).unwrap();
+        let hits = engine.recall(scope, BOTH, &query("changed")).unwrap().hits;
+        assert_eq!(
+            (
+                stale.hits.len(),
+                hits.len(),
+                links.backlinks(scope, target).len()
+            ),
+            (0, 1, 0),
+            "restart={restart} replace={replace}"
+        );
+        assert_eq!(hits[0].modified_at, Some(format_modified_at(t(9000))));
+    }
+
+    #[cfg(feature = "recall-tantivy")]
+    #[test]
+    fn preserved_stamp_rewrite_live() {
+        check_preserved_stamp(false, false);
+    }
+
+    #[cfg(feature = "recall-tantivy")]
+    #[test]
+    fn preserved_stamp_replacement_live() {
+        check_preserved_stamp(false, true);
+    }
+
+    #[cfg(feature = "recall-tantivy")]
+    #[test]
+    fn preserved_stamp_rewrite_restart() {
+        check_preserved_stamp(true, false);
+    }
+
+    #[cfg(feature = "recall-tantivy")]
+    #[test]
+    fn preserved_stamp_replacement_restart() {
+        check_preserved_stamp(true, true);
     }
 
     #[cfg(all(feature = "recall-tantivy", target_os = "linux"))]
@@ -2341,6 +2443,17 @@ mod tests {
         std::fs::write(note.as_path(), "newest external edit").unwrap();
         std::fs::remove_dir(&meta).unwrap();
         std::fs::rename(saved, meta).unwrap();
+        let duplicate = note.as_path().with_file_name("rust.1111111111111111.md");
+        std::fs::write(&duplicate, "ambiguous").unwrap();
+        assert!(
+            engine
+                .recall(scope, BOTH, &query("ownership"))
+                .unwrap()
+                .hits
+                .is_empty()
+        );
+        std::fs::remove_file(duplicate).unwrap();
+        engine.mark_dirty();
         let before = engine.ingested_count();
         let hits = engine.recall(scope, BOTH, &query("newest")).unwrap().hits;
         assert_eq!(hits.len(), 1);
@@ -2379,9 +2492,6 @@ mod tests {
         names
     }
 
-    /// Restarting over an unchanged vault must read no note content at all: the
-    /// manifest recovered from the persisted index makes every file compare equal
-    /// under the stat-diff.
     #[cfg(feature = "recall-tantivy")]
     #[test]
     fn restart_over_an_unchanged_vault_reindexes_nothing() {
@@ -2401,7 +2511,7 @@ mod tests {
         assert_eq!(
             warm.ingested_count(),
             0,
-            "a restart over an unchanged vault must not re-read any note"
+            "a restart over an unchanged vault must not reindex any note"
         );
         let after = warm
             .recall("jarvis.tony", BOTH, &query("ownership"))

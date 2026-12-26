@@ -47,13 +47,32 @@ rank matching notes by score within that interval.
 
 ## Persistent recall index
 
-Set `MUNINN_RECALL_INDEX_DIR` (tantivy backend only) to keep the indexes on disk across restarts. Each region's index is memory-mapped under that directory, and every document additionally stores its source file's mtime and size — so opening a persisted index also recovers the reconcile manifest, and startup becomes "open the index, stat-walk the vault, re-index only what changed while the server was down" instead of reading and tokenizing everything. Recall results are identical either way; only the time to `GET /readyz` differs.
+Set `MUNINN_RECALL_INDEX_DIR` with the Tantivy backend to keep indexes across restarts.
+At startup Muninn checks each indexed file against the vault. The first startup
+after this format change rebuilds both recall and backlink indexes.
+
+Standalone recall and backlinks check for external edits when they reconcile.
+On Unix they compare the device, inode and status change time (`ctime`) as well
+as file size and modification time. This catches replacements and rewrites
+that preserve size and modification time. Search results and date filters
+still use the file’s modification time.
+
+Muninn also checks content for very recent or millisecond-aligned change
+times, and on systems without Unix metadata. This can require reading
+unchanged files during a scan. A filesystem that reports stale metadata or
+reuses an older, fine-grained change time can still hide edits. If a sync
+tool leaves results stale, update the file’s modification time and let
+Muninn reconcile again.
 
 Unset is the default and behaves exactly as before: memory only, nothing written to disk. Rolling back is just unsetting the variable — nothing on disk is needed to start in memory-only mode, and a leftover index directory is inert.
 
 The layout is `<index_dir>/<fingerprint>/<region>/`, where the fingerprint covers the index format version plus the configuration that shapes what gets ingested (`MUNINN_VFS_SCHEME`, `MUNINN_AGENTS_DIR`, and the visibility settings). Change any of those, or upgrade to a server with a newer index format, and the old fingerprint directory is deleted and the index rebuilt — a persisted index is never read under a configuration it was not built for. The same fallback covers damage: an index that cannot be opened, or whose schema does not match, is wiped and rebuilt with a `WARN`. The process does not exit, and it never serves results from a foreign or half-read index.
 
 If Tantivy cannot commit an update or reload its reader, the standalone server logs a warning and `GET /readyz` returns `503`. Queries that need the affected region retry the update, including queries with only time bounds. If the retry fails, the query returns an `io` error. Queries that use only healthy regions still work.
+
+If two managed files claim the same virtual path, recovery removes the old
+search result. Resolve the duplicate in the vault so Muninn can index the
+remaining file on its next scan.
 
 Check the index volume for free space and file size limits. The server waits five seconds between background retry attempts, even without traffic. It reads the last committed metadata and checks the Markdown files for changes. Once every region has recovered, readiness returns to `200` without a restart or a note edit.
 
