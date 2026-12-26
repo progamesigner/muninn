@@ -17,13 +17,18 @@
 //! empty, which is just the cold path of a normal build.
 
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 
 use tantivy::collector::TopDocs;
 use tantivy::directory::MmapDirectory;
 use tantivy::query::{AllQuery, QueryParser};
-use tantivy::schema::{FAST, Field, STORED, STRING, Schema, TEXT, TantivyDocument, Value as _};
+use tantivy::schema::{
+    FAST, Field, IndexRecordOption, STORED, STRING, Schema, TantivyDocument, TextFieldIndexing,
+    TextOptions, Value as _,
+};
 use tantivy::snippet::SnippetGenerator;
+use tantivy::tokenizer::{LowerCaser, RegexTokenizer, RemoveLongFilter, TextAnalyzer};
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyError, Term};
 
 use crate::frontmatter;
@@ -35,6 +40,18 @@ use super::{
 
 /// Writer heap budget; tantivy requires a few MiB minimum.
 const WRITER_HEAP: usize = 30_000_000;
+
+const RECALL_TOKENIZER: &str = "recall";
+
+// QueryParser turns consecutive Han tokens in one literal into a positional phrase.
+static ANALYZER: LazyLock<TextAnalyzer> = LazyLock::new(|| {
+    let tokenizer = RegexTokenizer::new(r"\p{Han}|[\p{Alphabetic}\p{Number}--\p{Han}]+")
+        .expect("valid recall tokenizer pattern");
+    TextAnalyzer::builder(tokenizer)
+        .filter(RemoveLongFilter::limit(40))
+        .filter(LowerCaser)
+        .build()
+});
 
 /// The schema's field handles, resolved by name so an index opened from disk is
 /// read through its own schema rather than through positional assumptions.
@@ -60,9 +77,14 @@ fn schema() -> Schema {
     );
     // `path_text`: the same clean path, tokenized so `query`/`regex` match it
     // like the body (the `path` STRING field stays the exact upsert/delete key).
-    builder.add_text_field("path_text", TEXT);
+    let text = TextOptions::default().set_indexing_options(
+        TextFieldIndexing::default()
+            .set_tokenizer(RECALL_TOKENIZER)
+            .set_index_option(IndexRecordOption::WithFreqsAndPositions),
+    );
+    builder.add_text_field("path_text", text.clone());
     // `body`: frontmatter-stripped prose, BM25-indexed and stored for snippets.
-    builder.add_text_field("body", TEXT | STORED);
+    builder.add_text_field("body", text | STORED);
     // `props_json`: the serialized frontmatter properties, stored for post-filtering.
     builder.add_text_field("props_json", STORED);
     // `mtime`/`size`: the source file's stat metadata. Never queried — they exist
@@ -187,6 +209,9 @@ impl TantivyIndex {
 
     /// Attach a writer and a reader to an opened index.
     fn wrap(index: Index, staged: bool) -> Result<TantivyIndex, TantivyError> {
+        index
+            .tokenizers()
+            .register(RECALL_TOKENIZER, ANALYZER.clone());
         let fields = Fields::resolve(&index.schema())?;
         let writer = if staged {
             index.writer_with_num_threads(1, WRITER_HEAP)?
@@ -653,6 +678,37 @@ mod tests {
         );
         idx.flush();
         idx
+    }
+
+    #[test]
+    fn han_terms_match_inside_prose_and_paths() {
+        let mut idx = in_ram();
+        let path = "Agents/topics/如何輸入反斜線符號.md";
+        let body = "請先確認每個檔案上限是多少再上傳。";
+        idx.upsert(path, body, meta(1, body.len() as u64));
+        idx.upsert("other.md", "檔案超過上限。反向斜線。", meta(2, 30));
+        idx.flush();
+
+        for term in ["檔案上限", "反斜線"] {
+            let regex = idx.query(&compiled(None, Some(term), vec![]), usize::MAX);
+            assert_eq!(regex.hits.len(), 1);
+            assert_eq!(regex.hits[0].clean_path, path);
+            let text = idx.query(&compiled(Some(term), None, vec![]), 0);
+            assert!(!text.truncated);
+            assert_eq!(text.hits.len(), 1, "{term}");
+            assert_eq!(text.hits[0].clean_path, path);
+            assert!(text.hits[0].snippets[0].contains(term));
+        }
+
+        let search = |q: &str| idx.query(&compiled(Some(q), None, vec![]), 0).hits.len();
+        for len in [13, 14] {
+            assert_eq!(search(&body.chars().take(len).collect::<String>()), 1);
+        }
+        assert_eq!(search("檔案上限 other"), 2);
+        assert_eq!(search("檔案上限 AND TOPICS"), 1);
+        assert_eq!(search("檔案上限 AND topic"), 0);
+        assert_eq!(search("body:反斜線"), 0);
+        assert_eq!(search("檔案上限 OR 反向斜線"), 2);
     }
 
     #[test]

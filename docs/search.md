@@ -24,6 +24,12 @@ Two backends, selected by `MUNINN_RECALL_BACKEND`:
   cargo build --release --features recall-tantivy
   ```
 
+Tantivy indexes each Han character separately in note bodies and paths.
+For example, `檔案上限` finds `確認檔案上限是多少` because the characters
+occur in order at consecutive token positions. Spaces and punctuation can
+separate those tokens. For an exact substring, leave `query` null and pass
+the literal text in `regex`, escaping any regex metacharacters.
+
 Scores range from 0 to 1 within each index. A regex-only query reports
 truncation if it reaches the [scan limit](configuration.md#search).
 Wait for [readiness](deployment.md#container-image) after startup.
