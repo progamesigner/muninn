@@ -608,27 +608,27 @@ where
         // Markdown link: "[text](target)". A leading '!' (image) is preserved.
         if bytes[i] == b'['
             && !bytes[i..].starts_with(b"[[")
-            && let Some(parsed) = parse_markdown_link(content, i)
+            && let Some(link) = parse_markdown_link(content, i)
         {
-            let (text_end, target, link_end) = parsed;
-            if is_rewritable_markdown_target(target) {
-                match f(LinkKind::Markdown, target, code_end(i).is_some())? {
-                    Some(new) => {
-                        let out_start = out.len();
-                        out.push_str(&content[i..text_end]); // "[text]("
-                        out.push_str(&new);
-                        out.push(')');
-                        spans.push(LinkSpan {
-                            input: (i, link_end),
-                            output: (out_start, out.len()),
-                        });
-                    }
-                    None => out.push_str(&content[i..link_end]),
-                }
+            if let Some(path) = link.path
+                && let Some(new) = f(
+                    LinkKind::Markdown,
+                    &content[path.clone()],
+                    code_end(i).is_some(),
+                )?
+            {
+                let out_start = out.len();
+                out.push_str(&content[i..path.start]);
+                out.push_str(&new);
+                out.push_str(&content[path.end..link.end]);
+                spans.push(LinkSpan {
+                    input: (i, link.end),
+                    output: (out_start, out.len()),
+                });
             } else {
-                out.push_str(&content[i..link_end]);
+                out.push_str(&content[i..link.end]);
             }
-            i = link_end;
+            i = link.end;
             continue;
         }
 
@@ -799,10 +799,38 @@ fn split_wikilink_inner(inner: &str) -> (&str, &str) {
     (&inner[..cut], &inner[cut..])
 }
 
-/// Parse a markdown link starting at `start` (a `[`). Returns
-/// `(byte index just after "](", target, byte index just after ")")` or `None`
-/// if the bytes at `start` are not a well-formed `[...](...)`.
-fn parse_markdown_link(content: &str, start: usize) -> Option<(usize, &str, usize)> {
+struct MarkdownLink {
+    // Skip the whole link even when its destination is remote or escaped.
+    path: Option<Range<usize>>,
+    end: usize,
+}
+
+fn escaped_at(text: &str, at: usize) -> bool {
+    let before = &text[..at];
+    (at - before.trim_end_matches('\\').len()) % 2 == 1
+}
+
+/// Parentheses are ordinary path characters inside angle brackets.
+fn angle_destination(inner: &str) -> Option<(&str, &str)> {
+    let mut fragment = None;
+    for (at, delimiter) in inner.match_indices(['<', '>', '#', '\r', '\n']) {
+        match delimiter {
+            "\r" | "\n" => return None,
+            _ if escaped_at(inner, at) => continue,
+            "<" => return None,
+            "#" => {
+                fragment.get_or_insert(at);
+            }
+            _ => {
+                let tail = inner[at + 1..].trim_start_matches([' ', '\t']);
+                return Some((&inner[..fragment.unwrap_or(at)], tail.strip_prefix(')')?));
+            }
+        }
+    }
+    None
+}
+
+fn parse_markdown_link(content: &str, start: usize) -> Option<MarkdownLink> {
     let bytes = content.as_bytes();
     // Find the closing ']' of the link text (no nesting handling — markdown text
     // rarely contains unescaped brackets).
@@ -811,9 +839,27 @@ fn parse_markdown_link(content: &str, start: usize) -> Option<(usize, &str, usiz
         return None;
     }
     let target_start = close_text + 2;
+    let destination = content[target_start..].trim_start_matches([' ', '\t']);
+    if let Some(inner) = destination.strip_prefix('<') {
+        let path_start = content.len() - inner.len();
+        let (target, rest) = angle_destination(inner)?;
+        let scheme =
+            target.split('/').next()?.contains(':') && crate::notes::masked_id(target).is_none();
+        let local = !escaped_at(content, start)
+            && !scheme
+            && !target.starts_with("//")
+            && is_rewritable_markdown_target(target);
+        return Some(MarkdownLink {
+            path: local.then_some(path_start..path_start + target.len()),
+            end: content.len() - rest.len(),
+        });
+    }
     let close_paren = target_start + find(&bytes[target_start..], b")")?;
-    let target = &content[target_start..close_paren];
-    Some((target_start, target, close_paren + 1))
+    let path = target_start..close_paren;
+    Some(MarkdownLink {
+        path: is_rewritable_markdown_target(&content[path.clone()]).then_some(path),
+        end: close_paren + 1,
+    })
 }
 
 /// Whether a markdown target should be rewritten: a relative `.md` path, not an
@@ -825,8 +871,6 @@ fn is_rewritable_markdown_target(target: &str) -> bool {
     if target.contains("://") || target.starts_with("mailto:") {
         return false;
     }
-    // Only plain note links (ending in `.md`, no `#heading` fragment) are
-    // rewritten; fragments and non-note targets are left untouched.
     Utf8Path::new(target).extension() == Some("md")
 }
 
@@ -894,6 +938,32 @@ mod tests {
                 (LinkKind::Wikilink, "guide".to_string()),
                 (LinkKind::Markdown, "topics/rust.md".to_string()),
             ]
+        );
+    }
+
+    #[test]
+    fn angle_markdown_rewrites_only_local_paths() {
+        let input = r"![label](  <a ) b.md#one\>two>  ) [x](<a ) b.md>)";
+        let output = rewrite_links(input, |kind, path| {
+            assert_eq!(kind, LinkKind::Markdown);
+            assert_eq!(path, "a ) b.md");
+            Ok(Some("new name.md".into()))
+        })
+        .unwrap();
+        assert_eq!(output, input.replace("a ) b.md", "new name.md"));
+    }
+
+    #[test]
+    fn angle_markdown_skips_literals_and_remote_targets() {
+        let input = r"\[escaped](<a.md>) [escaped](\<a.md\>) [broken](<a.md\>)
+[web](<https://host/a.md>) [network](<//host/a.md>) [mail](<MAILTO:a.md>)
+[anchor](<#a.md>) [plain](a.md#heading) [other](<a.pdf>) `[code](<a.md>)`
+```
+[example](<a.md>)
+```";
+        assert_eq!(
+            rewrite_links(input, |_, path| panic!("{path}")).unwrap(),
+            input
         );
     }
 

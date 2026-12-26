@@ -1692,6 +1692,65 @@ fn read_clean(tb: &Toolbox, path: &str) -> String {
 }
 
 #[test]
+fn angle_markdown_backlinks_follow_rename() {
+    let tmp = TempDir::new().unwrap();
+    let tb = default_tb(&tmp);
+    let old = "Agents/@/topics/Plan (月).md";
+    let new = "Agents/@/topics/新 名.md";
+    let source = "Agents/@/notes/memo.md";
+    let body =
+        |path: &str| format!(r"[see](<{path}#part\>one>) [plan](<{path}>) `[code](<{old}>)`");
+    for (path, content) in [(old, "target".to_owned()), (source, body(old))] {
+        call(
+            &tb,
+            "write_memory_note",
+            json!({"agent":"jarvis","user":"tony","path":path,"content":content}),
+        )
+        .unwrap();
+    }
+    let backlinks = |path: &str| {
+        structured(call(
+            &tb,
+            "read_memory_note",
+            json!({"agent":"jarvis","user":"tony","path":path,"backlinks":true}),
+        ))["backlinks"]
+            .clone()
+    };
+    assert_eq!(backlinks(old), json!([source]));
+    assert_eq!(read_clean(&tb, source), body(old));
+    let result = structured(call(
+        &tb,
+        "rename_memory_note",
+        json!({"agent":"jarvis","user":"tony","path":old,"new_path":new}),
+    ));
+    assert_eq!(result["notes_rewritten"], 1);
+    assert_eq!(read_clean(&tb, source), body(new));
+    assert_eq!(backlinks(new), json!([source]));
+    let raw = std::fs::read_to_string(common::note(
+        tmp.path(),
+        "Agents/@jarvis.tony/notes/memo.md",
+    ))
+    .unwrap();
+    let stem = common::stem(tmp.path(), "topics/新 名");
+    assert_eq!(raw, body(&format!("Agents/@jarvis.tony/topics/{stem}.md")));
+}
+
+#[test]
+fn angle_markdown_external_edit_adds_backlink() {
+    let tmp = TempDir::new().unwrap();
+    let tb = default_tb(&tmp);
+    write_note(&tb, "Agents/@/topics/rust.md");
+    write_note(&tb, "Agents/@/notes/memo.md");
+    assert_eq!(rust_backlinks(&tb), json!([]));
+    std::fs::write(
+        common::note(tmp.path(), "Agents/@jarvis.tony/notes/memo.md"),
+        "[link](<Agents/@/topics/rust.md>)",
+    )
+    .unwrap();
+    assert_eq!(rust_backlinks(&tb), json!(["Agents/@/notes/memo.md"]));
+}
+
+#[test]
 fn rename_rewrites_wikilink_and_markdown_referrers() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);

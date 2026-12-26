@@ -61,6 +61,8 @@ A short link such as `[[plan]]` searches the source channel. Use `[[topics/plan]
 
 For a link to `Agents/@/topics/plan.md`, Muninn stores `[[plan.1234567890abcdef|plan]]` and returns `[[Agents/@/topics/plan|plan]]` to MCP. It preserves aliases, headings and embeds. Markdown links use paths with the `.md` extension. Edits match the MCP view.
 
+Use angle brackets for paths with spaces or parentheses, as in `[plan](<Agents/@/topics/June plan (draft).md#Budget>)`. Muninn counts this as a backlink to the note. Renaming the note changes only the path, keeping the label, angle brackets and `#Budget` fragment.
+
 In a Markdown table, an unescaped `|` inside a link splits the cell. When you write, append or edit text in a table, Muninn stores `[[plan|the plan]]` as `[[plan\|the plan]]`, and that is what you read back and what a later `search_string` must match. A table needs its `|---|` line: Muninn leaves the aliases you write in other lines alone. It changes only the text you send, so rows that were already there, or that someone edits outside Muninn, stay as they are.
 
 Muninn keeps `[[...]]` and `[text](note.md)` in code blocks and inline code exactly as written. They are not links: they have no backlinks, and a rename does not update them. Versions before 1.10.9 changed them when saving, for example from `[[bin]]` to `[[Agents/@/bin]]`. Muninn cannot tell what the note said before, so correct those notes by hand.
