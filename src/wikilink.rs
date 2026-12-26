@@ -168,6 +168,7 @@ pub(crate) fn expand_written(
     let scan = Scan {
         add_alias: true,
         escape: true,
+        writing: true,
     };
     scan_links(note, written, scan, |kind, target, in_code| {
         if in_code {
@@ -509,6 +510,7 @@ where
     let scan = Scan {
         add_alias,
         escape: false,
+        writing: true,
     };
     scan_links(content, 0..content.len(), scan, |kind, target, in_code| {
         if in_code { Ok(None) } else { f(kind, target) }
@@ -535,6 +537,8 @@ struct Scan {
     add_alias: bool,
     /// Escape `|` in every wikilink of a table row.
     escape: bool,
+    /// Reject paths that cannot be stored in an angle destination before writing.
+    writing: bool,
 }
 
 /// Rewrite the links that start in `range` and return that part of `content`. `f` also learns
@@ -613,13 +617,27 @@ where
             if let Some(path) = link.path
                 && let Some(new) = f(
                     LinkKind::Markdown,
-                    &content[path.clone()],
+                    &markdown_path(&content[path.clone()], link.angled),
                     code_end(i).is_some(),
                 )?
             {
                 let out_start = out.len();
                 out.push_str(&content[i..path.start]);
-                out.push_str(&new);
+                if link.angled {
+                    if scan.writing && new.contains(['\r', '\n']) {
+                        return Err(MuninnError::InvalidArgument {
+                            message: "Choose a path without line breaks for an angle-bracketed Markdown link.".into(),
+                        });
+                    }
+                    for ch in new.chars() {
+                        if ANGLE_ESCAPES.contains(&ch) {
+                            out.push('\\');
+                        }
+                        out.push(ch);
+                    }
+                } else {
+                    out.push_str(&new);
+                }
                 out.push_str(&content[path.end..link.end]);
                 spans.push(LinkSpan {
                     input: (i, link.end),
@@ -800,9 +818,32 @@ fn split_wikilink_inner(inner: &str) -> (&str, &str) {
 }
 
 struct MarkdownLink {
+    angled: bool,
     // Skip the whole link even when its destination is remote or escaped.
     path: Option<Range<usize>>,
     end: usize,
+}
+
+const ANGLE_ESCAPES: [char; 4] = ['#', '<', '>', '\\'];
+
+fn markdown_path(path: &str, angled: bool) -> std::borrow::Cow<'_, str> {
+    if !angled || !path.contains('\\') {
+        return path.into();
+    }
+    let mut decoded = String::with_capacity(path.len());
+    let mut chars = path.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\'
+            && chars
+                .peek()
+                .is_some_and(|next| ANGLE_ESCAPES.contains(next))
+        {
+            decoded.push(chars.next().unwrap());
+        } else {
+            decoded.push(ch);
+        }
+    }
+    decoded.into()
 }
 
 fn escaped_at(text: &str, at: usize) -> bool {
@@ -850,6 +891,7 @@ fn parse_markdown_link(content: &str, start: usize) -> Option<MarkdownLink> {
             && !target.starts_with("//")
             && is_rewritable_markdown_target(target);
         return Some(MarkdownLink {
+            angled: true,
             path: local.then_some(path_start..path_start + target.len()),
             end: content.len() - rest.len(),
         });
@@ -857,6 +899,7 @@ fn parse_markdown_link(content: &str, start: usize) -> Option<MarkdownLink> {
     let close_paren = target_start + find(&bytes[target_start..], b")")?;
     let path = target_start..close_paren;
     Some(MarkdownLink {
+        angled: false,
         path: is_rewritable_markdown_target(&content[path.clone()]).then_some(path),
         end: close_paren + 1,
     })
@@ -951,6 +994,23 @@ mod tests {
         })
         .unwrap();
         assert_eq!(output, input.replace("a ) b.md", "new name.md"));
+    }
+
+    #[test]
+    fn angle_markdown_escapes_the_path_separately_from_the_fragment() {
+        let input = r"[plan](<June\#draft.md#Budget>)";
+        let renamed = rewrite_links(input, |_, path| {
+            assert_eq!(path, "June#draft.md");
+            Ok(Some(r"June\#<draft>.md".into()))
+        })
+        .unwrap();
+        assert_eq!(renamed, r"[plan](<June\\\#\<draft\>.md#Budget>)");
+        let restored = rewrite_links(&renamed, |_, path| {
+            assert_eq!(path, r"June\#<draft>.md");
+            Ok(Some("June#draft.md".into()))
+        })
+        .unwrap();
+        assert_eq!(restored, input);
     }
 
     #[test]

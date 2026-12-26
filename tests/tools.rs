@@ -1696,10 +1696,12 @@ fn angle_markdown_backlinks_follow_rename() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
     let old = "Agents/@/topics/Plan (月).md";
-    let new = "Agents/@/topics/新 名.md";
+    let new = "Agents/@/topics/June#draft.md";
     let source = "Agents/@/notes/memo.md";
-    let body =
-        |path: &str| format!(r"[see](<{path}#part\>one>) [plan](<{path}>) `[code](<{old}>)`");
+    let body = |path: &str| {
+        let path = path.replace('#', r"\#");
+        format!(r"[see](<{path}#part\>one>) [plan](<{path}>) `[code](<{old}>)`")
+    };
     for (path, content) in [(old, "target".to_owned()), (source, body(old))] {
         call(
             &tb,
@@ -1718,6 +1720,17 @@ fn angle_markdown_backlinks_follow_rename() {
     };
     assert_eq!(backlinks(old), json!([source]));
     assert_eq!(read_clean(&tb, source), body(old));
+    #[cfg(unix)]
+    assert_code(
+        call(
+            &tb,
+            "rename_memory_note",
+            json!({"agent":"jarvis","user":"tony","path":old,"new_path":"Agents/@/topics/June\ndraft.md"}),
+        ),
+        "invalid_argument",
+    );
+    assert_eq!(read_clean(&tb, old), "target");
+    assert_eq!(read_clean(&tb, source), body(old));
     let result = structured(call(
         &tb,
         "rename_memory_note",
@@ -1731,7 +1744,7 @@ fn angle_markdown_backlinks_follow_rename() {
         "Agents/@jarvis.tony/notes/memo.md",
     ))
     .unwrap();
-    let stem = common::stem(tmp.path(), "topics/新 名");
+    let stem = common::stem(tmp.path(), "topics/June#draft");
     assert_eq!(raw, body(&format!("Agents/@jarvis.tony/topics/{stem}.md")));
 }
 
