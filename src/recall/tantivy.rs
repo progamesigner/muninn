@@ -28,7 +28,9 @@ use tantivy::schema::{
     TextOptions, Value as _,
 };
 use tantivy::snippet::SnippetGenerator;
-use tantivy::tokenizer::{LowerCaser, RegexTokenizer, RemoveLongFilter, TextAnalyzer};
+use tantivy::tokenizer::{
+    LowerCaser, RemoveLongFilter, TextAnalyzer, Token, TokenStream, Tokenizer,
+};
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyError, Term};
 
 use crate::frontmatter;
@@ -44,10 +46,64 @@ const WRITER_HEAP: usize = 30_000_000;
 const RECALL_TOKENIZER: &str = "recall";
 
 // QueryParser turns consecutive Han tokens in one literal into a positional phrase.
+#[derive(Clone)]
+struct RecallTokenizer;
+
+struct RecallTokens<'a> {
+    text: &'a str,
+    chars: std::iter::Peekable<std::str::CharIndices<'a>>,
+    token: Token,
+}
+
+impl Tokenizer for RecallTokenizer {
+    type TokenStream<'a> = RecallTokens<'a>;
+    fn token_stream<'a>(&'a mut self, text: &'a str) -> RecallTokens<'a> {
+        RecallTokens {
+            text,
+            chars: text.char_indices().peekable(),
+            token: Token::default(),
+        }
+    }
+}
+
+fn is_han(c: char) -> bool {
+    static HAN: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\p{Han}").unwrap());
+    !c.is_ascii() && (matches!(c, '一'..='鿿') || HAN.is_match(c.encode_utf8(&mut [0; 4])))
+}
+
+impl TokenStream for RecallTokens<'_> {
+    fn advance(&mut self) -> bool {
+        while let Some((start, c)) = self.chars.next() {
+            if !is_han(c) {
+                if !c.is_alphanumeric() {
+                    continue;
+                }
+                while self
+                    .chars
+                    .next_if(|&(_, c)| c.is_alphanumeric() && !is_han(c))
+                    .is_some()
+                {}
+            }
+            let end = self.chars.peek().map_or(self.text.len(), |&(i, _)| i);
+            self.token.text.clear();
+            self.token.text.push_str(&self.text[start..end]);
+            self.token.position = self.token.position.wrapping_add(1);
+            self.token.offset_from = start;
+            self.token.offset_to = end;
+            return true;
+        }
+        false
+    }
+    fn token(&self) -> &Token {
+        &self.token
+    }
+    fn token_mut(&mut self) -> &mut Token {
+        &mut self.token
+    }
+}
+
 static ANALYZER: LazyLock<TextAnalyzer> = LazyLock::new(|| {
-    let tokenizer = RegexTokenizer::new(r"\p{Han}|[\p{Alphabetic}\p{Number}--\p{Han}]+")
-        .expect("valid recall tokenizer pattern");
-    TextAnalyzer::builder(tokenizer)
+    TextAnalyzer::builder(RecallTokenizer)
         .filter(RemoveLongFilter::limit(40))
         .filter(LowerCaser)
         .build()
