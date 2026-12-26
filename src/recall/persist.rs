@@ -291,7 +291,7 @@ mod tests {
             base,
             fingerprint(&storage("<agent>.<user>", "Agents", false))
         );
-        assert!(base.starts_with("fp-4-"));
+        assert!(base.starts_with("fp-5-"));
     }
 
     #[test]
