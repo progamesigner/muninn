@@ -110,7 +110,7 @@ impl MuninnServer {
 
     /// `true` when the server is ready to serve recall traffic — backs `GET
     /// /readyz`. When recall is disabled the server is ready as soon as the
-    /// process is up; otherwise readiness waits for the eager index build.
+    /// process is up. A failed recall update holds readiness until recovery.
     pub fn recall_ready(&self) -> bool {
         #[cfg(feature = "distributed")]
         if self.remote.is_some() {
@@ -134,7 +134,25 @@ impl MuninnServer {
         }
         if let Some(engine) = self.toolbox.recall_engine() {
             engine.start_watcher();
-            tokio::task::spawn_blocking(move || engine.warm());
+            let weak = Arc::downgrade(&engine);
+            // An unready server may receive no queries to trigger a retry.
+            tokio::spawn(async move {
+                loop {
+                    {
+                        let Some(engine) = weak.upgrade() else {
+                            return;
+                        };
+                        if !engine.is_ready()
+                            && tokio::task::spawn_blocking(move || engine.warm())
+                                .await
+                                .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
+            });
         }
         let backlinks = self.toolbox.backlink_engine();
         backlinks.start_watcher();

@@ -179,6 +179,7 @@ pub(crate) struct TantivyIndex {
     pub(super) links: Option<Links>,
     index: Index,
     writer: Option<IndexWriter>,
+    staged: bool,
     failed: bool,
     revision: Option<[u8; 32]>,
     reader: IndexReader,
@@ -294,12 +295,38 @@ impl TantivyIndex {
             revision,
             index,
             writer: Some(writer),
+            staged,
             failed: false,
             reader,
             fields,
             #[cfg(test)]
             flush_count: 0,
         })
+    }
+
+    fn fail(&mut self, err: TantivyError) {
+        tracing::warn!(%err, "recall index update failed, will retry from the last commit");
+        self.failed = true;
+        // A failed prepare_commit can leave the writer without any indexing workers.
+        self.writer.take();
+    }
+
+    fn commit(&mut self) -> Result<(), TantivyError> {
+        let Some(writer) = self.writer.as_mut() else {
+            return Ok(());
+        };
+        let mut commit = writer.prepare_commit()?;
+        if let Some(revision) = self.revision {
+            let payload = serde_json::to_string(&revision).unwrap();
+            #[cfg(feature = "distributed")]
+            let payload = self
+                .links
+                .take()
+                .map_or(payload, |links| serde_json::to_string(&links).unwrap());
+            commit.set_payload(&payload);
+        }
+        commit.commit()?;
+        self.reader.reload()
     }
 
     /// Read `(clean_path, mtime, size)` off every live document, straight from the
@@ -409,12 +436,13 @@ impl TantivyIndex {
 
 impl BackendIndex for TantivyIndex {
     fn upsert(&mut self, clean_path: &str, body: &str, meta: SourceMeta) {
+        if self.failed {
+            return;
+        }
         // delete-then-add (the delete carries an earlier opstamp, so the new doc
         // survives the next commit) makes this an upsert keyed by `path`.
-        self.writer
-            .as_mut()
-            .expect("sealed index")
-            .delete_term(Term::from_field_text(self.fields.path, clean_path));
+        let writer = self.writer.as_mut().expect("sealed index");
+        writer.delete_term(Term::from_field_text(self.fields.path, clean_path));
         let parsed = frontmatter::parse(body);
         let props_json = serde_json::to_string(&parsed.props).unwrap_or_else(|_| "{}".to_string());
         let mut doc = TantivyDocument::default();
@@ -424,15 +452,15 @@ impl BackendIndex for TantivyIndex {
         doc.add_text(self.fields.props_json, &props_json);
         doc.add_u64(self.fields.mtime, mtime_to_nanos(meta.mtime));
         doc.add_u64(self.fields.size, meta.size);
-        self.failed |= self
-            .writer
-            .as_mut()
-            .expect("sealed index")
-            .add_document(doc)
-            .is_err();
+        if let Err(err) = writer.add_document(doc) {
+            self.fail(err);
+        }
     }
 
     fn remove(&mut self, clean_path: &str) {
+        if self.failed {
+            return;
+        }
         self.writer
             .as_mut()
             .expect("sealed index")
@@ -466,23 +494,25 @@ impl BackendIndex for TantivyIndex {
         {
             self.flush_count += 1;
         }
-        let Some(writer) = self.writer.as_mut() else {
-            return;
-        };
-        let Ok(mut commit) = writer.prepare_commit() else {
-            self.failed = true;
-            return;
-        };
-        if let Some(revision) = self.revision {
-            let payload = serde_json::to_string(&revision).unwrap();
-            #[cfg(feature = "distributed")]
-            let payload = self
-                .links
-                .take()
-                .map_or(payload, |links| serde_json::to_string(&links).unwrap());
-            commit.set_payload(&payload);
+        if let Err(err) = self.commit() {
+            self.fail(err);
         }
-        self.failed |= commit.commit().is_err() || self.reader.reload().is_err();
+    }
+
+    fn failed(&self) -> bool {
+        self.failed
+    }
+
+    fn recover(&mut self) -> anyhow::Result<Vec<RecoveredDoc>> {
+        // Reuse this directory. The startup fallback can wipe it on a transient open error.
+        let fresh = Self::wrap(self.index.clone(), self.staged)?;
+        let docs = fresh.recover_manifest()?;
+        // Repeated failed writes must not fill the directory with abandoned segments.
+        if let Some(writer) = &fresh.writer {
+            writer.garbage_collect_files().wait()?;
+        }
+        *self = fresh;
+        Ok(docs)
     }
 
     #[cfg(test)]

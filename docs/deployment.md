@@ -62,7 +62,7 @@ docker run --rm -p 8000:8000 \
 
 A bare hostname matches any port; add `:port` to pin one. The single value `*` disables `Host` validation entirely — only appropriate when an upstream proxy or ingress already enforces `Host` trust.
 
-**Health checks.** The image has no shell, so it cannot carry a Docker `HEALTHCHECK`. Probe the HTTP routes from your orchestrator instead. There are two: `GET /healthz` (liveness — succeeds as soon as the process is up, never gated on the recall index) and `GET /readyz` (readiness — `503` until the recall index has finished its eager build, `200` thereafter, or immediately when recall is disabled). Both are reachable without a bearer token.
+**Health checks.** The image has no shell, so probe the HTTP routes from your orchestrator. Both routes work without a bearer token. `GET /healthz` succeeds as soon as the process is up. `GET /readyz` returns `503` during the initial recall build and while a [failed index update](search.md#persistent-recall-index) needs a retry. It returns `200` when every region is ready or recall is disabled.
 
 ```yaml
 # Kubernetes — the kubelet probes over HTTP, nothing runs inside the container.

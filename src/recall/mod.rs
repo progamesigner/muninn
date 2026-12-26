@@ -166,6 +166,13 @@ pub(crate) trait BackendIndex: Send {
     /// Persist a batch of upserts/removals. A no-op for backends that mutate in
     /// place; the tantivy backend commits and reloads its reader here.
     fn flush(&mut self) {}
+    fn failed(&self) -> bool {
+        false
+    }
+    #[cfg(feature = "recall-tantivy")]
+    fn recover(&mut self) -> anyhow::Result<Vec<RecoveredDoc>> {
+        anyhow::bail!("backend does not support recovery")
+    }
     #[cfg(feature = "distributed")]
     fn seal(&mut self) -> anyhow::Result<()> {
         Ok(())
@@ -263,6 +270,15 @@ struct EngineState {
     channels: HashMap<ChannelId, RegionIndex>,
 }
 
+impl EngineState {
+    fn indexes_mut(&mut self) -> impl Iterator<Item = &mut RegionIndex> {
+        self.shared
+            .iter_mut()
+            .chain(self.scopes.values_mut())
+            .chain(self.channels.values_mut())
+    }
+}
+
 /// The recall engine. Holds the in-memory indexes and serves queries; shared
 /// behind the `Toolbox`'s `Arc`. Construction yields `None` when recall is `off`.
 pub struct RecallEngine {
@@ -270,7 +286,7 @@ pub struct RecallEngine {
     storage: std::sync::Arc<Storage>,
     config: RecallConfig,
     state: Mutex<EngineState>,
-    /// Set true once the eager build has completed; read by `GET /readyz`.
+    /// A failed update clears readiness until every affected region has recovered.
     ready: AtomicBool,
     /// Bumped by the filesystem watcher. An index whose `seen_generation` lags
     /// reconciles on its next use, so one caller's query never consumes the
@@ -364,7 +380,7 @@ impl RecallEngine {
         cfg!(feature = "recall-tantivy") && matches!(self.effective, RecallBackendKind::Tantivy)
     }
 
-    /// `true` once the eager startup build has completed. Backs `GET /readyz`.
+    /// Whether every region has a usable reader. Backs `GET /readyz`.
     pub fn is_ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)
     }
@@ -383,13 +399,18 @@ impl RecallEngine {
         self.ingested.load(Ordering::Acquire)
     }
 
-    /// Eagerly build every scope index and the shared index, then mark ready. Safe
-    /// to call repeatedly; the build runs once. This is also the block-until-ready
-    /// path: a query arriving before the background build finishes takes the lock
-    /// and builds inline.
+    /// Build all regions once. Later attempts retry only the ones that failed.
     pub fn warm(&self) {
         let mut state = self.state.lock().expect("recall state poisoned");
-        self.ensure_built(&mut state);
+        if !state.built {
+            self.ensure_built(&mut state);
+        } else if !self.is_ready() {
+            let started = Instant::now();
+            for idx in state.indexes_mut().filter(|idx| idx.backend.failed()) {
+                self.reconcile(idx);
+            }
+            self.finish_build(&mut state, started);
+        }
     }
 
     // Publication needs quiescent files. Keep the loaded readers for the new view.
@@ -400,17 +421,8 @@ impl RecallEngine {
             "expected a snapshot"
         );
         let mut state = self.state.lock().expect("recall state poisoned");
-        let EngineState {
-            shared,
-            scopes,
-            channels,
-            ..
-        } = &mut *state;
-        for index in shared
-            .iter_mut()
-            .chain(scopes.values_mut())
-            .chain(channels.values_mut())
-        {
+        anyhow::ensure!(self.is_ready(), "failed to update snapshot index");
+        for index in state.indexes_mut() {
             index.backend.seal()?;
         }
         Ok(())
@@ -454,6 +466,13 @@ impl RecallEngine {
             state.scopes.insert(scope, idx);
         }
         state.built = true;
+        self.finish_build(state, started);
+    }
+
+    fn finish_build(&self, state: &mut EngineState, started: Instant) {
+        if state.indexes_mut().any(|idx| idx.backend.failed()) {
+            return;
+        }
         self.ready.store(true, Ordering::Release);
         tracing::info!(
             backend = self.effective.as_str(),
@@ -538,8 +557,11 @@ impl RecallEngine {
                 Region::Channel(id) => state.channels.get_mut(id),
                 Region::UnconfiguredChannel => None,
             };
-            if let Some(idx) = idx {
-                apply_path_with(idx, physical, storage, &self.ingested, false);
+            if let Some(idx) = idx
+                && !idx.backend.failed()
+            {
+                apply_path_with(idx, physical, storage, &self.ingested);
+                self.check_update(idx);
                 touched.insert(&idx.region);
             }
         }
@@ -559,17 +581,28 @@ impl RecallEngine {
         if let Some(scope) = touched.scope.as_deref()
             && let Some(idx) = state.scopes.get_mut(scope)
         {
-            idx.backend.flush();
+            self.flush(idx);
         }
         if touched.shared
             && let Some(idx) = state.shared.as_mut()
         {
-            idx.backend.flush();
+            self.flush(idx);
         }
         for id in &touched.channels {
             if let Some(idx) = state.channels.get_mut(id) {
-                idx.backend.flush();
+                self.flush(idx);
             }
+        }
+    }
+
+    fn flush(&self, idx: &mut RegionIndex) {
+        idx.backend.flush();
+        self.check_update(idx);
+    }
+
+    fn check_update(&self, idx: &RegionIndex) {
+        if idx.backend.failed() {
+            self.ready.store(false, Ordering::Release);
         }
     }
 
@@ -597,6 +630,7 @@ impl RecallEngine {
 
         let mut state = self.state.lock().expect("recall state poisoned");
         self.ensure_built(&mut state);
+        let retry = (!self.is_ready()).then(Instant::now);
 
         let include_shared = regions.contains(&Region::OutsideAgentsFolder);
         let include_scope = regions.contains(&Region::InsideAgentsFolder);
@@ -610,7 +644,7 @@ impl RecallEngine {
         if include_scope {
             self.ensure_scope_resident(&mut state, rendered_scope);
             if let Some(idx) = state.scopes.get_mut(rendered_scope) {
-                self.refresh(idx);
+                self.refresh(idx)?;
                 idx.last_access = Instant::now();
                 if has_content {
                     let scan = idx
@@ -631,7 +665,7 @@ impl RecallEngine {
                 continue;
             };
             if let Some(idx) = state.channels.get_mut(id) {
-                self.refresh(idx);
+                self.refresh(idx)?;
                 if has_content {
                     let scan = idx
                         .backend
@@ -645,7 +679,7 @@ impl RecallEngine {
             }
         }
         if include_shared && let Some(idx) = state.shared.as_mut() {
-            self.refresh(idx);
+            self.refresh(idx)?;
             if has_content {
                 let scan = idx
                     .backend
@@ -656,6 +690,9 @@ impl RecallEngine {
             for meta in idx.manifest.values() {
                 mtimes.insert(meta.clean_path.clone(), meta.mtime);
             }
+        }
+        if let Some(started) = retry {
+            self.finish_build(&mut state, started);
         }
         drop(state);
 
@@ -840,20 +877,52 @@ impl RecallEngine {
     }
 
     /// Reconcile if the index is stale or the watcher fired since its last one.
-    fn refresh(&self, idx: &mut RegionIndex) {
-        if idx
-            .last_reconcile
-            .is_none_or(|t| t.elapsed() >= self.config.freshness)
+    fn refresh(&self, idx: &mut RegionIndex) -> Result<(), MuninnError> {
+        if idx.backend.failed()
+            || idx
+                .last_reconcile
+                .is_none_or(|t| t.elapsed() >= self.config.freshness)
             || idx.seen_generation < self.generation.load(Ordering::Acquire)
         {
             self.reconcile(idx);
         }
+        if idx.backend.failed() {
+            return Err(MuninnError::Io {
+                kind: std::io::ErrorKind::Other,
+                context: "updating the recall index. Retry after storage is available",
+            });
+        }
+        Ok(())
     }
 
     fn reconcile(&self, idx: &mut RegionIndex) {
         // Read first: an event during the reconcile must trigger another one.
         idx.seen_generation = self.generation.load(Ordering::Acquire);
-        reconcile_with(idx, &self.storage, &self.ingested);
+        let tracks_catalog = uses_catalog(&idx.region);
+        let Ok(snapshot) = tracks_catalog
+            .then(|| self.storage.scan_snapshot())
+            .transpose()
+        else {
+            // A folder vanished during the scan. Keep the old entries and retry next time.
+            idx.last_reconcile = None;
+            return;
+        };
+        #[cfg(feature = "recall-tantivy")]
+        if idx.backend.failed() {
+            let recovered = match idx.backend.recover() {
+                Ok(docs) => docs,
+                Err(err) => {
+                    tracing::warn!(%err, "could not reopen the last committed recall index");
+                    return;
+                }
+            };
+            idx.manifest = self.seed_manifest(&idx.region, recovered);
+            idx.catalog_revision = tracks_catalog.then(|| idx.backend.revision()).flatten();
+            idx.catalog_paths = None;
+        }
+        let storage = snapshot.as_ref().unwrap_or(&self.storage);
+        reconcile_with(idx, storage, &self.ingested);
+        self.check_update(idx);
     }
 
     /// Force resident indexes to reconcile on their next query.
@@ -879,14 +948,18 @@ impl RecallEngine {
             let victim = state
                 .scopes
                 .iter()
+                .filter(|(_, idx)| !idx.backend.failed())
                 .min_by_key(|(_, idx)| idx.last_access)
                 .map(|(k, _)| k.clone());
             match victim {
                 Some(k) => {
                     // Commit before dropping: a disk-backed index must not lose
                     // uncommitted work, since the next access reopens from disk.
-                    if let Some(mut idx) = state.scopes.remove(&k) {
-                        idx.backend.flush();
+                    if let Some(idx) = state.scopes.get_mut(&k) {
+                        self.flush(idx);
+                        if !idx.backend.failed() {
+                            state.scopes.remove(&k);
+                        }
                     }
                 }
                 None => break,
@@ -943,12 +1016,6 @@ fn current_files(idx: &RegionIndex, storage: &Storage) -> Vec<(PhysicalPath, Str
 /// asserted to read nothing.
 fn reconcile_with(idx: &mut RegionIndex, storage: &Storage, ingested: &AtomicU64) {
     let tracks_catalog = uses_catalog(&idx.region);
-    let Ok(snapshot) = tracks_catalog.then(|| storage.scan_snapshot()).transpose() else {
-        // A folder vanished during the scan. Keep the old entries and scan again next time.
-        idx.last_reconcile = None;
-        return;
-    };
-    let storage = snapshot.as_ref().unwrap_or(storage);
     let current = current_files(idx, storage);
     let (revision, new_paths) = if tracks_catalog {
         (
@@ -1060,19 +1127,15 @@ fn reconcile_with(idx: &mut RegionIndex, storage: &Storage, ingested: &AtomicU64
         }
         idx.backend.flush();
     }
-    idx.last_reconcile = Some(Instant::now());
+    idx.last_reconcile = (!idx.backend.failed()).then(Instant::now);
 }
 
-/// Upsert or remove a single physical path (used by the synchronous own-write
-/// path). When `flush` is false the backend's changes stay uncommitted — the
-/// caller is a multi-write operation that commits once via
-/// [`RecallEngine::commit_touched`].
+/// Stage one path for the batch committed by [`RecallEngine::commit_touched`].
 fn apply_path_with(
     idx: &mut RegionIndex,
     physical: &PhysicalPath,
     storage: &Storage,
     ingested: &AtomicU64,
-    flush: bool,
 ) {
     let key = physical.as_path().to_path_buf();
     match std::fs::metadata(physical.as_path()) {
@@ -1106,9 +1169,6 @@ fn apply_path_with(
                 idx.backend.remove(&meta.clean_path);
             }
         }
-    }
-    if flush {
-        idx.backend.flush();
     }
 }
 
@@ -2140,6 +2200,171 @@ mod tests {
             .write_str("The roadmap lists the next milestones.")
             .unwrap();
         tmp
+    }
+
+    #[cfg(all(feature = "recall-tantivy", target_os = "linux"))]
+    #[test]
+    fn failed_commit_retries_without_touching_the_notes() {
+        // File size limits and SIGXFSZ handling affect every thread in the process.
+        const CHILD: &str = "MUNINN_LIMIT_INDEX_WRITES";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "recall::tests::failed_commit_retries_without_touching_the_notes",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let vault = persistence_vault();
+        let index = TempDir::new().unwrap();
+        let open = || persisted_engine(vault.path(), Some(index.path()), 256, "<agent>.<user>");
+        let note = vault
+            .path()
+            .join("Agents/@jarvis.tony/topics/rust.fb38eb5891dde5f0.md");
+        let body = format!(
+            "canary {}",
+            "請先確認每個檔案上限是多少再上傳".repeat(10_000)
+        );
+        std::fs::write(&note, &body).unwrap();
+        let engine = open();
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: the child owns the signal disposition and passes a valid rlimit buffer.
+        unsafe {
+            assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit), 0);
+            assert_ne!(libc::signal(libc::SIGXFSZ, libc::SIG_IGN), libc::SIG_ERR);
+        }
+        let set_limit = |bytes| {
+            let cap = libc::rlimit {
+                rlim_cur: bytes,
+                ..limit
+            };
+            // SAFETY: cap is initialized and lives through the system call.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &cap) }, 0);
+        };
+        // Only the long note's positions exceed this limit. Opening each index still succeeds.
+        set_limit(32 * 1024);
+        engine.warm();
+        assert!(!engine.is_ready());
+        let sam = engine
+            .recall("jarvis.sam", BOTH, &query("ownership"))
+            .unwrap();
+        assert_eq!(sam.hits.len(), 1);
+        assert_eq!(sam.hits[0].path, "Agents/@/topics/notes.md");
+        for q in [query("canary"), time_query(Some(t(0)), None)] {
+            let err = engine.recall("jarvis.tony", BOTH, &q).unwrap_err();
+            assert_eq!(err.code(), crate::ErrorCode::Io);
+        }
+        assert!(!engine.is_ready());
+
+        #[cfg(feature = "distributed")]
+        {
+            let stage = TempDir::new().unwrap();
+            let snapshot = build_persisted_engine(
+                vault.path(),
+                Some(stage.path()),
+                256,
+                "<agent>.<user>",
+                true,
+            );
+            snapshot.warm();
+            assert!(snapshot.seal_snapshot().is_err());
+        }
+
+        set_limit(limit.rlim_cur);
+        let before = engine.ingested_count();
+        engine.warm();
+        assert!(engine.is_ready());
+        assert_eq!(engine.ingested_count() - before, 2);
+        for q in [query("canary"), query("檔案上限"), regex_query("canary")] {
+            let result = engine.recall("jarvis.tony", BOTH, &q).unwrap();
+            assert_eq!(result.hits.len(), 1);
+            assert_eq!(result.hits[0].path, "Agents/@/topics/rust.md");
+        }
+        drop(engine);
+        let warm = open();
+        warm.warm();
+        assert!(warm.is_ready());
+        assert_eq!(warm.ingested_count(), 0);
+        assert_eq!(
+            warm.recall("jarvis.tony", BOTH, &query("canary"))
+                .unwrap()
+                .hits
+                .len(),
+            1
+        );
+        assert_eq!(std::fs::read_to_string(note).unwrap(), body);
+    }
+
+    #[cfg(feature = "recall-tantivy")]
+    #[test]
+    fn failed_own_write_keeps_the_last_commit_and_retries_a_direct_edit() {
+        let vault = persistence_vault();
+        let index = TempDir::new().unwrap();
+        let open = || persisted_engine(vault.path(), Some(index.path()), 1, "<agent>.<user>");
+        let engine = open();
+        engine.warm();
+        assert!(engine.is_ready());
+        let scope = "jarvis.tony";
+        let path = crate::path::VirtualPath::new("Agents/@/topics/rust.md").unwrap();
+        let note = engine.storage.resolver().resolve(scope, &path).unwrap();
+        let dir = engine
+            .persist
+            .as_ref()
+            .unwrap()
+            .region_dir(&IndexRegion::Scoped(scope.into()))
+            .unwrap();
+        // Block the atomic publication of meta.json and the next attempt to read it.
+        let meta = dir.join("meta.json");
+        let saved = dir.join("last-commit");
+        std::fs::rename(&meta, &saved).unwrap();
+        std::fs::create_dir(&meta).unwrap();
+        std::fs::write(note.as_path(), "uncommitted").unwrap();
+        engine.on_write(scope, Region::InsideAgentsFolder, &note);
+        assert!(!engine.is_ready());
+        let err = engine.recall(scope, BOTH, &query("ownership")).unwrap_err();
+        assert_eq!(err.code(), crate::ErrorCode::Io);
+        assert!(meta.is_dir());
+        let other = engine
+            .recall("jarvis.sam", BOTH, &query("ownership"))
+            .unwrap();
+        assert_eq!(other.hits.len(), 1);
+        assert!(!engine.is_ready());
+
+        std::fs::write(note.as_path(), "newest external edit").unwrap();
+        std::fs::remove_dir(&meta).unwrap();
+        std::fs::rename(saved, meta).unwrap();
+        let before = engine.ingested_count();
+        let hits = engine.recall(scope, BOTH, &query("newest")).unwrap().hits;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, path.as_str());
+        assert_eq!(engine.ingested_count() - before, 1);
+        assert!(engine.is_ready());
+        assert!(
+            engine
+                .recall(scope, BOTH, &query("ownership"))
+                .unwrap()
+                .hits
+                .is_empty()
+        );
+        drop(engine);
+        let warm = open();
+        warm.warm();
+        assert_eq!(warm.ingested_count(), 0);
+        assert_eq!(
+            warm.recall(scope, BOTH, &query("newest"))
+                .unwrap()
+                .hits
+                .len(),
+            1
+        );
     }
 
     /// The fingerprint directories currently present under an index dir.

@@ -53,6 +53,12 @@ Unset is the default and behaves exactly as before: memory only, nothing written
 
 The layout is `<index_dir>/<fingerprint>/<region>/`, where the fingerprint covers the index format version plus the configuration that shapes what gets ingested (`MUNINN_VFS_SCHEME`, `MUNINN_AGENTS_DIR`, and the visibility settings). Change any of those, or upgrade to a server with a newer index format, and the old fingerprint directory is deleted and the index rebuilt — a persisted index is never read under a configuration it was not built for. The same fallback covers damage: an index that cannot be opened, or whose schema does not match, is wiped and rebuilt with a `WARN`. The process does not exit, and it never serves results from a foreign or half-read index.
 
+If Tantivy cannot commit an update or reload its reader, the standalone server logs a warning and `GET /readyz` returns `503`. Queries that need the affected region retry the update, including queries with only time bounds. If the retry fails, the query returns an `io` error. Queries that use only healthy regions still work.
+
+Check the index volume for free space and file size limits. The server waits five seconds between background retry attempts, even without traffic. It reads the last committed metadata and checks the Markdown files for changes. Once every region has recovered, readiness returns to `200` without a restart or a note edit.
+
+The server keeps failed scopes in memory for recovery, so the number of resident scopes can temporarily exceed `MUNINN_RECALL_MAX_RESIDENT_SCOPES`.
+
 Operational constraints:
 
 - **One writer per directory.** tantivy takes a writer lock per index, so two server processes must not share one index directory. Give each replica its own.

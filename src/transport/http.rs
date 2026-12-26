@@ -141,9 +141,7 @@ async fn healthz() -> &'static str {
     "ok"
 }
 
-/// Readiness route. Reports `200` only once the recall index is built (or
-/// immediately when recall is disabled); `503` while the eager build is in flight,
-/// so traffic is held until the server can serve recall.
+/// Report `503` during the eager build and while any failed recall update needs a retry.
 async fn readyz(State(server): State<MuninnServer>) -> Response {
     if server.recall_ready() {
         (StatusCode::OK, "ready").into_response()

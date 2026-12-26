@@ -1942,16 +1942,19 @@ mod tests {
         index_dir: Option<&std::path::Path>,
         max_resident: usize,
         scheme: &str,
-        read_view: bool,
+        _read_view: bool,
     ) -> BacklinkEngine {
-        let mut resolver = PathResolver::new(
+        let resolver = PathResolver::new(
             vault.canonicalize().unwrap(),
             camino::Utf8PathBuf::from("Agents"),
             Scheme::parse(scheme).unwrap(),
         );
-        if read_view {
-            resolver = resolver.into_read_view().unwrap();
-        }
+        #[cfg(feature = "distributed")]
+        let resolver = if _read_view {
+            resolver.into_read_view().unwrap()
+        } else {
+            resolver
+        };
         let storage = Arc::new({
             let locks = std::sync::Arc::new(
                 crate::write_locks::WriteLocks::new(
