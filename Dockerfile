@@ -46,11 +46,28 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
  && cp "target/$(cat /tmp/triple)/release/$MUNINN_BINARY" /muninn \
  && mkdir -p /vault /run/muninn/locks /var/lib/muninn
 
+# ---- licenses ---------------------------------------------------------------
+# One list covers every platform and feature, so releases reuse it for the binaries.
+FROM rust:1.100.1-alpine AS licenses
+
+WORKDIR /src
+
+RUN cargo install cargo-about --version 0.9.3 --features cli --locked
+
+COPY LICENSE /licenses/
+RUN wget -qO- https://musl.libc.org/releases/musl-1.2.5.tar.gz | tar -xzO musl-1.2.5/COPYRIGHT > /licenses/musl-COPYRIGHT
+COPY Cargo.toml Cargo.lock build.rs about.toml about.hbs ./
+RUN cargo about generate --locked --fail --all-features -o /licenses/THIRD_PARTY_LICENSES.txt about.hbs \
+ && cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" /licenses/Rust-COPYRIGHT.html \
+ && cd /usr/local/cargo/registry/src/* \
+ && find . -name 'NOTICE*' -exec cp --parents {} /licenses/ \;
+
 # ---- runtime ----------------------------------------------------------------
 # Empty base: the static binary needs no libc, CA bundle, shell, or /tmp.
 FROM scratch AS runtime
 
 COPY --from=builder /muninn /muninn
+COPY --from=licenses /licenses /licenses
 # Vault mountpoint owned by the nonroot uid so atomic writes (NamedTempFile in
 # the vault dir) and unmounted / anonymous-volume runs succeed.
 COPY --from=builder --chown=65532:65532 /vault /vault

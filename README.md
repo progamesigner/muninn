@@ -123,6 +123,6 @@ and says which test covers which behavior.
 
 ## License
 
-The source code and documentation for Muninn are licensed under the [Apache License 2.0](LICENSE). Third-party materials retain their own licenses.
+The source code and documentation for Muninn are licensed under the [Apache License 2.0](LICENSE). Third-party licenses are in `/licenses` in each container image and in the `muninn_<tag>_licenses.tar.gz` release asset.
 
 Copyright (c) 2026 Yang Sheng Han

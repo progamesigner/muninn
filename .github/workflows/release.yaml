@@ -163,6 +163,11 @@ jobs:
     - run: |
         files=(dist/muninn-*)
         test "${#files[@]}" -eq 15
+    - name: Add the licenses from the published image
+      run: |
+        container=$(docker create "ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME#v}")
+        docker cp "$container:/licenses" licenses
+        tar -czf "dist/muninn_${GITHUB_REF_NAME}_licenses.tar.gz" licenses
     - name: Publish the release
       run: |
         tag=$GITHUB_REF_NAME

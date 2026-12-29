@@ -10,3 +10,6 @@
 !rust-toolchain.toml
 !src
 !benches
+!about.toml
+!about.hbs
+!LICENSE
