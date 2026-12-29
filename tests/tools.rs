@@ -3221,6 +3221,39 @@ fn properties_update_merges_and_returns_full_set_with_body_untouched() {
 }
 
 #[test]
+fn properties_update_round_trips_separators_after_external_edit() {
+    let tmp = TempDir::new().unwrap();
+    let tb = default_tb(&tmp);
+    let physical = seed_note(&tmp, &tb, "original body\n");
+    let body = "external body\r\n---\n\u{2028}\u{2029}";
+    let external = json!({ "external\u{2028}---": ["\n\u{2029}"] });
+    let external_yaml = r#"{"external\u2028---": ["\n\u2029"]}"#;
+    std::fs::write(&physical, format!("---\n{external_yaml}\n---\n{body}")).unwrap();
+    let updates = json!({ "---\u{2029}": "\n\u{2028}", "nested": { "\u{2028}": "---" } });
+    let mut expected = external.as_object().unwrap().clone();
+    expected.extend(updates.as_object().unwrap().clone());
+    let updated = structured(call(
+        &tb,
+        "update_note_properties",
+        json!({
+            "agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md",
+            "properties_json": updates.to_string(),
+        }),
+    ));
+    assert_eq!(updated["properties"], json!(expected));
+    let read = structured(call(
+        &tb,
+        "read_note_properties",
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/n.md"}),
+    ));
+    assert_eq!(read["properties"], json!(expected));
+    let stored = std::fs::read_to_string(physical).unwrap();
+    let parsed = muninn::frontmatter::parse(&stored);
+    assert_eq!(parsed.props, json!(expected));
+    assert_eq!(parsed.body, body);
+}
+
+#[test]
 fn properties_update_creates_block_when_absent() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);

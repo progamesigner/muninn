@@ -76,7 +76,16 @@ pub fn merge(
         return Ok(body.to_string());
     }
     let ordered: std::collections::BTreeMap<&String, &serde_json::Value> = props.iter().collect();
-    let yaml = serde_yaml::to_string(&ordered).map_err(|e| MergeError::Serialize(e.to_string()))?;
+    let mut yaml =
+        serde_yaml::to_string(&ordered).map_err(|e| MergeError::Serialize(e.to_string()))?;
+    if yaml.contains(['\u{2028}', '\u{2029}']) {
+        // YAML block scalars mishandle Unicode separators; JSON escapes preserve their bytes.
+        yaml = serde_json::to_string(&ordered)
+            .map_err(|e| MergeError::Serialize(e.to_string()))?
+            .replace('\u{2028}', "\\u2028")
+            .replace('\u{2029}', "\\u2029");
+        yaml.push('\n');
+    }
     Ok(format!("---\n{yaml}---\n{body}"))
 }
 
@@ -249,6 +258,56 @@ mod tests {
         let merged = merge("body\n", &updates(props.clone())).unwrap();
         assert_eq!(parse(&merged).props, props);
         assert_eq!(parse(&merged).body, "body\n");
+    }
+
+    #[test]
+    fn merge_round_trips_track_b_crash() {
+        let minimized = serde_json::json!({ "": "\n\u{2029}" });
+        let merged = merge("", &updates(minimized.clone())).unwrap();
+        assert_eq!(parse(&merged).props, minimized, "merged: {merged:?}");
+        assert_eq!(parse(&merged).body, "");
+
+        let key = "*x0*4\"\"NN\u{2029}\u{2028}0\"--`!3\u{e1f0}+{]\n\nj.Q";
+        let value = "ttag\n\n na::Ut*x0*4\"\"NN\u{2029}\u{2028}0\"--*4\"\"NN\u{2029}";
+        let props = serde_json::json!({ key: value });
+        let merged = merge("", &updates(props.clone())).unwrap();
+        assert_eq!(parse(&merged).props, props, "merged: {merged:?}");
+        assert_eq!(parse(&merged).body, "");
+    }
+
+    #[test]
+    fn merge_round_trips_delimiters_and_line_separators() {
+        for text in [
+            "---",
+            "before---after",
+            "---\n",
+            "\n---",
+            "before\n---\nafter",
+            "\u{85}",
+            "\u{2028}",
+            "\u{2029}",
+            "\n\u{2029}",
+            "before\u{2028}after",
+            "before\u{2029}after",
+            "before\n\u{2028}after\u{2029}",
+            "\u{2028}---\u{2029}",
+            "\u{2029}\u{2028}  after",
+        ] {
+            for props in [
+                serde_json::json!({ "value": text }),
+                serde_json::json!({ text: "value" }),
+                serde_json::json!({ "nested": [{ text: text }] }),
+            ] {
+                let body = "body\r\n---\n\u{2028}\u{2029}";
+                let merged = merge(body, &updates(props.clone())).unwrap();
+                let fm = parse(&merged);
+                assert_eq!(fm.props, props, "text: {text:?}, merged: {merged:?}");
+                assert_eq!(fm.body, body);
+                let again = merge(&merged, &serde_json::Map::new()).unwrap();
+                assert_eq!(parse(&again).props, props);
+                assert_eq!(parse(&again).body, body);
+            }
+        }
     }
 
     #[test]

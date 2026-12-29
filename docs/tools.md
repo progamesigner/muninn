@@ -27,6 +27,12 @@ the [channel rules](configuration.md#channels) grant write access.
 | `append_diary_entry` | Append a timestamped section to `Agents/@/diary/<YYYY-MM-DD>.md`; a newly created file opens with a `# <YYYY-MM-DD>` H1, and an optional `title` makes the heading `## <HH:MM:SS> — <title>`. |
 | `recall_memory_notes` | Search notes by content within the caller's visible set; returns ranked `{ path, score (0–1), snippets, modified_at }`. `filters` (frontmatter properties) is a required argument — pass `[]` for none. Supply at least one of `query` (full-text), `regex`, a non-empty `filters`, or the `modified_after`/`modified_before` time bounds. Paginated like `list_memory_notes`. Present unless `MUNINN_RECALL_BACKEND=off`. |
 
+Property updates preserve `---` and Unicode line and paragraph separators
+(U+2028 and U+2029) in keys and string values, including nested values.
+When needed, Muninn writes the properties as escaped JSON inside the YAML
+frontmatter block so those characters survive reading and later updates.
+Updates sort top-level keys and replace YAML formatting and comments.
+
 ## Private channel root
 
 Keep ordinary notes in subfolders. Only these files can be written directly
