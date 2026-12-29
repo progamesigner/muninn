@@ -2,6 +2,7 @@
 use super::metrics;
 use std::collections::HashSet;
 use std::fs;
+use std::future::Future;
 use std::path::{Component, Path};
 use std::sync::{Arc, atomic::Ordering::Relaxed};
 use std::time::{Duration, Instant, SystemTime};
@@ -26,6 +27,14 @@ const DEFAULT_SYNC_INTERVAL: Duration = Duration::ZERO;
 const SETTLE: Duration = Duration::from_millis(40);
 /// The audit covers lost filesystem events even when the stream stays silent.
 const AUDIT: Duration = Duration::from_secs(1800);
+const RPC_TIMEOUT: Duration = Duration::from_secs(120);
+
+async fn rpc<T>(name: &str, request: impl Future<Output = Result<T, tonic::Status>>) -> Result<T> {
+    // Endpoint timeouts stop at response headers; unary bodies and trailers can still stall.
+    Ok(tokio::time::timeout(RPC_TIMEOUT, request)
+        .await
+        .with_context(|| format!("{name} RPC timed out"))??)
+}
 
 struct Replica {
     config: Config,
@@ -187,11 +196,14 @@ impl Replica {
             .assignment
             .as_ref()
             .map_or(&self.peer, |(vault, _)| vault);
-        let reply = authority
-            .client()
-            .head(authority.request(HeadRequest::default()))
-            .await?
-            .into_inner();
+        let reply = rpc(
+            "head",
+            authority
+                .client()
+                .head(authority.request(HeadRequest::default())),
+        )
+        .await?
+        .into_inner();
         ensure!(!reply.epoch.is_empty(), "missing Vault epoch");
         if let Some((_, leader)) = &self.assignment {
             ensure!(leader.epoch == reply.epoch, "Vault epoch changed");
@@ -215,7 +227,10 @@ impl Replica {
         }
         if let Some((vault, leader)) = &self.assignment {
             ensure!(cursor.epoch == leader.epoch, "publisher epoch changed");
-            Handle::current().block_on(vault.client().verify(vault.request(leader.clone())))?;
+            Handle::current().block_on(rpc(
+                "verify",
+                vault.client().verify(vault.request(leader.clone())),
+            ))?;
         }
         Ok(())
     }
@@ -296,7 +311,7 @@ impl Replica {
             data: serde_json::to_vec(&self.current.as_ref().map(|m| &m.cursor))?,
         });
         let bytes = Handle::current()
-            .block_on(peer.client().snapshot(request))?
+            .block_on(rpc("snapshot", peer.client().snapshot(request)))?
             .into_inner()
             .data;
         Ok(serde_json::from_slice(&bytes)?)
@@ -307,7 +322,7 @@ impl Replica {
         for hash in self.store.missing(next)? {
             let request = peer.request(ChunkRequest { hash: hash.clone() });
             let data = Handle::current()
-                .block_on(client.chunk(request))?
+                .block_on(rpc("chunk", client.chunk(request)))?
                 .into_inner()
                 .data;
             self.store.put(&hash, &data)?;
@@ -410,7 +425,10 @@ impl Replica {
         let request = self.peer.request(Payload {
             data: serde_json::to_vec(&cursor)?,
         });
-        let bytes = rt.block_on(client.changes(request))?.into_inner().data;
+        let bytes = rt
+            .block_on(rpc("changes", client.changes(request)))?
+            .into_inner()
+            .data;
         let delta: Delta = serde_json::from_slice(&bytes)?;
         ensure!(
             !cursor.is_some_and(|old| delta.cursor.precedes(old)),
@@ -480,7 +498,10 @@ impl Replica {
                 .map(|(doc, _)| doc.clone())
                 .collect();
             let request = self.peer.request(super::wire::DocumentBatch { documents });
-            let bodies = rt.block_on(client.documents(request))?.into_inner().bodies;
+            let bodies = rt
+                .block_on(rpc("documents", client.documents(request)))?
+                .into_inner()
+                .bodies;
             ensure!(
                 !bodies.is_empty() && bodies.len() <= pending.len().min(128),
                 "invalid batch"
@@ -711,6 +732,129 @@ fn replace(path: &Path, bytes: &[u8], modified: SystemTime) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn replication_response_stalls_obey_the_rpc_timeout() -> Result<()> {
+        use axum::{
+            Router,
+            body::{Body, Bytes},
+            http::Response,
+            routing::post,
+        };
+        use prost::Message;
+        use tokio_stream::wrappers::ReceiverStream;
+
+        for (method, trailers) in [
+            ("Snapshot", false),
+            ("Snapshot", true),
+            ("Changes", false),
+            ("Changes", true),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?;
+            let (body, chunks) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+            let payload = Payload {
+                data: b"null".to_vec(),
+            }
+            .encode_to_vec();
+            let mut frame = vec![0];
+            frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            frame.extend_from_slice(&payload);
+            if trailers {
+                body.send(Ok(Bytes::from(frame))).await?;
+            }
+            let chunks = Arc::new(std::sync::Mutex::new(Some(chunks)));
+            let (requested, mut received) = tokio::sync::mpsc::channel(1);
+            let app = Router::new().route(
+                &format!("/muninn.v1.Cluster/{method}"),
+                post(move || {
+                    let chunks = chunks.lock().unwrap().take().unwrap();
+                    let requested = requested.clone();
+                    async move {
+                        requested.send(()).await.unwrap();
+                        Response::builder()
+                            .header("content-type", "application/grpc")
+                            .body(Body::from_stream(ReceiverStream::new(chunks)))
+                            .unwrap()
+                    }
+                }),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await });
+            let peer = Peer {
+                channel: tonic::transport::Endpoint::from_shared(format!("http://{address}"))?
+                    .timeout(Duration::from_millis(100))
+                    .connect_lazy(),
+                token: "test-service-token".parse()?,
+            };
+            let root = tempfile::tempdir()?;
+            let config = Config::from_cli_and_env(&crate::config::Cli {
+                root_dir: Some(root.path().to_owned()),
+                ..Default::default()
+            })?;
+            let store = Arc::new(Store::scratch()?);
+            let (checkpoints, worker) = super::super::checkpoint::start(
+                store.clone(),
+                Arc::new(Store::new(root.path().join("snapshots"))?),
+                fs::File::create(root.path().join("lock"))?,
+            );
+            let mut replica = Replica {
+                config,
+                active: Active::default(),
+                store,
+                peer: peer.clone(),
+                follower: false,
+                current: None,
+                target: None,
+                advertised: None,
+                promoted: false,
+                checkpoints,
+                retired: None,
+                wake: tokio::sync::watch::Sender::new(()),
+                assignment: None,
+                interval: Duration::ZERO,
+                last_sync: None,
+            };
+            let mut request = tokio::task::spawn_blocking(move || {
+                let result = if method == "Snapshot" {
+                    replica.snapshot(&peer).map(|_| ())
+                } else {
+                    replica.sync()
+                };
+                assert!(replica.current.is_none());
+                assert!(replica.active.read().unwrap().is_none());
+                result
+            });
+            received
+                .recv()
+                .await
+                .context("replication request not received")?;
+            // Pass the endpoint deadline after headers while the body or trailers stay stalled.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(121)).await;
+            tokio::time::resume();
+            let completed = tokio::time::timeout(Duration::from_secs(2), &mut request).await;
+            drop(body);
+            server.abort();
+            let finished = completed.is_ok();
+            let result = match completed {
+                Ok(result) => result?,
+                Err(_) => request.await?,
+            };
+            worker.abort();
+            assert!(
+                finished,
+                "{method} hung after headers beyond the RPC timeout (trailers={trailers})"
+            );
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains(&format!("{} RPC timed out", method.to_lowercase()))
+            );
+        }
+        Ok(())
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_burst_within_the_interval_triggers_one_sync() {

@@ -49,6 +49,8 @@ Vault processes pending file events and reports its journal epoch and sequence. 
 
 With automatic election, Vault lists connected candidates whose addresses it has approved. On startup or promotion, a Search with an outdated or missing checkpoint probes the other candidates in parallel. It tries the newest available view in the current epoch first, fetches missing chunks and verifies their digests. If a peer is unavailable or its view changes during transfer, Search can try another peer or resume normal replication. A publisher can use a snapshot below the startup target as a private base for Vault changes. A follower waits for a view that meets the target.
 
+Search gives each replication unary RPC 120 seconds to finish, including the response body and trailers. A timeout discards that attempt and retries while retaining the last complete view. The limit applies separately to each head, assignment verification, delta, document batch, snapshot or chunk request. It does not bound the whole recovery, disk work or idle subscription streams.
+
 Keep at least one ready replica online during maintenance. Existing replicas can serve their last view during a Vault outage. A restarting replica needs Vault to confirm its target even if its local checkpoint is intact. The startup check does not guarantee read-after-write consistency across replicas once they are serving traffic.
 
 ## Automatic Search failover

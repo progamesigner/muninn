@@ -634,6 +634,77 @@ fn authorized<T>(message: T) -> tonic::Request<T> {
 }
 
 #[tokio::test]
+async fn indexer_restart_under_writes_resumes_replication() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let data = root.join("vault");
+    std::fs::create_dir(&data).unwrap();
+    for i in 0..32 {
+        std::fs::write(data.join(format!("bird-{i}.md")), "swift").unwrap();
+    }
+    let http = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let mut vault = Role::new(env!("CARGO_BIN_EXE_muninn-vault"), root);
+    vault.command.env("MUNINN_ROOT_DIR", &data);
+    let _vault = vault.start(&http).await;
+    let mut indexer = Role::new(env!("CARGO_BIN_EXE_muninn-search"), root);
+    indexer
+        .command
+        .env("MUNINN_VAULT_URL", &vault.url)
+        .env("MUNINN_SEARCH_DIR", root.join("indexer"));
+    let mut publisher = indexer.start(&http).await;
+    let mut reader = Role::new(env!("CARGO_BIN_EXE_muninn-search"), root);
+    reader
+        .command
+        .env("MUNINN_INDEXER_URL", &indexer.url)
+        .env("MUNINN_SEARCH_DIR", root.join("reader"));
+    let _reader = reader.start(&http).await;
+    for turn in 0..3 {
+        publisher.kill().await.unwrap();
+        std::fs::write(data.join("changed.md"), format!("turn {turn}")).unwrap();
+        let dir = data.clone();
+        let writes = tokio::spawn(async move {
+            for i in 0..32 {
+                std::fs::write(
+                    dir.join(format!("bird-{}.md", i % 32)),
+                    format!("revision {turn} {i}"),
+                )
+                .unwrap();
+                sleep(Duration::from_millis(10)).await;
+            }
+        });
+        publisher = tokio::time::timeout(Duration::from_secs(30), indexer.start(&http))
+            .await
+            .expect("restarted indexer hung before readiness");
+        writes.await.unwrap();
+        let target = wire::cluster_client::ClusterClient::connect(vault.url.clone())
+            .await
+            .unwrap()
+            .head(authorized(wire::HeadRequest::default()))
+            .await
+            .unwrap()
+            .into_inner()
+            .sequence;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if indexer.metric(&http, "sequence").await >= target
+                && reader.metric(&http, "sequence").await >= target
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "replication hung after indexer restart"
+            );
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn cold_reader_uses_another_peer_when_the_publisher_is_unreachable() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
