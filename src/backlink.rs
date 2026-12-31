@@ -269,7 +269,7 @@ fn compute_link_edges(
         let stripped = wikilink::strip_target(kind, target, rendered_scope, resolver);
         let clean = stripped.as_deref().unwrap_or(target);
         edges.basenames.insert(link_target_basename(clean));
-        if let Some(entry) = wikilink::resolve_target_from(index, kind, clean, from) {
+        if let Some(entry) = wikilink::resolve_target_from(index, clean, from) {
             edges.targets.insert(entry.clean_path.clone());
         }
         Ok::<_, MuninnError>(None)

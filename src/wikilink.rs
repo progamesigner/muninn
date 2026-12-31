@@ -337,7 +337,7 @@ pub(crate) fn references_to(
         if !found {
             let stripped = strip_target(kind, target, rendered_scope, resolver);
             let clean = stripped.as_deref().unwrap_or(target);
-            found = resolve_target_from(index, kind, clean, from)
+            found = resolve_target_from(index, clean, from)
                 .is_some_and(|entry| entry.clean_path == target_clean_path);
         }
         Ok::<_, MuninnError>(None)
@@ -432,7 +432,6 @@ pub(crate) fn retarget_links(
 /// Stored personal links cannot select a managed note, even when the names match.
 pub(crate) fn resolve_target_from<'a>(
     index: &'a LinkIndex,
-    _kind: LinkKind,
     target: &str,
     from: Region,
 ) -> Option<&'a LinkEntry> {
@@ -1046,9 +1045,7 @@ mod tests {
             ("rust.md", Region::OutsideAgentsFolder),
             ("Lang/rust.md", Region::OutsideAgentsFolder),
         ]);
-        let resolve = |target| {
-            resolve_target_from(&idx, LinkKind::Wikilink, target, Region::InsideAgentsFolder)
-        };
+        let resolve = |target| resolve_target_from(&idx, target, Region::InsideAgentsFolder);
         assert_eq!(resolve("/rust").unwrap().clean_path, "rust");
         assert_eq!(resolve("/Lang/rust.md").unwrap().clean_path, "Lang/rust");
         assert_eq!(
