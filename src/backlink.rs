@@ -172,6 +172,24 @@ impl ScopeBacklinks {
         }
     }
 
+    fn index_note(
+        &mut self,
+        key: PathBuf,
+        vpath: &str,
+        source: SourceMeta,
+        (edges, ids): (ReferrerEdges, Vec<String>),
+    ) {
+        self.apply_referrer(vpath, Some(edges));
+        self.manifest.insert(
+            key,
+            FileMeta {
+                vpath: vpath.to_owned(),
+                source,
+                referenced_ids: Some(ids),
+            },
+        );
+    }
+
     /// Replace one referrer's edges (`Some`) or drop them entirely (`None`),
     /// keeping the reverse map and the basename inversion consistent.
     fn apply_referrer(&mut self, referrer: &str, edges: Option<ReferrerEdges>) {
@@ -379,15 +397,21 @@ impl BacklinkEngine {
     /// repeatedly; the build runs once. Each scope is built outside the lock, so
     /// queries and writes proceed meanwhile.
     pub fn warm(&self) {
-        self.warmed.call_once(|| self.build_all());
+        self.warmed.call_once(|| self.build_all(false));
     }
 
-    fn build_all(&self) {
+    #[cfg(feature = "distributed")]
+    pub(crate) fn warm_vault(&self) {
+        self.warmed.call_once(|| self.build_all(true));
+    }
+
+    fn build_all(&self, vault: bool) {
         let started = Instant::now();
         tracing::info!("backlink index build started");
-        let ids = self
-            .storage
-            .scan_snapshot()
+        let generation = self.generation.load(Ordering::Acquire);
+        let snapshot = self.storage.scan_snapshot();
+        let ids = snapshot
+            .as_ref()
             .map(|s| s.duplicate_ids())
             .unwrap_or_default();
         if !ids.is_empty() {
@@ -402,27 +426,105 @@ impl BacklinkEngine {
         if self.storage.resolver().scheme().is_empty() {
             scope_dirs.push(String::new());
         }
-        let lock = || self.state.lock().expect("backlink state poisoned");
-        for scope in &scope_dirs {
-            if lock().scopes.contains_key(scope) {
-                continue;
+        if vault {
+            let result =
+                snapshot.and_then(|storage| self.build_vault(&storage, generation, &scope_dirs));
+            if let Err(error) = result {
+                tracing::warn!(%error, "could not warm Vault backlinks");
             }
-            let sb = self.build_scope(scope, &self.startup_regions(scope));
-            let mut state = lock();
-            // A query may have built this scope meanwhile, over its caller's regions.
-            if !state.scopes.contains_key(scope) {
-                #[cfg(feature = "recall-tantivy")]
-                self.persist_scope(&sb);
-                state.scopes.insert(scope.clone(), sb);
+        } else {
+            let lock = || self.state.lock().expect("backlink state poisoned");
+            for scope in &scope_dirs {
+                if lock().scopes.contains_key(scope) {
+                    continue;
+                }
+                let sb = self.build_scope(scope, &self.startup_regions(scope));
+                let mut state = lock();
+                // A query may have built this scope meanwhile, over its caller's regions.
+                if !state.scopes.contains_key(scope) {
+                    #[cfg(feature = "recall-tantivy")]
+                    self.persist_scope(&sb);
+                    state.scopes.insert(scope.clone(), sb);
+                }
             }
         }
-        let state = lock();
+        let state = self.state.lock().expect("backlink state poisoned");
         self.ready.store(true, Ordering::Release);
         tracing::info!(
             scopes = state.scopes.len(),
             elapsed = ?started.elapsed(),
             "backlink index ready"
         );
+    }
+
+    // Vault has no persisted indexes. Only the note body is shared across scopes.
+    fn build_vault(
+        &self,
+        storage: &Storage,
+        generation: u64,
+        scopes: &[String],
+    ) -> Result<(), MuninnError> {
+        let resolver = storage.resolver();
+        let mut indexes = Vec::new();
+        // Each file belongs to one private index or to all indexes.
+        let mut files = Vec::new();
+        let shared = if self.regions.contains(&Region::OutsideAgentsFolder) && !scopes.is_empty() {
+            storage.list_outside_agents_folder()?
+        } else {
+            Vec::new()
+        };
+        for path in shared {
+            if let Ok(physical) = resolver.resolve("", &path) {
+                files.push((physical, path, 0..scopes.len()));
+            }
+        }
+        let shared_len = files.len();
+        for scope in scopes {
+            let mut sb = ScopeBacklinks::new(scope, &self.regions);
+            sb.seen_generation = generation;
+            sb.catalog_revision = resolver.catalog_revision();
+            sb.catalog_paths = resolver.catalog_paths();
+            for (_, path, _) in &files[..shared_len] {
+                sb.forward
+                    .insert(path.as_str(), Region::OutsideAgentsFolder);
+            }
+            for path in storage.list_inside_agents_folder(scope)? {
+                if let Ok(physical) = resolver.resolve(scope, &path) {
+                    sb.forward.insert(path.as_str(), Region::InsideAgentsFolder);
+                    files.push((physical, path, indexes.len()..indexes.len() + 1));
+                }
+            }
+            sb.forward.sort();
+            indexes.push(sb);
+        }
+        for batch in files.chunks(256) {
+            let notes = crate::storage::in_parallel(batch, 4, |(path, vpath, visible)| {
+                let mut source = SourceMeta::stat(storage, path).ok()?;
+                let body = storage.read(path).ok()?;
+                source.record(&body);
+                let from = resolver.detect_region(vpath);
+                let links = indexes[visible.clone()]
+                    .iter()
+                    .map(|sb| compute_link_edges(&body, &sb.scope, from, resolver, &sb.forward))
+                    .collect::<Vec<_>>();
+                Some((source, links))
+            });
+            for ((path, vpath, visible), note) in batch.iter().zip(notes) {
+                let Some((source, links)) = note else {
+                    continue;
+                };
+                self.ingested.fetch_add(1, Ordering::AcqRel);
+                for (sb, edges) in indexes[visible.clone()].iter_mut().zip(links) {
+                    sb.index_note(path.as_path().to_owned(), vpath.as_str(), source, edges);
+                }
+            }
+        }
+        let mut state = self.state.lock().expect("backlink state poisoned");
+        for mut sb in indexes {
+            sb.last_reconcile = Some(Instant::now());
+            state.scopes.entry(sb.scope.clone()).or_insert(sb);
+        }
+        Ok(())
     }
 
     /// Start the filesystem watcher: any change under the vault root marks the
@@ -724,17 +826,8 @@ impl BacklinkEngine {
                 source.record(&body);
                 self.ingested.fetch_add(1, Ordering::AcqRel);
                 let from = referrer_region(resolver, vpath);
-                let (edges, ids) =
-                    compute_link_edges(&body, &sb.scope, from, resolver, &sb.forward);
-                sb.apply_referrer(vpath, Some(edges));
-                sb.manifest.insert(
-                    key,
-                    FileMeta {
-                        vpath: vpath.clone(),
-                        source,
-                        referenced_ids: Some(ids),
-                    },
-                );
+                let links = compute_link_edges(&body, &sb.scope, from, resolver, &sb.forward);
+                sb.index_note(key, vpath, source, links);
                 processed.insert(vpath.clone());
             } else {
                 seen.remove(&key);
@@ -853,17 +946,8 @@ impl BacklinkEngine {
                 if let Ok(body) = storage.read(physical) {
                     source.record(&body);
                     self.ingested.fetch_add(1, Ordering::AcqRel);
-                    let (edges, ids) =
-                        compute_link_edges(&body, &sb.scope, region, resolver, &sb.forward);
-                    sb.apply_referrer(&vpath, Some(edges));
-                    sb.manifest.insert(
-                        key,
-                        FileMeta {
-                            vpath: vpath.clone(),
-                            source,
-                            referenced_ids: Some(ids),
-                        },
-                    );
+                    let links = compute_link_edges(&body, &sb.scope, region, resolver, &sb.forward);
+                    sb.index_note(key, &vpath, source, links);
                 }
                 // A new note can re-point existing links carrying its basename
                 // (own-scope-preferred tie-break, dangling-link activation).
@@ -1494,6 +1578,46 @@ mod tests {
                 .backlinks("jarvis.tony", "Agents/@/notes/ghost")
                 .is_empty()
         );
+    }
+
+    #[cfg(feature = "distributed")]
+    #[test]
+    fn vault_warmup_reads_shared_notes_once_and_resolves_links_per_scope() {
+        let tmp = fixture_vault();
+        let engine = engine_over(&tmp, Duration::from_secs(3600), 256);
+        engine.warm_vault();
+        assert!(engine.is_ready());
+        for scope in ["jarvis.tony", "jarvis.sam"] {
+            for target in ["Lang/rust", "Agents/@/topics/rust"] {
+                assert_eq!(
+                    engine.backlinks(scope, target),
+                    scan_backlinks(&engine.storage, scope, target)
+                );
+            }
+        }
+        assert_eq!(engine.ingested_count(), 8);
+    }
+
+    #[cfg(feature = "distributed")]
+    #[test]
+    fn failed_vault_warmup_leaves_scopes_to_build_on_demand() {
+        let tmp = fixture_vault();
+        let engine = engine_over(&tmp, Duration::from_secs(3600), 256);
+        crate::notes::FAIL_SCANS.set(true);
+        engine.warm_vault();
+        crate::notes::FAIL_SCANS.set(false);
+
+        let links = || engine.backlinks("jarvis.tony", "Lang/rust");
+        assert_eq!(links(), ["Actions/release.md", "Agents/@/notes/memo.md"]);
+        let generation = engine.generation.load(Ordering::Acquire);
+        let path = test_resolver(tmp.path())
+            .resolve("", &VirtualPath::new("Actions/release.md").unwrap())
+            .unwrap();
+        std::fs::write(path.as_path(), "no links").unwrap();
+        engine.on_write("", Region::OutsideAgentsFolder, &path);
+        assert_eq!(links(), ["Agents/@/notes/memo.md"]);
+        assert_eq!(engine.generation.load(Ordering::Acquire), generation);
+        assert!(engine.is_ready());
     }
 
     #[test]

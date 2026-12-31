@@ -497,7 +497,7 @@ pub async fn vault() -> Result<()> {
     // Creating or renaming a note needs its referrers; do not make the first caller index them.
     // A plain thread lets the process exit without waiting for the warm-up.
     let backlinks = server.toolbox.backlink_engine();
-    std::thread::spawn(move || backlinks.warm());
+    std::thread::spawn(move || backlinks.warm_vault());
     let view = View {
         manifest: None,
         server,

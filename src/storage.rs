@@ -203,12 +203,15 @@ fn start_writeback(file: &std::fs::File) {
 }
 
 /// Run `f` for every item on a few threads and keep the order of the results.
-fn in_parallel<T: Sync, R: Send>(
+pub(crate) fn in_parallel<T: Sync, R: Send>(
     items: &[T],
-    f: impl Fn(&T) -> Result<R, MuninnError> + Sync,
-) -> Result<Vec<R>, MuninnError> {
-    const MAX_THREADS: usize = 16;
-    let (f, chunk) = (&f, items.len().div_ceil(MAX_THREADS).max(1));
+    threads: usize,
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    if items.len() < 2 {
+        return items.iter().map(f).collect();
+    }
+    let (f, chunk) = (&f, items.len().div_ceil(threads));
     std::thread::scope(|s| {
         let workers: Vec<_> = items
             .chunks(chunk)
@@ -216,7 +219,7 @@ fn in_parallel<T: Sync, R: Send>(
             .collect();
         workers
             .into_iter()
-            .flat_map(|w| w.join().expect("temp writer panicked"))
+            .flat_map(|w| w.join().expect("worker panicked"))
             .collect()
     })
 }
@@ -509,7 +512,7 @@ impl Storage {
             temp.write_all(content.as_bytes())
                 .map_err(|e| MuninnError::io("writing temp file", &e))?;
             start_writeback(temp.as_file());
-            Ok(temp)
+            Ok::<_, MuninnError>(temp)
         };
         let sync = |temp: &tempfile::NamedTempFile| {
             sync(temp.as_file()).map_err(|e| MuninnError::io("syncing temp file", &e))
@@ -518,8 +521,12 @@ impl Storage {
         let mut temps = Vec::with_capacity(files.len());
         for group in files.chunks(SYNC_GROUP) {
             // Written before the first sync, the files share a few journal commits.
-            let written = in_parallel(group, write)?;
-            in_parallel(&written, sync)?;
+            let written = in_parallel(group, 16, write)
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()?;
+            in_parallel(&written, 16, sync)
+                .into_iter()
+                .collect::<Result<(), _>>()?;
             temps.extend(written.into_iter().map(|temp| temp.into_temp_path()));
         }
         before_persist()?;
