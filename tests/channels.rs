@@ -674,7 +674,9 @@ fn unified_duplicates_fail_closed() {
     write(&tb, TONY, path, "a").unwrap();
     let f = only_note(&tmp, "Agents/team");
     std::fs::copy(&f, f.with_file_name("Plan.0123456789abcdef.md")).unwrap();
-    assert_eq!(code(read(&tb, TONY, path)), "duplicate_virtual_path");
+    let error = read(&tb, TONY, path).unwrap_err();
+    assert_eq!(error.code().as_str(), "duplicate_virtual_path");
+    assert!(error.to_string().contains("vault"), "{error}");
     std::fs::rename(
         f.with_file_name("Plan.0123456789abcdef.md"),
         f.with_file_name(
@@ -730,10 +732,9 @@ fn unified_session_versions_and_duplicates() {
         "conflict"
     );
     write(&tb, who, "Agents/@/more/Plan.md", "other").unwrap();
-    assert_eq!(
-        code(write(&tb, who, "Agents/@/docs/test.md", "[[Plan]]")),
-        "ambiguous_link"
-    );
+    let error = write(&tb, who, "Agents/@/docs/test.md", "[[Plan]]").unwrap_err();
+    assert_eq!(error.code().as_str(), "ambiguous_link");
+    assert!(error.to_string().contains("[[folder/name]]"), "{error}");
     assert_eq!(list(&tb, who, json!({"path_prefix":"docs"})), vec![note]);
 }
 

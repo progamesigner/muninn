@@ -128,9 +128,14 @@ pub enum MuninnError {
          interrupted, or remove one copy from the vault"
     )]
     DuplicateNoteId,
-    #[error("duplicate_virtual_path")]
+    #[error(
+        "duplicate_virtual_path: two files share this note's path; ask the user to keep one \
+         copy in the vault and move or remove the other"
+    )]
     DuplicateVirtualPath,
-    #[error("ambiguous_link")]
+    #[error(
+        "ambiguous_link: more than one note matches a link; add its folder, as in `[[folder/name]]`"
+    )]
     AmbiguousLink,
     #[error("not found: '{virtual_path}'")]
     NotFound { virtual_path: String },
