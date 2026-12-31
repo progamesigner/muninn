@@ -31,7 +31,9 @@ Property updates preserve `---` and Unicode line and paragraph separators
 (U+2028 and U+2029) in keys and string values, including nested values.
 When needed, Muninn writes the properties as escaped JSON inside the YAML
 frontmatter block so those characters survive reading and later updates.
-Updates sort top-level keys and replace YAML formatting and comments.
+Updates sort top-level keys. Other properties keep their text and the comments
+above them. If a property uses a YAML alias, or the whole block is written in
+braces, Muninn rewrites the block without its comments and formatting.
 
 ## Private channel root
 

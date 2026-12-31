@@ -10,6 +10,8 @@
 //! [`merge`] is stricter: it refuses a leading fence it cannot interpret rather
 //! than clobber it.
 
+use std::collections::BTreeMap;
+
 /// The result of splitting a note into its frontmatter properties and its body.
 pub struct Frontmatter {
     /// The parsed properties as a JSON object (empty when there is no frontmatter).
@@ -53,9 +55,9 @@ pub enum MergeError {
 
 /// Merge `updates` into the note's frontmatter properties: each key upserts its
 /// JSON value, an explicit `null` deletes the key. The block is re-emitted as
-/// `---\n<yaml>\n---\n` with top-level keys in sorted order (comments and YAML
-/// formatting are not preserved), created when the note has none, and omitted
-/// entirely when the merge empties it. The body is re-attached byte-identical.
+/// `---\n<yaml>\n---\n` with top-level keys in sorted order, created when the note
+/// has none, and omitted entirely when the merge empties it. Properties that are
+/// not updated keep their text where YAML allows it. The body is re-attached byte-identical.
 /// A leading fence that cannot be interpreted as a property block is refused.
 pub fn merge(
     content: &str,
@@ -72,9 +74,23 @@ pub fn merge(
     if props.is_empty() {
         return Ok(body.to_string());
     }
-    let ordered: std::collections::BTreeMap<&String, &serde_json::Value> = props.iter().collect();
-    let mut yaml =
-        serde_yaml::to_string(&ordered).map_err(|e| MergeError::Serialize(e.to_string()))?;
+    let ordered: BTreeMap<&String, &serde_json::Value> = props.iter().collect();
+    let kept = property_texts(content);
+    let emit = |props: &BTreeMap<_, _>| {
+        serde_yaml::to_string(props).map_err(|e| MergeError::Serialize(e.to_string()))
+    };
+    let mut yaml = String::new();
+    for (key, value) in &ordered {
+        match kept.get(*key).filter(|_| !updates.contains_key(*key)) {
+            Some(text) => yaml.push_str(text),
+            None => yaml.push_str(&emit(&[(*key, *value)].into())?),
+        }
+    }
+    // Aliases and braces can tie properties together, so their text may not work on its own.
+    let reread = serde_yaml::from_str::<serde_json::Map<_, _>>(&yaml);
+    if !reread.is_ok_and(|reread| reread == props) {
+        yaml = emit(&ordered)?;
+    }
     if yaml.contains(['\u{2028}', '\u{2029}']) {
         // YAML block scalars mishandle Unicode separators; JSON escapes preserve their bytes.
         yaml = serde_json::to_string(&ordered)
@@ -84,6 +100,25 @@ pub fn merge(
         yaml.push('\n');
     }
     Ok(format!("---\n{yaml}---\n{body}"))
+}
+
+/// The lines of each top-level property, with the comments right above it.
+fn property_texts(content: &str) -> BTreeMap<String, String> {
+    let start = regex::Regex::new(r"(?m)^(?:#.*\n)*(?:[^\s#-]|-\S)").unwrap();
+    let block = after_opening_fence(content).and_then(split_closing_fence);
+    let yaml = block.map_or("", |(yaml, _)| yaml);
+    let mut starts: Vec<_> = start.find_iter(yaml).map(|m| m.start()).collect();
+    starts.push(yaml.len());
+    let mut texts = BTreeMap::<String, String>::new();
+    for range in starts.windows(2) {
+        let text = &yaml[range[0]..range[1]];
+        if let Ok(property) = serde_yaml::from_str::<serde_json::Map<_, _>>(text)
+            && let Some(key) = property.keys().next()
+        {
+            texts.entry(key.clone()).or_default().push_str(text);
+        }
+    }
+    texts
 }
 
 /// Split `content` into its existing properties and body for a merge. Unlike
@@ -200,6 +235,59 @@ mod tests {
         )
         .unwrap();
         assert_eq!(merged, "---\nalpha: 2\nzebra: 1\n---\nbody\n");
+    }
+
+    #[test]
+    fn merge_keeps_the_text_of_untouched_properties() {
+        let kept = "# release\nversion: 1.10\ncount: 0x1F\nratio: 0.1234567890123456789\n\
+                    list:\n- 'a'\n-   b\nnone: .nan\ntext: |+\n  one\n\n";
+        let mut sorted = [
+            "# release\nversion: 1.10\n",
+            "count: 0x1F\n",
+            "ratio: 0.1234567890123456789\n",
+            "list:\n- 'a'\n-   b\n",
+            "none: .nan\n",
+            "text: |+\n  one\n\n",
+            "status: done\n",
+        ];
+        sorted.sort_by_key(|text| text.trim_start_matches("# release\n"));
+        let merged = merge(
+            &format!("---\n{kept}status: \"draft\" # old\n---\nbody\n"),
+            &updates(serde_json::json!({ "status": "done" })),
+        )
+        .unwrap();
+        assert_eq!(merged, format!("---\n{}---\nbody\n", sorted.concat()));
+    }
+
+    #[test]
+    fn merge_keeps_crlf_in_untouched_properties() {
+        let merged = merge(
+            "---\r\n# v\r\na: '1'\r\nb: |\r\n  x\r\n---\r\nbody\r\n",
+            &updates(serde_json::json!({ "c": 2 })),
+        );
+        let expected = "---\n# v\r\na: '1'\r\nb: |\r\n  x\r\nc: 2\n---\nbody\r\n";
+        assert_eq!(merged.unwrap(), expected);
+    }
+
+    /// Text that only makes sense with its neighbours is written out again.
+    #[test]
+    fn merge_rewrites_properties_that_cannot_stand_alone() {
+        for block in [
+            "b: &x [1]\na: *x\n",
+            "{b: [1], a: [1]}\n",
+            "b: [\n1]\na: [1]\n",
+        ] {
+            let merged = merge(
+                &format!("---\n{block}---\n"),
+                &updates(serde_json::json!({ "c": 2 })),
+            )
+            .unwrap();
+            assert_eq!(
+                parse(&merged).props,
+                serde_json::json!({ "a": [1], "b": [1], "c": 2 }),
+                "{merged}"
+            );
+        }
     }
 
     #[test]
@@ -327,6 +415,6 @@ mod tests {
         let content = format!("---\r\nstatus: draft\r\n---\r\n{body}");
         let merged = merge(&content, &updates(serde_json::json!({ "n": 1 }))).unwrap();
         assert!(merged.ends_with(body));
-        assert_eq!(merged, format!("---\nn: 1\nstatus: draft\n---\n{body}"));
+        assert_eq!(merged, format!("---\nn: 1\nstatus: draft\r\n---\n{body}"));
     }
 }
