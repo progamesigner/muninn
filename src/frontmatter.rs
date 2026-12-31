@@ -21,10 +21,7 @@ pub struct Frontmatter {
 /// Parse a leading `---` YAML frontmatter block, if present.
 pub fn parse(content: &str) -> Frontmatter {
     let empty = || serde_json::Value::Object(serde_json::Map::new());
-    let rest = content
-        .strip_prefix("---\n")
-        .or_else(|| content.strip_prefix("---\r\n"));
-    if let Some(rest) = rest
+    if let Some(rest) = after_opening_fence(content)
         && let Some((yaml, body)) = split_closing_fence(rest)
         && let Ok(value) = serde_yaml::from_str::<serde_json::Value>(yaml)
         && value.is_object()
@@ -96,10 +93,7 @@ pub fn merge(
 fn split_existing(
     content: &str,
 ) -> Result<(serde_json::Map<String, serde_json::Value>, &str), MergeError> {
-    let Some(rest) = content
-        .strip_prefix("---\n")
-        .or_else(|| content.strip_prefix("---\r\n"))
-    else {
+    let Some(rest) = after_opening_fence(content) else {
         return Ok((serde_json::Map::new(), content));
     };
     let Some((yaml, body)) = split_closing_fence(rest) else {
@@ -113,6 +107,14 @@ fn split_existing(
         Ok(_) => Err(MergeError::NotAMapping),
         Err(e) => Err(MergeError::InvalidYaml(e.to_string())),
     }
+}
+
+/// Windows editors may put a byte order mark before the fence.
+fn after_opening_fence(content: &str) -> Option<&str> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    content
+        .strip_prefix("---\n")
+        .or_else(|| content.strip_prefix("---\r\n"))
 }
 
 /// Split `rest` at the first line that is exactly `---`, returning the YAML before
@@ -198,6 +200,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(merged, "---\nalpha: 2\nzebra: 1\n---\nbody\n");
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_hide_the_properties() {
+        let content = "\u{feff}---\nstatus: draft\n---\nbody\n";
+        assert_eq!(parse(content).props["status"], "draft");
+        assert_eq!(parse(content).body, "body\n");
+        let merged = merge(content, &updates(serde_json::json!({ "n": 1 }))).unwrap();
+        assert_eq!(merged, "---\nn: 1\nstatus: draft\n---\nbody\n");
     }
 
     #[test]
