@@ -938,14 +938,27 @@ fn read_outside_under_scoped_is_denied() {
 fn read_missing_is_not_found() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
-    assert_code(
-        call(
-            &tb,
-            "read_memory_note",
-            json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/nope.md"}),
+    let path = "Agents/@/topics/nope.md";
+    for (tool, args) in [
+        ("read_memory_note", json!({})),
+        ("delete_memory_note", json!({})),
+        (
+            "edit_memory_note",
+            json!({"search_string":"a","replace_string":"b"}),
         ),
-        "not_found",
-    );
+        (
+            "rename_memory_note",
+            json!({"new_path":"Agents/@/topics/b.md"}),
+        ),
+    ] {
+        let mut args = args;
+        args["agent"] = json!("jarvis");
+        args["user"] = json!("tony");
+        args["path"] = json!(path);
+        let error = call(&tb, tool, args).unwrap_err();
+        assert_eq!(error.code().as_str(), "not_found");
+        assert_eq!(error.to_string(), format!("not found: '{path}'"), "{tool}");
+    }
 }
 
 #[test]
@@ -1453,6 +1466,10 @@ fn batch_read_partial_failure_does_not_void_the_batch() {
     );
     assert_eq!(notes[1]["path"], "Agents/@/topics/missing.md");
     assert_eq!(notes[1]["error"]["code"], "not_found");
+    assert_eq!(
+        notes[1]["error"]["message"],
+        "not found: 'Agents/@/topics/missing.md'"
+    );
     assert!(notes[1].get("content").is_none());
     assert_eq!(
         notes[2],

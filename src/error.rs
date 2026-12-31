@@ -7,6 +7,7 @@
 //! Raw OS error strings are never propagated to the MCP-facing message — IO failures
 //! carry only an [`std::io::ErrorKind`] and a static context label.
 
+use crate::path::VirtualPath;
 use rmcp::ErrorData as McpError;
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::json;
@@ -207,6 +208,16 @@ impl MuninnError {
             MuninnError::Io { .. } => ErrorCode::Io,
             MuninnError::Config { .. } => ErrorCode::Config,
             MuninnError::Transport { .. } => ErrorCode::Transport,
+        }
+    }
+
+    /// Name the note as the caller did. Storage knows only its physical path.
+    pub(crate) fn at(self, path: &VirtualPath) -> Self {
+        match self {
+            MuninnError::NotFound { .. } => MuninnError::NotFound {
+                virtual_path: path.to_string(),
+            },
+            error => error,
         }
     }
 

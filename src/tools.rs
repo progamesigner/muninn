@@ -1085,7 +1085,8 @@ impl Toolbox {
                 virtual_path: vpath.as_str().to_string(),
             });
         }
-        let stored = self.storage.read_stored(&physical)?;
+        let stored = self.storage.read_stored(&physical);
+        let stored = stored.map_err(|e| e.at(vpath))?;
         Ok((physical, stored))
     }
 
@@ -1563,7 +1564,9 @@ impl Toolbox {
             )?;
             Some(new_ver)
         } else {
-            self.storage.edit_with(&physical, compute_next)?;
+            self.storage
+                .edit_with(&physical, compute_next)
+                .map_err(|e| e.at(&vpath))?;
             None
         };
 
@@ -1594,7 +1597,7 @@ impl Toolbox {
                 virtual_path: vpath.as_str().to_string(),
             });
         }
-        self.storage.delete(&physical)?;
+        self.storage.delete(&physical).map_err(|e| e.at(&vpath))?;
         self.backlinks_on_delete(&scope, region, &physical);
         let removed_dirs = self.prune_empty_parents(&scope, &physical);
         Ok(ok_json(
@@ -1663,7 +1666,8 @@ impl Toolbox {
                 virtual_path: vpath.as_str().to_string(),
             });
         }
-        let stored = self.storage.read(&src_physical)?;
+        let stored = self.storage.read(&src_physical);
+        let stored = stored.map_err(|e| e.at(&vpath))?;
 
         let dest_physical = resolver.resolve(&scope, &new_vpath)?;
         if !self.storage.is_visible(&dest_physical) {
