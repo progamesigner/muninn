@@ -231,11 +231,35 @@ thread_local! {
 }
 
 #[cfg(test)]
+thread_local! {
+    static SYNCED_DIRS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
 fn disk_step() {
     if let Some(left) = STEPS_LEFT.get() {
         assert!(left > 0, "killed");
         STEPS_LEFT.set(Some(left - 1));
     }
+}
+
+/// Without this a power cut can undo a rename or removal in `dir`. The change is already in place,
+/// so a failure is only logged: an error would make the caller repeat it.
+fn sync_dir(dir: &Path) {
+    #[cfg(test)]
+    SYNCED_DIRS.with_borrow_mut(|dirs| dirs.push(dir.to_path_buf()));
+    #[cfg(unix)]
+    if let Err(error) = std::fs::File::open(dir).and_then(|dir| dir.sync_all())
+        // Some network filesystems cannot sync a folder.
+        && !matches!(
+            error.kind(),
+            std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+        )
+    {
+        tracing::warn!(dir = %dir.display(), %error, "could not sync a folder after changing it");
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
 }
 
 impl Storage {
@@ -537,6 +561,8 @@ impl Storage {
                 .map_err(|e| MuninnError::io("renaming temp file", &e.error))?;
             on_persist(i);
         }
+        let folders: BTreeSet<_> = files.iter().map(|(p, _)| p.as_path().parent()).collect();
+        folders.into_iter().flatten().for_each(sync_dir);
         Ok(())
     }
 
@@ -554,6 +580,7 @@ impl Storage {
             .map_err(|e| MuninnError::io("syncing temp file", &e))?;
         temp.persist(physical.as_path())
             .map_err(|e| MuninnError::io("renaming temp file", &e.error))?;
+        physical.as_path().parent().into_iter().for_each(sync_dir);
         Ok(content.len())
     }
 
@@ -598,7 +625,10 @@ impl Storage {
     pub fn delete(&self, physical: &PhysicalPath) -> Result<(), MuninnError> {
         self.with_target_lock(physical.as_path(), || {
             match std::fs::remove_file(physical.as_path()) {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    physical.as_path().parent().into_iter().for_each(sync_dir);
+                    Ok(())
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(MuninnError::NotFound {
                     virtual_path: self.display_path(physical),
                 }),
@@ -686,8 +716,10 @@ impl Storage {
     /// Create any missing parent directories for a write target.
     pub fn mkdirs_for(&self, physical: &PhysicalPath) -> Result<(), MuninnError> {
         if let Some(parent) = physical.as_path().parent() {
+            let missing = parent.ancestors().take_while(|dir| !dir.exists()).count();
             std::fs::create_dir_all(parent)
                 .map_err(|e| MuninnError::io("creating parent directories", &e))?;
+            parent.ancestors().skip(1).take(missing).for_each(sync_dir);
         }
         Ok(())
     }
@@ -1095,13 +1127,14 @@ impl Storage {
             },
             on_persist,
         )?;
-        if moved {
-            return Ok(());
+        if !moved {
+            #[cfg(test)]
+            disk_step();
+            std::fs::remove_file(source.as_path())
+                .map_err(|e| MuninnError::io("deleting renamed source", &e))?;
         }
-        #[cfg(test)]
-        disk_step();
-        std::fs::remove_file(source.as_path())
-            .map_err(|e| MuninnError::io("deleting renamed source", &e))
+        source.as_path().parent().into_iter().for_each(sync_dir);
+        Ok(())
     }
 
     fn display_path(&self, physical: &PhysicalPath) -> String {
@@ -1462,6 +1495,51 @@ mod tests {
         // A mode that cannot be read is not a new note's: here a parent of the source is a file.
         let odd = s.resolver.resolve("s", &vp("plain/n.md")).unwrap();
         assert!(s.open_temp_for(&note, &odd, &|_| {}).is_err());
+    }
+
+    /// The note is already in place, and an error would make the caller append it again.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_sync_does_not_fail_the_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let s = storage(&tmp, "Agents", "", true, false);
+        let note = s.resolver.resolve("s", &vp("x/n.md")).unwrap();
+        s.write_atomic(&note, "x").unwrap();
+        let allow = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(tmp.path().join("x"), mode).unwrap();
+        };
+        allow(0o300);
+        let written = s.write_atomic(&note, "xy");
+        allow(0o700);
+        assert_eq!(written.unwrap(), 2);
+    }
+
+    /// A rename or removal can be lost in a power cut until its folder is synced.
+    #[test]
+    fn changes_sync_the_folders_they_touch() {
+        let tmp = TempDir::new().unwrap();
+        let s = storage(&tmp, "Agents", "", true, false);
+        let root = tmp.path().canonicalize().unwrap();
+        let synced = |f: &dyn Fn()| {
+            SYNCED_DIRS.take();
+            f();
+            let dirs = SYNCED_DIRS.take();
+            let relative = dirs.iter().map(|d| d.strip_prefix(&root).unwrap());
+            relative
+                .map(|d| d.to_str().unwrap().to_owned())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let set = |dirs: &[&str]| dirs.iter().map(|d| d.to_string()).collect();
+        let a = s.resolver.resolve("s", &vp("x/y/a.md")).unwrap();
+        let b = s.resolver.resolve("s", &vp("z/b.md")).unwrap();
+        let write = || assert_eq!(s.write_atomic(&a, "x").unwrap(), 1);
+        assert_eq!(synced(&write), set(&["", "x", "x/y"]));
+        assert_eq!(synced(&write), set(&["x/y"]));
+        let rename = || s.rename_many(&a, "x", &[(&b, "x", None)], |_| {}).unwrap();
+        assert_eq!(synced(&rename), set(&["", "x/y", "z"]));
+        assert_eq!(synced(&|| s.delete(&b).unwrap()), set(&["z"]));
     }
 
     #[test]

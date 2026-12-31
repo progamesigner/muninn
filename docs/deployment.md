@@ -105,7 +105,8 @@ order. A rename checks its source and referrer snapshots under that lock set and
 returns `conflict` if another writer changed them during planning. Batch calls
 and rename remain nontransactional across files; a crash or a failed write can
 leave a completed prefix. A crash never leaves two copies of a managed note, unless its folders are
-on different mounts. Each file still uses temp-file, fsync and atomic rename.
+on different mounts. Each file still uses temp-file, fsync and atomic
+rename, followed by an fsync of its folder.
 
 The container image uses `/run/muninn/locks`. Native Linux builds default to
 `$XDG_RUNTIME_DIR/muninn/locks/<id>` when the runtime path is absolute.
