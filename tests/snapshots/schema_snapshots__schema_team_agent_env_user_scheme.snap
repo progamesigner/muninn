@@ -174,7 +174,7 @@ expression: "schemas_for(\"<team>.<agent>.<env>.<user>\")"
         },
         "glob": {
           "default": null,
-          "description": "Optional glob matched against vault-root paths (e.g. `Agents/diary/2026-*`).",
+          "description": "Optional glob matched against vault-root paths (e.g. `Agents/@/diary/2026-*`).",
           "type": [
             "string",
             "null"
@@ -198,7 +198,7 @@ expression: "schemas_for(\"<team>.<agent>.<env>.<user>\")"
         },
         "path_prefix": {
           "default": null,
-          "description": "Optional path prefix (e.g. `topics/rust` or `Agents/topics/rust`).",
+          "description": "Optional path prefix (e.g. `topics/rust` or `Agents/@/topics/rust`).",
           "type": [
             "string",
             "null"

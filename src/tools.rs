@@ -120,10 +120,10 @@ fn core_root_spec(filename: &str) -> Option<CoreRootSpec> {
 #[derive(JsonSchema, Deserialize)]
 #[allow(dead_code)]
 struct ListFields {
-    /// Optional path prefix (e.g. `topics/rust` or `Agents/topics/rust`).
+    /// Optional path prefix (e.g. `topics/rust` or `Agents/@/topics/rust`).
     #[serde(default)]
     path_prefix: Option<String>,
-    /// Optional glob matched against vault-root paths (e.g. `Agents/diary/2026-*`).
+    /// Optional glob matched against vault-root paths (e.g. `Agents/@/diary/2026-*`).
     #[serde(default)]
     glob: Option<String>,
     /// Sort order: `name_asc` (default) or `name_desc`.
@@ -332,7 +332,7 @@ struct RecallFields {
     modified_after: Option<String>,
     /// Include notes modified before this RFC 3339 timestamp or `YYYY-MM-DD` date.
     modified_before: Option<String>,
-    /// Optional path prefix (`topics/rust` or `Agents/topics/rust`).
+    /// Optional path prefix (`topics/rust` or `Agents/@/topics/rust`).
     path_prefix: Option<String>,
     /// Page size (default 200, max 1000).
     limit: Option<u64>,

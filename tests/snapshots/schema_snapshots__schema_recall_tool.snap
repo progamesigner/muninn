@@ -81,7 +81,7 @@ expression: "recall_schema_for(\"<agent>.<user>\")"
         ]
       },
       "path_prefix": {
-        "description": "Optional path prefix (`topics/rust` or `Agents/topics/rust`).",
+        "description": "Optional path prefix (`topics/rust` or `Agents/@/topics/rust`).",
         "type": [
           "string",
           "null"
