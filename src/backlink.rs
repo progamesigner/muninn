@@ -225,9 +225,7 @@ impl ScopeBacklinks {
 /// `rendered_scope`'s visible set: every visible note at least one of the
 /// content's links resolves to. This is the exact inverse of the forward link
 /// transform — computed with the same collector pass and
-/// [`wikilink::resolve_target`] as [`wikilink::references_to`], so for any
-/// target `t`, `compute_out_edges(...).contains(t)` agrees with
-/// `references_to(content, t, ...)`. Dangling links produce no targets.
+/// [`wikilink::resolve_target_from`]. Dangling links produce no targets.
 ///
 /// Exercised by this module's unit tests; the engine computes through
 /// [`compute_link_edges`].
@@ -1420,6 +1418,26 @@ mod tests {
 
     // --- 1.2: compute_out_edges mirrors references_to ---
 
+    /// Whether any link in `content` resolves to `target_clean_path`, one target at a time.
+    fn references_to(
+        content: &str,
+        target_clean_path: &str,
+        rendered_scope: &str,
+        from: Region,
+        resolver: &PathResolver,
+        index: &LinkIndex,
+    ) -> bool {
+        let mut found = false;
+        let _ = wikilink::rewrite_links(content, |kind, target| {
+            let stripped = wikilink::strip_target(kind, target, rendered_scope, resolver);
+            let clean = stripped.as_deref().unwrap_or(target);
+            found |= wikilink::resolve_target_from(index, clean, from)
+                .is_some_and(|entry| entry.clean_path == target_clean_path);
+            Ok::<_, MuninnError>(None)
+        });
+        found
+    }
+
     /// For every scenario content, the out-edge set must contain exactly the
     /// targets `references_to` confirms, for every candidate target.
     fn assert_edges_match(
@@ -1433,7 +1451,7 @@ mod tests {
         for target in candidates {
             assert_eq!(
                 edges.contains(*target),
-                crate::wikilink::references_to(
+                references_to(
                     content,
                     target,
                     scope,
@@ -1536,8 +1554,7 @@ mod tests {
                 continue;
             };
             let from = resolver.detect_region(&referrer);
-            if crate::wikilink::references_to(&content, target_clean, scope, from, resolver, &index)
-            {
+            if references_to(&content, target_clean, scope, from, resolver, &index) {
                 out.insert(referrer.as_str().to_string());
             }
         }

@@ -37,7 +37,7 @@ fn conditional_storage_child() {
         .as_deref()
         .map_or(ExpectedState::Absent, ExpectedState::Version);
     std::fs::write(root.join(format!("ready-{identity}")), "").unwrap();
-    let result = storage.write_conditional(&physical, &identity, expected);
+    let result = storage.modify_conditional(&physical, expected, |_| Ok(identity));
     std::process::exit(match result {
         Ok(_) => 0,
         Err(e) if e.code() == ErrorCode::Conflict => 10,
@@ -130,18 +130,20 @@ fn content_versions_identify_bytes_and_conflicts_preserve_the_file() {
         .unwrap();
     assert_eq!(
         storage
-            .write_conditional(&physical, "lost", ExpectedState::Version("stale"))
+            .modify_conditional(&physical, ExpectedState::Version("stale"), |_| Ok(
+                "lost".into()
+            ))
             .unwrap_err()
             .code(),
         ErrorCode::Conflict
     );
     storage
-        .write_conditional(&physical, "saved", ExpectedState::Absent)
+        .modify_conditional(&physical, ExpectedState::Absent, |_| Ok("saved".into()))
         .unwrap();
     for expected in [ExpectedState::Absent, ExpectedState::Version("stale")] {
         assert_eq!(
             storage
-                .write_conditional(&physical, "lost", expected)
+                .modify_conditional(&physical, expected, |_| Ok("lost".into()))
                 .unwrap_err()
                 .code(),
             ErrorCode::Conflict
@@ -149,10 +151,10 @@ fn content_versions_identify_bytes_and_conflicts_preserve_the_file() {
         assert_eq!(storage.read(&physical).unwrap(), "saved");
     }
     storage
-        .write_conditional(
+        .modify_conditional(
             &physical,
-            "next",
             ExpectedState::Version(&content_version(b"saved")),
+            |_| Ok("next".into()),
         )
         .unwrap();
     assert_eq!(storage.read(&physical).unwrap(), "next");

@@ -312,39 +312,6 @@ pub(crate) fn strip_target(
     })
 }
 
-/// Whether `content` (in its stored, on-disk form) contains at least one link
-/// that forward-resolves to the note at `target_clean_path` (its clean,
-/// vault-root-relative path with the `.md` extension stripped). Each collected
-/// target is resolved by ID or by its personal vault path against `index` with
-/// the same rules as the forward transform, so backlinks are the exact inverse
-/// of link navigation: a dangling link counts toward nothing, and an ambiguous
-/// basename counts only toward the entry forward resolution selects.
-///
-/// Retained as the correctness oracle for the backlink index's tests (the query
-/// paths read the maintained reverse index instead of scanning).
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn references_to(
-    content: &str,
-    target_clean_path: &str,
-    rendered_scope: &str,
-    from: Region,
-    resolver: &PathResolver,
-    index: &LinkIndex,
-) -> bool {
-    let mut found = false;
-    // Collector mode: the callback never rewrites and never errors.
-    let _ = rewrite_links(content, |kind, target| {
-        if !found {
-            let stripped = strip_target(kind, target, rendered_scope, resolver);
-            let clean = stripped.as_deref().unwrap_or(target);
-            found = resolve_target_from(index, clean, from)
-                .is_some_and(|entry| entry.clean_path == target_clean_path);
-        }
-        Ok::<_, MuninnError>(None)
-    });
-    found
-}
-
 /// The visible set as it will look after a rename: every entry of `index` with
 /// the note at `source_clean_path` replaced by `destination`. Link-target
 /// derivation (shortest names, ambiguity) for rename rewrites runs against this

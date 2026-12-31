@@ -403,22 +403,10 @@ impl Storage {
         })
     }
 
-    /// Atomically compare and replace a note across Storage instances and
-    /// processes sharing this vault. The filesystem must support advisory locks.
-    /// External editors must cooperate with this lock to serialize their writes.
-    pub fn write_conditional(
-        &self,
-        physical: &PhysicalPath,
-        content: &str,
-        expected: ExpectedState<'_>,
-    ) -> Result<usize, MuninnError> {
-        self.modify_conditional(physical, expected, |_| Ok(content.to_string()))
-            .map(|(written, _)| written)
-    }
-
     /// Atomically check `expected` under the stripe OS advisory lock, run `f`
     /// with the current UTF-8 content (or `None` when absent), and persist the
-    /// result. Returns `(bytes_written, new_version)`.
+    /// result. Returns `(bytes_written, new_version)`. The filesystem must support
+    /// advisory locks, and external editors must take them to serialize their writes.
     pub fn modify_conditional(
         &self,
         physical: &PhysicalPath,
@@ -499,25 +487,6 @@ impl Storage {
     /// file: every temp file is written and fsynced in parallel before any target
     /// is replaced, then each is renamed over its target in the given order, with
     /// `on_persist(i)` after each. A failure before the renames changes no target.
-    pub fn write_atomic_many(
-        &self,
-        files: &[(&PhysicalPath, &str)],
-        on_persist: impl FnMut(usize),
-    ) -> Result<(), MuninnError> {
-        self.write_atomic_many_with(files, &std::fs::File::sync_all, on_persist)
-    }
-
-    fn write_atomic_many_with(
-        &self,
-        files: &[(&PhysicalPath, &str)],
-        sync: &(dyn Fn(&std::fs::File) -> std::io::Result<()> + Sync),
-        on_persist: impl FnMut(usize),
-    ) -> Result<(), MuninnError> {
-        let targets: Vec<_> = files.iter().map(|(p, _)| p.as_path()).collect();
-        let _guard = self.lock_paths(&targets)?;
-        self.write_atomic_many_locked(files, None, sync, || Ok(()), on_persist)
-    }
-
     fn write_atomic_many_locked(
         &self,
         files: &[(&PhysicalPath, &str)],
@@ -582,29 +551,6 @@ impl Storage {
             .map_err(|e| MuninnError::io("renaming temp file", &e.error))?;
         physical.as_path().parent().into_iter().for_each(sync_dir);
         Ok(content.len())
-    }
-
-    /// Replace the unique occurrence of `search` with `replace`, persisting
-    /// atomically. The search string must occur exactly once.
-    pub fn edit_search_replace(
-        &self,
-        physical: &PhysicalPath,
-        search: &str,
-        replace: &str,
-    ) -> Result<usize, MuninnError> {
-        self.with_target_lock(physical.as_path(), || {
-            let current = self.read(physical)?;
-            let count = current.matches(search).count();
-            match count {
-                0 => Err(MuninnError::EditSearchNotFound),
-                1 => {
-                    let updated = current.replacen(search, replace, 1);
-                    self.write_atomic_locked(physical, &updated)?;
-                    Ok(search.len())
-                }
-                n => Err(MuninnError::EditSearchAmbiguous { count: n }),
-            }
-        })
     }
 
     /// Rewrite a note under its target lock: `edit` maps the current content to
@@ -1260,7 +1206,7 @@ mod tests {
             Ok(())
         };
         let mut persisted = Vec::new();
-        s.write_atomic_many_with(&files, &slow_sync, |i| persisted.push(i))
+        s.write_atomic_many_locked(&files, None, &slow_sync, || Ok(()), |i| persisted.push(i))
             .unwrap();
 
         assert!(peak.load(Ordering::SeqCst) > 1, "syncs never overlapped");
@@ -1293,14 +1239,20 @@ mod tests {
             Ok(())
         };
         let mut moved = 0;
-        s.write_atomic_many_with(&files, &sync, |_| {
-            assert_eq!(
-                synced.load(Ordering::SeqCst),
-                FILES,
-                "moved before the last sync"
-            );
-            moved += 1;
-        })
+        s.write_atomic_many_locked(
+            &files,
+            None,
+            &sync,
+            || Ok(()),
+            |_| {
+                assert_eq!(
+                    synced.load(Ordering::SeqCst),
+                    FILES,
+                    "moved before the last sync"
+                );
+                moved += 1;
+            },
+        )
         .unwrap();
         assert_eq!(moved, FILES);
         assert_eq!(written_first.load(Ordering::SeqCst), SYNC_GROUP);
@@ -1329,7 +1281,7 @@ mod tests {
         };
         let mut persisted = 0;
         assert!(
-            s.write_atomic_many_with(&files, &failing_sync, |_| persisted += 1)
+            s.write_atomic_many_locked(&files, None, &failing_sync, || Ok(()), |_| persisted += 1)
                 .is_err()
         );
 
@@ -1525,31 +1477,6 @@ mod tests {
         let rename = || s.rename_many(&a, "x", &[(&b, "x", None)], |_| {}).unwrap();
         assert_eq!(synced(&rename), set(&["", "x/y", "z"]));
         assert_eq!(synced(&|| s.delete(&b).unwrap()), set(&["z"]));
-    }
-
-    #[test]
-    fn edit_unique_succeeds_missing_and_ambiguous_fail() {
-        let tmp = TempDir::new().unwrap();
-        let s = storage(&tmp, "Agents", "<agent>.<user>", true, false);
-        let physical = s
-            .resolver
-            .resolve("jarvis.tony", &vp("Agents/@/n.md"))
-            .unwrap();
-
-        s.write_atomic(&physical, "alpha beta gamma").unwrap();
-        s.edit_search_replace(&physical, "beta", "BETA").unwrap();
-        assert_eq!(s.read(&physical).unwrap(), "alpha BETA gamma");
-
-        assert!(matches!(
-            s.edit_search_replace(&physical, "zeta", "z"),
-            Err(MuninnError::EditSearchNotFound)
-        ));
-
-        s.write_atomic(&physical, "dup dup").unwrap();
-        assert!(matches!(
-            s.edit_search_replace(&physical, "dup", "x"),
-            Err(MuninnError::EditSearchAmbiguous { count: 2 })
-        ));
     }
 
     #[test]

@@ -392,11 +392,6 @@ impl RecallEngine {
         })
     }
 
-    /// The effective backend after feature resolution.
-    pub fn effective_backend(&self) -> RecallBackendKind {
-        self.effective
-    }
-
     /// Whether the effective backend can apply frontmatter property filters.
     pub fn supports_property_filters(&self) -> bool {
         cfg!(feature = "recall-tantivy") && matches!(self.effective, RecallBackendKind::Tantivy)

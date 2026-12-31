@@ -126,9 +126,6 @@ fn striped_child() {
         "write" => {
             storage.write_atomic(&target, "new").unwrap();
         }
-        "edit" => {
-            storage.edit_search_replace(&target, "old", "new").unwrap();
-        }
         "edit_with" => {
             storage.edit_with(&target, |_| Ok("new".into())).unwrap();
         }
@@ -137,16 +134,11 @@ fn striped_child() {
         }
         "cas" => {
             storage
-                .write_conditional(
+                .modify_conditional(
                     &target,
-                    "new",
                     ExpectedState::Version(&muninn::storage::content_version(b"old")),
+                    |_| Ok("new".into()),
                 )
-                .unwrap();
-        }
-        "batch" => {
-            storage
-                .write_atomic_many(&[(&target, "new")], |_| {})
                 .unwrap();
         }
         "rename" => {
@@ -165,7 +157,7 @@ fn conditional_write_leaves_no_sidecars_and_empty_directories_can_be_pruned() {
     let storage = storage(tmp.path(), 3);
     let target = note(&storage, "Agents/deep/note.md");
     storage
-        .write_conditional(&target, "hello", ExpectedState::Absent)
+        .modify_conditional(&target, ExpectedState::Absent, |_| Ok("hello".into()))
         .unwrap();
     assert_eq!(
         std::fs::read_dir(target.as_path().parent().unwrap())
@@ -199,15 +191,7 @@ fn subprocess_appends_and_simultaneous_layout_initialization_lose_no_updates() {
 
 #[test]
 fn every_mutation_waits_for_the_same_cross_process_stripe() {
-    for mode in [
-        "write",
-        "edit",
-        "edit_with",
-        "delete",
-        "cas",
-        "batch",
-        "rename",
-    ] {
+    for mode in ["write", "edit_with", "delete", "cas", "rename"] {
         let tmp = tempfile::tempdir().unwrap();
         let storage = storage(tmp.path(), 3);
         let target = note(&storage, "Agents/deep/note.md");
@@ -257,6 +241,7 @@ fn collisions_duplicates_and_opposite_order_batches_do_not_deadlock() {
     let tmp = tempfile::tempdir().unwrap();
     let a = Arc::new(storage(tmp.path(), 1));
     let b = Arc::new(storage(tmp.path(), 1));
+    a.write_atomic(&note(&a, "Agents/a.md"), "note").unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     let workers: Vec<_> = [a, b]
         .into_iter()
@@ -266,13 +251,11 @@ fn collisions_duplicates_and_opposite_order_batches_do_not_deadlock() {
             std::thread::spawn(move || {
                 let x = note(&storage, "Agents/a.md");
                 let y = note(&storage, "Agents/b.md");
-                for _ in 0..4 {
-                    let files = if i == 0 {
-                        vec![(&x, "a"), (&y, "b"), (&x, "last")]
-                    } else {
-                        vec![(&y, "b"), (&x, "last")]
-                    };
-                    storage.write_atomic_many(&files, |_| {}).unwrap();
+                let (from, to) = if i == 0 { (&x, &y) } else { (&y, &x) };
+                for _ in 0..8 {
+                    // The note is at one path or the other, so one of the two moves is refused.
+                    let copy = (to, "note", None);
+                    let _ = storage.rename_many(from, "note", &[copy, copy], |_| {});
                 }
                 tx.send(()).unwrap();
             })
@@ -285,10 +268,11 @@ fn collisions_duplicates_and_opposite_order_batches_do_not_deadlock() {
     for worker in workers {
         worker.join().unwrap();
     }
-    assert_eq!(
-        std::fs::read_to_string(tmp.path().join("vault/Agents/a.md")).unwrap(),
-        "last"
-    );
+    let left: Vec<_> = std::fs::read_dir(tmp.path().join("vault/Agents"))
+        .unwrap()
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect();
+    assert_eq!(left, ["note"]);
 }
 
 #[test]
