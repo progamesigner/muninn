@@ -180,6 +180,8 @@ pub struct Journal {
     state: Mutex<State>,
     pub wake: tokio::sync::watch::Sender<()>,
     _watcher: RecommendedWatcher,
+    #[cfg(test)]
+    remove_after_walk: Option<PathBuf>,
 }
 
 impl Journal {
@@ -222,6 +224,8 @@ impl Journal {
             }),
             wake,
             _watcher: watcher,
+            #[cfg(test)]
+            remove_after_walk: None,
         })
     }
 
@@ -312,6 +316,7 @@ impl Journal {
             Err(e) => return Err(e.into()),
         };
         if exists {
+            let mut keys = Vec::new();
             for item in ignore::WalkBuilder::new(path)
                 .standard_filters(false)
                 .follow_links(false)
@@ -325,7 +330,17 @@ impl Journal {
                 let Some(key) = relative(&self.root, item.path()).filter(|s| supported(s)) else {
                     continue;
                 };
-                let mut file = open(&self.root, &key)?;
+                keys.push(key);
+            }
+            #[cfg(test)]
+            if let Some(path) = &self.remove_after_walk {
+                std::fs::remove_file(path)?;
+            }
+            let read = |key: &String| -> Result<_> {
+                let mut file = match open(&self.root, key) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    file => file?,
+                };
                 let modified = file.metadata()?.modified()?;
                 let mut bytes = Vec::new();
                 file.read_to_end(&mut bytes)?;
@@ -334,15 +349,26 @@ impl Journal {
                     revision: Some(revision_of(&bytes)),
                     modified: Some(modified),
                 };
-                if retry
-                    && (state.conflicts.contains(&key) || state.manifest.get(&key) != Some(&entry))
-                {
-                    state
-                        .pins
-                        .insert(&key, entry.revision.clone().unwrap(), &bytes)?;
+                Ok(Some((entry, retry.then_some(bytes))))
+            };
+            // Keep journal updates in walk order and retry buffers bounded.
+            for batch in keys.chunks(if retry { 1 } else { 256 }) {
+                for result in crate::storage::in_parallel(batch, 4, read) {
+                    let Some((entry, bytes)) = result? else {
+                        continue;
+                    };
+                    let key = &entry.path;
+                    if let Some(bytes) = bytes
+                        && (state.conflicts.contains(key)
+                            || state.manifest.get(key) != Some(&entry))
+                    {
+                        state
+                            .pins
+                            .insert(key, entry.revision.clone().unwrap(), &bytes)?;
+                    }
+                    removed.remove(key);
+                    state.update(key.clone(), Some(entry));
                 }
-                removed.remove(&key);
-                state.update(key, Some(entry));
             }
         }
         for key in removed {
@@ -461,6 +487,23 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5), "{delta:?}");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn scan_records_a_note_deleted_after_the_walk() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("gone.md");
+        fs::write(&path, "gone")?;
+        fs::write(root.path().join("keep.md"), "keep")?;
+        let mut journal = Journal::new(root.path().to_owned())?;
+        let cursor = journal.head()?;
+        journal.remove_after_walk = Some(path);
+        journal.pending.lock().unwrap().rescan = true;
+        let delta = journal.changes(Some(cursor))?;
+        assert_eq!(delta.files.len(), 1);
+        assert_eq!(delta.files[0].path, "gone.md");
+        assert_eq!(delta.files[0].revision, None);
+        Ok(())
     }
 
     #[test]
