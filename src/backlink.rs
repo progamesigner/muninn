@@ -465,57 +465,72 @@ impl BacklinkEngine {
         scopes: &[String],
     ) -> Result<(), MuninnError> {
         let resolver = storage.resolver();
+        let channels = resolver.channels();
+        let scopes = &scopes[..scopes.len().min(self.max_resident_scopes.max(1))];
         let mut indexes = Vec::new();
-        // Each file belongs to one private index or to all indexes.
-        let mut files = Vec::new();
-        let shared = if self.regions.contains(&Region::OutsideAgentsFolder) && !scopes.is_empty() {
-            storage.list_outside_agents_folder()?
-        } else {
-            Vec::new()
-        };
-        for path in shared {
-            if let Ok(physical) = resolver.resolve("", &path) {
-                files.push((physical, path, 0..scopes.len()));
-            }
-        }
-        let shared_len = files.len();
         for scope in scopes {
-            let mut sb = ScopeBacklinks::new(scope, &self.regions);
+            // The regions a query from this scope names; any other set rebuilds the index.
+            let mut regions = self.regions.clone();
+            if let Some(map) = resolver.scheme().decode_scope(scope) {
+                regions.extend(channels.access(&map).read_regions());
+            }
+            let mut sb = ScopeBacklinks::new(scope, &regions);
             sb.seen_generation = generation;
             sb.catalog_revision = resolver.catalog_revision();
             sb.catalog_paths = resolver.catalog_paths();
-            for (_, path, _) in &files[..shared_len] {
-                sb.forward
-                    .insert(path.as_str(), Region::OutsideAgentsFolder);
-            }
-            for path in storage.list_inside_agents_folder(scope)? {
-                if let Ok(physical) = resolver.resolve(scope, &path) {
-                    sb.forward.insert(path.as_str(), Region::InsideAgentsFolder);
-                    files.push((physical, path, indexes.len()..indexes.len() + 1));
-                }
-            }
-            sb.forward.sort();
             indexes.push(sb);
         }
+        // Each file belongs to one private index or to every index that reads its region.
+        let mut files = Vec::new();
+        let regions: Vec<_> = indexes.iter().map(|sb| sb.regions.clone()).collect();
+        let mut add = |scope: &str, region, readers: Arc<[usize]>| -> Result<(), MuninnError> {
+            if readers.is_empty() {
+                return Ok(());
+            }
+            for path in storage.list_visible(scope, &[region])? {
+                if let Ok(physical) = resolver.resolve(scope, &path) {
+                    for &i in &*readers {
+                        indexes[i].forward.insert(path.as_str(), region);
+                    }
+                    files.push((physical, path, readers.clone()));
+                }
+            }
+            Ok(())
+        };
+        let shared = std::iter::once(Region::OutsideAgentsFolder);
+        for region in shared.chain(channels.ids().map(Region::Channel)) {
+            let readers = regions
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.contains(&region));
+            add("", region, readers.map(|(i, _)| i).collect())?;
+        }
+        for (i, scope) in scopes.iter().enumerate() {
+            add(scope, Region::InsideAgentsFolder, [i].into())?;
+        }
+        for sb in &mut indexes {
+            sb.forward.sort();
+        }
         for batch in files.chunks(256) {
-            let notes = crate::storage::in_parallel(batch, 4, |(path, vpath, visible)| {
+            let notes = crate::storage::in_parallel(batch, 4, |(path, vpath, readers)| {
                 let mut source = SourceMeta::stat(storage, path).ok()?;
                 let body = storage.read(path).ok()?;
                 source.record(&body);
                 let from = resolver.detect_region(vpath);
-                let links = indexes[visible.clone()]
+                let links = readers
                     .iter()
+                    .map(|&i| &indexes[i])
                     .map(|sb| compute_link_edges(&body, &sb.scope, from, resolver, &sb.forward))
                     .collect::<Vec<_>>();
                 Some((source, links))
             });
-            for ((path, vpath, visible), note) in batch.iter().zip(notes) {
+            for ((path, vpath, readers), note) in batch.iter().zip(notes) {
                 let Some((source, links)) = note else {
                     continue;
                 };
                 self.ingested.fetch_add(1, Ordering::AcqRel);
-                for (sb, edges) in indexes[visible.clone()].iter_mut().zip(links) {
-                    sb.index_note(path.as_path().to_owned(), vpath.as_str(), source, edges);
+                for (&i, edges) in readers.iter().zip(links) {
+                    indexes[i].index_note(path.as_path().to_owned(), vpath.as_str(), source, edges);
                 }
             }
         }
@@ -1246,8 +1261,15 @@ mod tests {
     }
 
     fn engine_over(tmp: &TempDir, freshness: Duration, max_resident: usize) -> BacklinkEngine {
+        engine_with(test_resolver(tmp.path()), freshness, max_resident)
+    }
+
+    fn engine_with(
+        resolver: PathResolver,
+        freshness: Duration,
+        max_resident: usize,
+    ) -> BacklinkEngine {
         let storage = Arc::new({
-            let resolver = test_resolver(tmp.path());
             let locks = std::sync::Arc::new(
                 crate::write_locks::WriteLocks::new(
                     &std::env::temp_dir().join(format!("muninn-test-locks-{}", std::process::id())),
@@ -1584,18 +1606,44 @@ mod tests {
     #[test]
     fn vault_warmup_reads_shared_notes_once_and_resolves_links_per_scope() {
         let tmp = fixture_vault();
-        let engine = engine_over(&tmp, Duration::from_secs(3600), 256);
+        tmp.child("Agents/team/plan.0123456789abcdef.md")
+            .write_str("see [[Lang/rust]]")
+            .unwrap();
+        let channels = crate::channels::ChannelSet::parse(
+            r#"{"channels":[{"path":"Agents/team","read":[{"agent":"jarvis","user":"tony"}]}]}"#,
+            &Scheme::parse("<agent>.<user>").unwrap(),
+            camino::Utf8Path::new("Agents"),
+        )
+        .unwrap();
+        let team = Region::Channel(channels.ids().next().unwrap());
+        let resolver = test_resolver(tmp.path()).with_channels(channels);
+        let engine = engine_with(resolver, Duration::from_secs(3600), 256);
         engine.warm_vault();
         assert!(engine.is_ready());
-        for scope in ["jarvis.tony", "jarvis.sam"] {
+        let tony = [BOTH, &[team]].concat();
+        for (scope, regions) in [("jarvis.tony", tony.as_slice()), ("jarvis.sam", BOTH)] {
             for target in ["Lang/rust", "Agents/@/topics/rust"] {
-                assert_eq!(
-                    engine.backlinks(scope, target),
-                    scan_backlinks(&engine.storage, scope, target)
-                );
+                let mut expected = scan_backlinks(&engine.storage, scope, target);
+                if regions.contains(&team) && target == "Lang/rust" {
+                    expected.push("Agents/team/plan.md".to_string());
+                }
+                assert_eq!(engine.backlinks_in(scope, regions, target), expected);
             }
         }
-        assert_eq!(engine.ingested_count(), 8);
+        assert_eq!(engine.ingested_count(), 9);
+    }
+
+    #[cfg(feature = "distributed")]
+    #[test]
+    fn vault_warmup_stays_within_the_resident_cap() {
+        let tmp = fixture_vault();
+        let engine = engine_over(&tmp, Duration::from_secs(3600), 1);
+        engine.warm_vault();
+        assert_eq!(engine.resident_scope_count(), 1);
+        for scope in ["jarvis.sam", "jarvis.tony"] {
+            let expected = scan_backlinks(&engine.storage, scope, "Lang/rust");
+            assert_eq!(engine.backlinks(scope, "Lang/rust"), expected);
+        }
     }
 
     #[cfg(feature = "distributed")]
