@@ -104,7 +104,7 @@ impl TokenStream for RecallTokens<'_> {
 
 static ANALYZER: LazyLock<TextAnalyzer> = LazyLock::new(|| {
     TextAnalyzer::builder(RecallTokenizer)
-        .filter(RemoveLongFilter::limit(40))
+        .filter(RemoveLongFilter::limit(256))
         .filter(LowerCaser)
         .build()
 });
@@ -737,6 +737,16 @@ mod tests {
         );
         idx.flush();
         idx
+    }
+
+    #[test]
+    fn long_tokens_are_searchable() {
+        let mut idx = in_ram();
+        let digest = "0123456789abcdef".repeat(4);
+        idx.upsert("a.md", &format!("image {digest} here"), meta(1, 80));
+        idx.flush();
+        let found = idx.query(&compiled(Some(&digest), None, vec![]), usize::MAX);
+        assert_eq!(found.hits.len(), 1);
     }
 
     #[test]
