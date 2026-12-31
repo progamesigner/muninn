@@ -6,7 +6,7 @@ use notify::{Config, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -70,7 +70,45 @@ impl Pending {
     }
 }
 
+// Keep one publisher retry's exact revisions, even if Head advances the journal mid-transfer.
+struct Pins {
+    files: BTreeMap<String, (String, u64, usize)>,
+    data: tempfile::SpooledTempFile,
+}
+
+impl Pins {
+    fn new() -> Self {
+        Self {
+            files: BTreeMap::new(),
+            data: tempfile::spooled_tempfile(2 * 1024 * 1024),
+        }
+    }
+
+    fn insert(&mut self, path: &str, revision: String, bytes: &[u8]) -> Result<()> {
+        let offset = self.data.stream_position()?;
+        self.data.write_all(bytes)?;
+        self.files
+            .insert(path.to_owned(), (revision, offset, bytes.len()));
+        Ok(())
+    }
+
+    fn get(&mut self, path: &str, revision: &str) -> Result<Option<Vec<u8>>> {
+        let Some((hash, offset, len)) = self.files.get(path) else {
+            return Ok(None);
+        };
+        if hash != revision {
+            return Ok(None);
+        }
+        self.data.seek(SeekFrom::Start(*offset))?;
+        let mut bytes = vec![0; *len];
+        self.data.read_exact(&mut bytes)?;
+        Ok(Some(bytes))
+    }
+}
+
 struct State {
+    conflicts: BTreeSet<String>,
+    pins: Pins,
     cursor: Cursor,
     manifest: BTreeMap<String, Entry>,
     log: VecDeque<String>,
@@ -172,6 +210,8 @@ impl Journal {
             root,
             pending,
             state: Mutex::new(State {
+                conflicts: BTreeSet::new(),
+                pins: Pins::new(),
                 cursor: Cursor {
                     epoch: format!("{:032x}", u128::from_be_bytes(epoch)),
                     sequence: 0,
@@ -190,16 +230,27 @@ impl Journal {
     }
 
     pub fn changes(&self, after: Option<Cursor>) -> Result<Delta> {
-        Ok(self.refreshed()?.delta(after))
+        Ok(self.refreshed(true)?.delta(after))
     }
 
     pub fn head(&self) -> Result<Cursor> {
-        Ok(self.refreshed()?.cursor.clone())
+        Ok(self.refreshed(false)?.cursor.clone())
     }
 
-    fn refreshed(&self) -> Result<std::sync::MutexGuard<'_, State>> {
+    fn refreshed(&self, publishing: bool) -> Result<std::sync::MutexGuard<'_, State>> {
         let mut state = self.state.lock().unwrap();
-        let pending = std::mem::take(&mut *self.pending.lock().unwrap());
+        let mut pending = std::mem::take(&mut *self.pending.lock().unwrap());
+        let retry = publishing && !state.conflicts.is_empty();
+        if publishing {
+            let previous = std::mem::replace(&mut state.pins, Pins::new());
+            if retry {
+                // Alternating writers must not invalidate a path protected on an earlier retry.
+                state.conflicts.extend(previous.files.into_keys());
+                pending
+                    .paths
+                    .extend(state.conflicts.iter().map(|p| self.root.join(p)));
+            }
+        }
         let scan = pending.rescan
             || state
                 .last_scan
@@ -210,7 +261,7 @@ impl Journal {
             pending.paths
         };
         for path in paths {
-            if let Err(error) = self.refresh(&mut state, &path) {
+            if let Err(error) = self.refresh(&mut state, &path, retry) {
                 let mut pending = self.pending.lock().unwrap();
                 if pending.is_empty() {
                     self.wake.send_replace(());
@@ -219,6 +270,9 @@ impl Journal {
                 return Err(error);
             }
         }
+        if publishing {
+            state.conflicts.clear();
+        }
         if scan {
             state.last_scan = Some(Instant::now());
         }
@@ -226,7 +280,7 @@ impl Journal {
         Ok(state)
     }
 
-    fn refresh(&self, state: &mut State, path: &Path) -> Result<()> {
+    fn refresh(&self, state: &mut State, path: &Path, retry: bool) -> Result<()> {
         let Some(rel) = relative(&self.root, path) else {
             return Ok(());
         };
@@ -280,6 +334,13 @@ impl Journal {
                     revision: Some(revision_of(&bytes)),
                     modified: Some(modified),
                 };
+                if retry
+                    && (state.conflicts.contains(&key) || state.manifest.get(&key) != Some(&entry))
+                {
+                    state
+                        .pins
+                        .insert(&key, entry.revision.clone().unwrap(), &bytes)?;
+                }
                 removed.remove(&key);
                 state.update(key, Some(entry));
             }
@@ -298,7 +359,8 @@ impl Journal {
         let mut bytes = Vec::new();
         let read = open(&self.root, path).and_then(|mut file| file.read_to_end(&mut bytes));
         if read.is_err() || revision_of(&bytes) != revision {
-            // Repair a missed notification before the consumer retries this revision.
+            let mut state = self.state.lock().unwrap();
+            // Even a pinned reply must queue the newer edit if the watcher missed it.
             let mut pending = self.pending.lock().unwrap();
             if pending.is_empty() {
                 self.wake.send_replace(());
@@ -307,11 +369,16 @@ impl Journal {
                 pending.paths.insert(self.root.join(path));
                 pending.rescan = pending.paths.len() > LIMIT;
             }
+            drop(pending);
             if let Err(error) = read
                 && error.kind() != io::ErrorKind::NotFound
             {
                 return Err(error.into());
             }
+            if let Some(saved) = state.pins.get(path, revision)? {
+                return Ok(saved);
+            }
+            state.conflicts.insert(path.to_owned());
             return Err(RevisionChanged.into());
         }
         Ok(bytes)
@@ -558,6 +625,88 @@ mod tests {
         let delta = state.delta(Some(first.cursor));
         assert!(delta.reset);
         assert_eq!(delta.files, first.files);
+    }
+
+    #[test]
+    fn cold_sync_finishes_while_a_late_batch_keeps_changing() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        for i in 0..128 {
+            fs::write(root.path().join(format!("{i}.md")), "stable")?;
+        }
+        let hot = root.path().join("hot.md");
+        fs::write(&hot, "0")?;
+        let mut journal = Journal::new(root.path().to_owned())?;
+        journal._watcher.unwatch(root.path())?;
+        for edit in 1..=3 {
+            let delta = journal.changes(None)?;
+            assert!(delta.reset);
+            assert_eq!(delta.files.len(), 129);
+            for file in &delta.files[..128] {
+                assert_eq!(
+                    journal.fetch(&file.path, file.revision.as_ref().unwrap())?,
+                    b"stable"
+                );
+            }
+            let revision = delta.files[128].revision.as_ref().unwrap();
+            fs::write(&hot, edit.to_string())?;
+            match journal.fetch("hot.md", revision) {
+                Ok(bytes) => {
+                    assert_eq!(&revision_of(&bytes), revision);
+                    let next = journal.changes(Some(delta.cursor))?;
+                    assert_eq!(next.files.len(), 1);
+                    assert_eq!(
+                        next.files[0].revision,
+                        Some(revision_of(edit.to_string().as_bytes()))
+                    );
+                    return Ok(());
+                }
+                Err(error) if error.is::<RevisionChanged>() => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        panic!("every full sync aborted on the last batch");
+    }
+
+    #[test]
+    fn retries_protect_alternating_paths_across_head_checks_and_deletion() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let a = root.path().join("a.md");
+        let b = root.path().join("b.md");
+        fs::write(&a, "a")?;
+        fs::write(&b, "b")?;
+        let mut journal = Journal::new(root.path().to_owned())?;
+        journal._watcher.unwatch(root.path())?;
+        journal.changes(None)?;
+
+        let large = vec![42; 3 * 1024 * 1024];
+        fs::write(&a, &large)?;
+        assert!(journal.fetch("a.md", &revision_of(b"a")).is_err());
+        journal.head()?;
+        journal.changes(None)?;
+        fs::write(&b, "updated")?;
+        assert!(journal.fetch("b.md", &revision_of(b"b")).is_err());
+        let retry = journal.changes(None)?;
+        fs::remove_file(a)?;
+        fs::write(b, "latest")?;
+        journal.pending.lock().unwrap().rescan = true;
+        assert!(retry.cursor.precedes(&journal.head()?));
+        for file in retry.files.iter().rev() {
+            let bytes = journal.fetch(&file.path, file.revision.as_ref().unwrap())?;
+            assert_eq!(
+                bytes,
+                if file.path == "a.md" {
+                    &large[..]
+                } else {
+                    b"updated"
+                }
+            );
+        }
+        let next = journal.changes(Some(retry.cursor))?;
+        assert_eq!(next.files.len(), 2);
+        assert_eq!(next.files[0].revision, None);
+        assert_eq!(next.files[1].revision, Some(revision_of(b"latest")));
+        assert!(journal.fetch("a.md", &revision_of(&large)).is_err());
+        Ok(())
     }
 
     #[test]
