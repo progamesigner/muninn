@@ -10,6 +10,7 @@ Vault and Search know both role tokens; API only knows its own.
 """
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -24,6 +25,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -451,6 +453,22 @@ def main():
         rpc = grpc(vault.http, "Changes", reqs["Changes"], SEARCH_TOKEN, tls=False,
                    server_name="127.0.0.1")
         check(not rpc.accepted, "Vault HTTP port does not serve plaintext gRPC", rpc)
+
+        # SIGTERM while a write waits for its file lock: Vault must still answer it.
+        locks = [open(f, "r+") for f in Path(vault.env["MUNINN_LOCK_DIR"]).rglob("*") if f.is_file()]
+        for lock in locks:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        with ThreadPoolExecutor() as pool:
+            write = pool.submit(mcp, api, "write_memory_note", {"path": PERSONA, "content": "heron"})
+            time.sleep(1)
+            check(not write.done(), "write waits for its lock")
+            vault.child.terminate()
+            time.sleep(1)
+            for lock in locks:
+                lock.close()
+            check(write.result().get("isError") is not True, "Vault answers a write after SIGTERM",
+                  write.result())
+        check(vault.child.wait(10) == 0, "Vault exits after SIGTERM")
     except Exception as e:
         check(False, "scenario", f"{type(e).__name__}: {e}")
     finally:

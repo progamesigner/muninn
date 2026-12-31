@@ -474,10 +474,12 @@ async fn serve(config: Config, node: Node) -> Result<()> {
         let grpc = server
             .add_service(service)
             .serve_with_shutdown(address, crate::transport::shutdown_signal());
-        tokio::select! {
-            result=grpc=>result?,
-            result=axum::serve(listener,probes).with_graceful_shutdown(crate::transport::shutdown_signal())=>result?,
-        }
+        let probes = axum::serve(listener, probes)
+            .with_graceful_shutdown(crate::transport::shutdown_signal());
+        // Wait for both: the probes stop first, and gRPC may still owe a caller its reply.
+        tokio::try_join!(async { grpc.await.context("gRPC server") }, async {
+            probes.await.context("probe server")
+        })?;
         return Ok(());
     }
     let app = tonic::service::Routes::new(service)
