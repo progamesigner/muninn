@@ -47,9 +47,11 @@ rank matching notes by score within that interval.
 
 ## Persistent recall index
 
-Set `MUNINN_RECALL_INDEX_DIR` with the Tantivy backend to keep indexes across restarts.
-At startup Muninn checks each indexed file against the vault. The first startup
-after this format change rebuilds both recall and backlink indexes.
+With Tantivy, set `MUNINN_RECALL_INDEX_DIR` to reuse indexes across restarts. Leave it unset to keep indexes in memory. Unsetting it leaves existing index files alone.
+
+At startup Muninn checks the index against the vault. The directory layout is `<index_dir>/<fingerprint>/<region>/`. The fingerprint covers the index format, VFS scheme, agents directory, visibility settings, channel paths and read grants. When it changes, Muninn removes stale fingerprint directories and rebuilds the indexes.
+
+If Muninn cannot open a region’s index or its schema has changed, it logs a warning and tries to rebuild that index from the vault. If it still cannot open the index, it keeps that region in memory.
 
 Standalone recall and backlinks check for external edits when they reconcile.
 On Unix they compare the device, inode and status change time (`ctime`) as well
@@ -64,10 +66,6 @@ reuses an older, fine-grained change time can still hide edits. If a sync
 tool leaves results stale, update the file’s modification time and let
 Muninn reconcile again.
 
-Unset is the default and behaves exactly as before: memory only, nothing written to disk. Rolling back is just unsetting the variable — nothing on disk is needed to start in memory-only mode, and a leftover index directory is inert.
-
-The layout is `<index_dir>/<fingerprint>/<region>/`, where the fingerprint covers the index format version plus the configuration that shapes what gets ingested (`MUNINN_VFS_SCHEME`, `MUNINN_AGENTS_DIR`, and the visibility settings). Change any of those, or upgrade to a server with a newer index format, and the old fingerprint directory is deleted and the index rebuilt — a persisted index is never read under a configuration it was not built for. The same fallback covers damage: an index that cannot be opened, or whose schema does not match, is wiped and rebuilt with a `WARN`. The process does not exit, and it never serves results from a foreign or half-read index.
-
 If Tantivy cannot commit an update or reload its reader, the standalone server logs a warning and `GET /readyz` returns `503`. Queries that need the affected region retry the update, including queries with only time bounds. If the retry fails, the query returns an `io` error. Queries that use only healthy regions still work.
 
 If two managed files claim the same virtual path, recovery removes the old
@@ -78,13 +76,13 @@ Check the index volume for free space and file size limits. The server waits fiv
 
 The server keeps failed scopes in memory for recovery, so the number of resident scopes can temporarily exceed `MUNINN_RECALL_MAX_RESIDENT_SCOPES`.
 
-Operational constraints:
+### Choose an index volume
 
-- **One writer per directory.** tantivy takes a writer lock per index, so two server processes must not share one index directory. Give each replica its own.
-- **Absolute, and outside the vault root.** The vault watcher watches the root recursively; index writes inside it would mark the engine dirty on every commit. A path inside the vault fails startup with a message naming both variables.
-- **Disk sizing.** Budget roughly the size of the vault's indexable text, plus headroom for segment merges — 2–3× the text size is a safe starting point for a volume. Stale fingerprint directories are pruned at startup, so disk use does not accumulate across upgrades or configuration changes.
+- Give each replica its own directory. Tantivy allows one writer per index.
+- Use an absolute path outside the vault. Muninn rejects paths inside the vault because index writes would trigger the vault watcher.
+- Start with 2–3 times the size of the indexable text to leave room for segment merges.
 
-In Kubernetes an `emptyDir` is usually the right volume: it survives the container restarts a liveness kill causes (the case where a slow cold build hurts most) and is discarded when the pod is rescheduled, which pays one full rebuild — correct by construction, since a fresh pod may land on a different node.
+A Kubernetes `emptyDir` survives container restarts. When Kubernetes replaces the Pod, Muninn rebuilds the index on the new volume.
 
 ```yaml
 volumes:
@@ -100,4 +98,4 @@ containers:
       - { name: recall-index, mountPath: /var/lib/muninn/index }
 ```
 
-Watch the `recall index ready` log line's `elapsed` field to see the payoff: the second start over an unchanged vault should reach ready in a fraction of the cold build's time.
+Compare `elapsed` in the `recall index ready` log entry on the first and second starts with the same vault to measure how much time the persisted index saves.
