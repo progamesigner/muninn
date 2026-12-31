@@ -4143,6 +4143,33 @@ fn diary_entry_with_title_uses_em_dash_heading() {
 }
 
 #[test]
+fn diary_title_links_are_stored_like_body_links() {
+    let tmp = TempDir::new().unwrap();
+    let tb = default_tb(&tmp);
+    for (tool, args) in [
+        (
+            "write_memory_note",
+            json!({"path":"Agents/@/topics/plan.md","content":"x"}),
+        ),
+        (
+            "append_diary_entry",
+            json!({"content":"body","title":"On [[topics/plan]]"}),
+        ),
+    ] {
+        let mut args = args;
+        args["agent"] = json!("jarvis");
+        args["user"] = json!("tony");
+        call(&tb, tool, args).unwrap();
+    }
+    let read = structured(call(
+        &tb,
+        "read_memory_note",
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/plan.md","backlinks":true}),
+    ));
+    assert_eq!(read["backlinks"].as_array().unwrap().len(), 1, "{read}");
+}
+
+#[test]
 fn diary_entry_without_title_uses_bare_time_heading() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);

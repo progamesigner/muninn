@@ -1975,10 +1975,10 @@ impl Toolbox {
         }
         let written = self.storage.read_modify_write(&physical, |current| {
             let before = match current {
-                Some(existing) => format!("{existing}\n{heading}\n"),
-                None => format!("# {date}\n\n{heading}\n"),
+                Some(existing) => format!("{existing}\n"),
+                None => format!("# {date}\n\n"),
             };
-            self.append_links_for(&scope, &vpath, &before, &format!("{content}\n"))
+            self.append_links_for(&scope, &vpath, &before, &format!("{heading}\n{content}\n"))
         })?;
         self.recall_on_write(&scope, region, &physical);
         self.backlinks_on_write(&scope, region, &physical);
