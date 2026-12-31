@@ -731,11 +731,10 @@ impl RecallEngine {
             });
         } else {
             // Time-only: most recently modified first, then path (asc).
-            merged.sort_by(|a, b| {
+            merged.sort_by_cached_key(|(_, hit)| {
                 mtimes
-                    .get(&b.1.clean_path)
-                    .cmp(&mtimes.get(&a.1.clean_path))
-                    .then_with(|| a.1.clean_path.cmp(&b.1.clean_path))
+                    .get_key_value(&hit.clean_path)
+                    .map(|(path, mtime)| (std::cmp::Reverse(*mtime), path))
             });
         }
 
