@@ -150,38 +150,3 @@ python3 benches/distributed.py --bin-dir target/debug --sizes 2883 --shared 7156
 ```
 
 The 10,040 initial files include one persona. The benchmark creates a diary file directly on disk and queries an existing term through API until the follower can find the new marker. Check both failure counts and the longest existing query, separately from the delay before the new marker appears. This loopback test excludes ingress and Obsidian Sync.
-
-### Sample results
-
-These are single debug runs on a shared Linux host. The RBD run started before the final TCP_NODELAY change and overlapped compilation. The Docker run used the final debug binaries on tmpfs. The RBD run put all temporary trees and snapshots on one volume. Use these numbers to distinguish query availability from indexing delay. They do not isolate the effect of the storage medium.
-
-| 10,040 initial files | Existing recalls | Errors | p95 | Slowest | Diary visible after |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Docker, tmpfs | 283 | 0 | 50.3 ms | 114.5 ms | 14.0 s |
-| Host, RBD | 640 | 0 | 77.9 ms | 108.5 ms | 48.3 s |
-
-On RBD, starting all four processes in sequence took 285 seconds from empty storage and 17.7 seconds with retained snapshots. Keep a ready reader online during rollouts. Use a separate fast Pod-local volume for temporary Search trees and allow the startup probe enough time for a cold rebuild.
-
-A smaller run used 100 managed topic notes plus a persona, 20 reads, 20 recalls and three edits on tmpfs. Compared with the earlier distributed prototype, median read latency went from 50.8 to 5.4 ms, median recall from 57.1 to 5.8 ms, and median time from edit to visibility from 2.13 to 0.59 seconds. Warm startup increased from 112 to 377 ms because Search now warms its indexes before becoming ready.
-
-### Replication changes in 1.10.0-dev
-
-For a smaller comparison, run the same workload on both checkouts after building debug binaries.
-
-```sh
-python3 benches/distributed.py --bin-dir target/debug --sizes 200 --shared 500 \
-  --create-diary --repeats 3 --warmup 2 --read-samples 15 --recall-samples 15 \
-  --edit-samples 3 --propagation-timeout 90
-```
-
-These debug runs used 701 initial files on a shared Linux RBD host. The first two runs overlapped other jobs. For the last run, the three repeats ran separately from the test suite. Each build served every existing query during diary creation.
-
-| Median | 1.9.0 | 1.10.0-dev before incremental changes | With incremental changes |
-| --- | ---: | ---: | ---: |
-| Cold start, all four processes | 35.95 s | 20.51 s | 7.63 s |
-| Cold start, publisher alone | 31.26 s | 16.46 s | 3.88 s |
-| Warm restart, all four processes | 3.38 s | 3.66 s | 3.46 s |
-| Diary creation to follower visibility | 7.81 s | 6.32 s | 2.74 s |
-| API edit to follower visibility | 8.39 s | 8.38 s | 3.48 s |
-
-Over nine edits, the 95th percentile for visibility on the follower fell from 11.33 to 4.55 seconds. During the three diary additions, all 489 existing recall requests succeeded. The slowest took 15.9 ms. These measurements cover loopback calls and local disk activity. They exclude Obsidian Sync and cluster networking.
