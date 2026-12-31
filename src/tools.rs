@@ -322,7 +322,7 @@ struct PropertyFilterField {
 #[derive(JsonSchema)]
 #[allow(dead_code)]
 struct RecallFields {
-    /// Full-text query (substring on `simple`, BM25 on `tantivy`).
+    /// Full-text query (substring on `simple`, BM25 on `tantivy`, where only `filters` see frontmatter).
     query: Option<String>,
     /// Regular-expression query over note content.
     regex: Option<String>,

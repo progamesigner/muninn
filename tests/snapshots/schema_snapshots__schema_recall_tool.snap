@@ -88,7 +88,7 @@ expression: "recall_schema_for(\"<agent>.<user>\")"
         ]
       },
       "query": {
-        "description": "Full-text query (substring on `simple`, BM25 on `tantivy`).",
+        "description": "Full-text query (substring on `simple`, BM25 on `tantivy`, where only `filters` see frontmatter).",
         "type": [
           "string",
           "null"

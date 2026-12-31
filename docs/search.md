@@ -24,6 +24,8 @@ Two backends, selected by `MUNINN_RECALL_BACKEND`:
   cargo build --release --features recall-tantivy
   ```
 
+With Tantivy, `query` and `regex` do not search frontmatter. Use `filters` for it.
+
 Tantivy indexes each Han character separately in note bodies and paths.
 For example, `檔案上限` finds `確認檔案上限是多少` because the characters
 occur in order at consecutive token positions. Spaces and punctuation can
