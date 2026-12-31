@@ -78,12 +78,11 @@ pub enum MuninnError {
     /// A generic write/edit/delete/rename targeted a non-whitelisted agents-folder
     /// root file (e.g. `Agents/INDEX.md`). Reported with `path_not_permitted`.
     #[error(
-        "path '{virtual_path}' is not an allowed root file; place general notes in a subfolder{}",
-        if agents_dir.is_empty() { String::new() } else { format!(" under '{agents_dir}/'") }
+        "path '{virtual_path}' is not an allowed root file; place general notes in a subfolder under '{private_dir}/'"
     )]
     RootPathNotAllowed {
         virtual_path: String,
-        agents_dir: String,
+        private_dir: String,
     },
 
     /// Attempted to delete or rename one of the protected root core files.

@@ -829,7 +829,7 @@ impl Toolbox {
             Some(spec) => Ok(Some(spec)),
             None => Err(MuninnError::RootPathNotAllowed {
                 virtual_path: vpath.as_str().to_string(),
-                agents_dir: resolver.agents_dir().as_str().to_string(),
+                private_dir: resolver.private_dir().into_string(),
             }),
         }
     }

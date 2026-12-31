@@ -3717,14 +3717,14 @@ fn non_whitelisted_root_files_are_rejected_while_core_files_are_writable() {
     let tmp = TempDir::new().unwrap();
     let tb = default_tb(&tmp);
     for f in ["INDEX.md", "TODO.md", "random.md"] {
-        assert_code(
-            call(
-                &tb,
-                "write_memory_note",
-                json!({"agent":"jarvis","user":"tony","path":format!("Agents/@/{f}"),"content":"x"}),
-            ),
-            "path_not_permitted",
-        );
+        let error = call(
+            &tb,
+            "write_memory_note",
+            json!({"agent":"jarvis","user":"tony","path":format!("Agents/@/{f}"),"content":"x"}),
+        )
+        .unwrap_err();
+        assert_eq!(error.code().as_str(), "path_not_permitted");
+        assert!(error.to_string().contains("under 'Agents/@/'"), "{error}");
         assert!(!common::note(tmp.path(), &format!("Agents/@jarvis.tony/{f}")).exists());
     }
     for f in ["MEMORY.md", "USER.md", "PERSONA.md", "HEARTBEAT.md"] {
