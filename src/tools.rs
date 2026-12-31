@@ -68,51 +68,23 @@ struct CoreRootSpec {
 
 /// Look up the root-file policy for a whitelisted core filename.
 fn core_root_spec(filename: &str) -> Option<CoreRootSpec> {
-    match filename {
-        "PERSONA.md" => Some(CoreRootSpec {
-            filename: "PERSONA.md",
-            line_cap: None,
-            byte_cap: None,
-            require_cas: false,
-        }),
-        "PROMPT.md" => Some(CoreRootSpec {
-            filename: "PROMPT.md",
-            line_cap: None,
-            byte_cap: None,
-            require_cas: false,
-        }),
-        "RULES.md" => Some(CoreRootSpec {
-            filename: "RULES.md",
-            line_cap: Some(40),
-            byte_cap: None,
-            require_cas: false,
-        }),
-        "USER.md" => Some(CoreRootSpec {
-            filename: "USER.md",
-            line_cap: Some(100),
-            byte_cap: None,
-            require_cas: false,
-        }),
-        "MEMORY.md" => Some(CoreRootSpec {
-            filename: "MEMORY.md",
-            line_cap: Some(200),
-            byte_cap: None,
-            require_cas: false,
-        }),
-        "HEARTBEAT.md" => Some(CoreRootSpec {
-            filename: "HEARTBEAT.md",
-            line_cap: None,
-            byte_cap: None,
-            require_cas: false,
-        }),
-        "AGENTS.md" => Some(CoreRootSpec {
-            filename: "AGENTS.md",
-            line_cap: Some(200),
-            byte_cap: Some(65536),
-            require_cas: true,
-        }),
-        _ => None,
-    }
+    [
+        ("PERSONA.md", None, None, false),
+        ("PROMPT.md", None, None, false),
+        ("RULES.md", Some(40), None, false),
+        ("USER.md", Some(100), None, false),
+        ("MEMORY.md", Some(200), None, false),
+        ("HEARTBEAT.md", None, None, false),
+        ("AGENTS.md", Some(200), Some(65536), true),
+    ]
+    .into_iter()
+    .find(|spec| spec.0 == filename)
+    .map(|(filename, line_cap, byte_cap, require_cas)| CoreRootSpec {
+        filename,
+        line_cap,
+        byte_cap,
+        require_cas,
+    })
 }
 
 // --- schemars structs (tool-specific fields only; scope fields are merged in) ---
