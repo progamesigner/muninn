@@ -113,6 +113,7 @@ struct State {
     manifest: BTreeMap<String, Entry>,
     log: VecDeque<String>,
     last_scan: Option<Instant>,
+    unreadable: BTreeSet<String>,
 }
 
 impl State {
@@ -179,7 +180,7 @@ pub struct Journal {
     pending: Arc<Mutex<Pending>>,
     state: Mutex<State>,
     pub wake: tokio::sync::watch::Sender<()>,
-    _watcher: RecommendedWatcher,
+    watcher: Mutex<RecommendedWatcher>,
     #[cfg(test)]
     remove_after_walk: Option<PathBuf>,
 }
@@ -221,9 +222,10 @@ impl Journal {
                 manifest: BTreeMap::new(),
                 log: VecDeque::new(),
                 last_scan: None,
+                unreadable: BTreeSet::new(),
             }),
             wake,
-            _watcher: watcher,
+            watcher: Mutex::new(watcher),
             #[cfg(test)]
             remove_after_walk: None,
         })
@@ -302,6 +304,7 @@ impl Journal {
         if state.manifest.contains_key(&rel) {
             removed.insert(rel);
         }
+        let mut unreadable = BTreeSet::new();
         // Directory moves may report only their root. Reconcile the whole affected subtree.
         let exists = match path.symlink_metadata() {
             Ok(meta) => !meta.is_symlink(),
@@ -313,8 +316,16 @@ impl Journal {
             {
                 false
             }
+            Err(e) if denied(&e) && path != self.root => {
+                unreadable.insert(format!("{}: {e}", path.display()));
+                false
+            }
             Err(e) => return Err(e.into()),
         };
+        if exists && path.is_dir() && !state.unreadable.is_empty() {
+            // A folder that was unreadable at the start has no watch yet. Still unreadable is fine.
+            let _ = (self.watcher.lock().unwrap()).watch(path, RecursiveMode::Recursive);
+        }
         if exists {
             let mut keys = Vec::new();
             for item in ignore::WalkBuilder::new(path)
@@ -323,7 +334,16 @@ impl Journal {
                 .filter_entry(|e| !excluded(e.file_name().to_str().unwrap_or("")))
                 .build()
             {
-                let item = item?;
+                let item = match item {
+                    Err(e)
+                        if e.io_error().is_some_and(denied)
+                            && (path != self.root || e.depth() != Some(0)) =>
+                    {
+                        unreadable.insert(e.to_string());
+                        continue;
+                    }
+                    item => item?,
+                };
                 if !item.file_type().is_some_and(|t| t.is_file()) {
                     continue;
                 }
@@ -353,9 +373,21 @@ impl Journal {
             };
             // Keep journal updates in walk order and retry buffers bounded.
             for batch in keys.chunks(if retry { 1 } else { 256 }) {
-                for result in crate::storage::in_parallel(batch, 4, read) {
-                    let Some((entry, bytes)) = result? else {
-                        continue;
+                for (key, result) in batch
+                    .iter()
+                    .zip(crate::storage::in_parallel(batch, 4, read))
+                {
+                    let (entry, bytes) = match result {
+                        // Without its rules, Search would show the notes they hide.
+                        Err(e) if !key.ends_with(".md") => {
+                            return Err(e.context(format!("cannot read ignore rules in {key}")));
+                        }
+                        Err(e) if e.downcast_ref().is_some_and(denied) => {
+                            unreadable.insert(format!("{}: {e}", self.root.join(key).display()));
+                            continue;
+                        }
+                        Ok(None) => continue,
+                        result => result?.unwrap(),
                     };
                     let key = &entry.path;
                     if let Some(bytes) = bytes
@@ -374,6 +406,13 @@ impl Journal {
         for key in removed {
             state.update(key, None);
         }
+        for error in unreadable.difference(&state.unreadable) {
+            tracing::warn!(%error, "skipped a path that Vault cannot read");
+        }
+        if path == self.root {
+            state.unreadable.clear();
+        }
+        state.unreadable.append(&mut unreadable);
         Ok(())
     }
 
@@ -409,6 +448,10 @@ impl Journal {
         }
         Ok(bytes)
     }
+}
+
+fn denied(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::PermissionDenied
 }
 
 fn revision_of(content: &[u8]) -> String {
@@ -678,8 +721,8 @@ mod tests {
         }
         let hot = root.path().join("hot.md");
         fs::write(&hot, "0")?;
-        let mut journal = Journal::new(root.path().to_owned())?;
-        journal._watcher.unwatch(root.path())?;
+        let journal = Journal::new(root.path().to_owned())?;
+        journal.watcher.lock().unwrap().unwatch(root.path())?;
         for edit in 1..=3 {
             let delta = journal.changes(None)?;
             assert!(delta.reset);
@@ -717,8 +760,8 @@ mod tests {
         let b = root.path().join("b.md");
         fs::write(&a, "a")?;
         fs::write(&b, "b")?;
-        let mut journal = Journal::new(root.path().to_owned())?;
-        journal._watcher.unwatch(root.path())?;
+        let journal = Journal::new(root.path().to_owned())?;
+        journal.watcher.lock().unwrap().unwatch(root.path())?;
         journal.changes(None)?;
 
         let large = vec![42; 3 * 1024 * 1024];
@@ -756,9 +799,14 @@ mod tests {
     fn stale_fetch_requeues_the_path_even_if_the_event_was_lost() {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("lost.md"), "v1").unwrap();
-        let mut journal = Journal::new(root.path().to_owned()).unwrap();
+        let journal = Journal::new(root.path().to_owned()).unwrap();
         let first = journal.changes(None).unwrap();
-        journal._watcher.unwatch(root.path()).unwrap();
+        journal
+            .watcher
+            .lock()
+            .unwrap()
+            .unwatch(root.path())
+            .unwrap();
         fs::write(root.path().join("lost.md"), "v2").unwrap();
         let wake = journal.wake.subscribe();
         assert!(journal.fetch("lost.md", &revision_of(b"v1")).is_err());
@@ -770,15 +818,104 @@ mod tests {
     #[test]
     fn overflow_recovers_changes_even_when_paths_are_lost() {
         let root = tempfile::tempdir().unwrap();
-        let mut journal = Journal::new(root.path().to_owned()).unwrap();
+        let journal = Journal::new(root.path().to_owned()).unwrap();
         let first = journal.changes(None).unwrap();
-        journal._watcher.unwatch(root.path()).unwrap();
+        journal
+            .watcher
+            .lock()
+            .unwrap()
+            .unwatch(root.path())
+            .unwrap();
         fs::write(root.path().join("lost.md"), "recovered").unwrap();
         journal.pending.lock().unwrap().record(Ok(
             notify::Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan)
         ));
         let updated = journal.changes(Some(first.cursor)).unwrap();
         assert_eq!(updated.files[0].path, "lost.md");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_paths_are_skipped_and_logged_once() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let root = tempfile::tempdir()?;
+        let (note, dir) = (root.path().join("secret.md"), root.path().join("closed"));
+        fs::create_dir(&dir)?;
+        for path in [&note, &dir.join("inner.md"), &root.path().join("open.md")] {
+            fs::write(path, "text")?;
+        }
+        let allow = |mode: u32| -> Result<()> {
+            fs::set_permissions(&note, fs::Permissions::from_mode(mode))?;
+            Ok(fs::set_permissions(&dir, fs::Permissions::from_mode(mode))?)
+        };
+        allow(0)?;
+        if fs::read(&note).is_ok() {
+            return allow(0o700); // Root reads everything.
+        }
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || -> Result<()> {
+            let journal = Journal::new(root.path().to_owned())?;
+            for _ in 0..3 {
+                journal.pending.lock().unwrap().rescan = true;
+                let files = journal.changes(None)?.files;
+                assert_eq!(files.len(), 1, "{files:?}");
+            }
+            allow(0o700)?;
+            journal.pending.lock().unwrap().rescan = true;
+            assert_eq!(journal.changes(None)?.files.len(), 3);
+            // The folder could not be watched at the start, so it must be watched now.
+            let inner = dir.join("inner.md");
+            fs::write(&inner, "edited")?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !journal.pending.lock().unwrap().paths.contains(&inner) {
+                assert!(Instant::now() < deadline, "the edit went unnoticed");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(())
+        })?;
+        let log = String::from_utf8(log.0.lock().unwrap().clone())?;
+        for path in ["secret.md", "/closed"] {
+            assert_eq!(log.lines().filter(|l| l.contains(path)).count(), 1, "{log}");
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_ignore_file_stops_the_update() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir()?;
+        let rules = root.path().join(".ignore");
+        fs::write(&rules, "secret.md")?;
+        fs::write(root.path().join("secret.md"), "text")?;
+        let journal = Journal::new(root.path().to_owned())?;
+        assert_eq!(journal.changes(None)?.files.len(), 2);
+        fs::set_permissions(&rules, fs::Permissions::from_mode(0o000))?;
+        if fs::read(&rules).is_ok() {
+            return Ok(()); // Root reads everything.
+        }
+        journal.pending.lock().unwrap().rescan = true;
+        let error = journal.changes(None).unwrap_err();
+        assert!(format!("{error}").contains(".ignore"), "{error}");
+        fs::set_permissions(&rules, fs::Permissions::from_mode(0o600))?;
+        assert_eq!(journal.changes(None)?.files.len(), 2);
+        Ok(())
     }
 
     #[test]
