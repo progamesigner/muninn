@@ -7,9 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{
-    BackendIndex, CompiledQuery, MAX_SNIPPET_LEN, MAX_SNIPPETS, RawHit, ScanResult, SourceMeta,
-};
+use super::{BackendIndex, CompiledQuery, RawHit, ScanResult, SourceMeta};
 
 /// An in-memory map of clean virtual path → note body.
 #[derive(Default)]
@@ -50,7 +48,7 @@ impl BackendIndex for SimpleIndex {
                 hits.push(RawHit {
                     clean_path: path.clone(),
                     raw_score: score,
-                    snippets: snippets_for(path, body, query),
+                    snippets: query.line_snippets(path, body, |line| query.matches(line)),
                 });
             }
         }
@@ -85,62 +83,6 @@ fn score_doc(path: &str, body: &str, query: &CompiledQuery) -> Option<f32> {
         return None;
     }
     Some(score as f32)
-}
-
-/// Collect up to [`MAX_SNIPPETS`] matching lines, trimmed and length-capped. When
-/// the note matches only on its path (no body line matches), the clean path is
-/// emitted as the single snippet so the agent sees why the note matched.
-fn snippets_for(path: &str, body: &str, query: &CompiledQuery) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in body.lines() {
-        if out.len() >= MAX_SNIPPETS {
-            break;
-        }
-        let matched = match (&query.substring, &query.regex) {
-            (Some(needle), _) if line.to_lowercase().contains(needle.as_str()) => true,
-            (_, Some(regex)) if regex.is_match(line) => true,
-            _ => false,
-        };
-        if matched {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                out.push(truncate_chars(trimmed, MAX_SNIPPET_LEN));
-            }
-        }
-    }
-    if out.is_empty() && path_matches(path, query) {
-        out.push(truncate_chars(path, MAX_SNIPPET_LEN));
-    }
-    out
-}
-
-/// Whether either supplied matcher matches the clean virtual path.
-fn path_matches(path: &str, query: &CompiledQuery) -> bool {
-    if let Some(needle) = &query.substring
-        && path.to_lowercase().contains(needle.as_str())
-    {
-        return true;
-    }
-    if let Some(regex) = &query.regex
-        && regex.is_match(path)
-    {
-        return true;
-    }
-    false
-}
-
-/// Truncate `s` to at most `max` bytes without splitting a char.
-fn truncate_chars(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        return s.to_string();
-    }
-    let mut end = max;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut out = s[..end].to_string();
-    out.push('…');
-    out
 }
 
 #[cfg(test)]

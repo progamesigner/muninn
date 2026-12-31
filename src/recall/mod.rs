@@ -140,6 +140,38 @@ pub(crate) struct CompiledQuery {
     pub filters: Vec<PropertyFilter>,
 }
 
+impl CompiledQuery {
+    fn matches(&self, text: &str) -> bool {
+        self.substring
+            .as_ref()
+            .is_some_and(|needle| text.to_lowercase().contains(needle))
+            || self.regex.as_ref().is_some_and(|re| re.is_match(text))
+    }
+
+    fn line_snippets(&self, path: &str, body: &str, matches: impl Fn(&str) -> bool) -> Vec<String> {
+        let mut snippets: Vec<_> = body
+            .lines()
+            .filter(|line| matches(line))
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .take(MAX_SNIPPETS)
+            .map(truncate_snippet)
+            .collect();
+        if snippets.is_empty() && self.matches(path) {
+            snippets.push(truncate_snippet(path));
+        }
+        snippets
+    }
+}
+
+fn truncate_snippet(text: &str) -> String {
+    if text.len() <= MAX_SNIPPET_LEN {
+        return text.to_owned();
+    }
+    let end = text.floor_char_boundary(MAX_SNIPPET_LEN);
+    format!("{}…", &text[..end])
+}
+
 /// One document read back out of a persisted index, used to seed a region's
 /// reconcile manifest before its first stat-diff.
 #[cfg_attr(not(feature = "recall-tantivy"), allow(dead_code))]

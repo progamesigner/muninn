@@ -36,8 +36,8 @@ use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyError, Term}
 use crate::frontmatter;
 
 use super::{
-    BackendIndex, CompiledQuery, FilterOp, MAX_SNIPPET_LEN, MAX_SNIPPETS, PropertyFilter, RawHit,
-    RecoveredDoc, ScanResult, SourceMeta,
+    BackendIndex, CompiledQuery, FilterOp, PropertyFilter, RawHit, RecoveredDoc, ScanResult,
+    SourceMeta, truncate_snippet,
 };
 
 /// Writer heap budget; tantivy requires a few MiB minimum.
@@ -407,9 +407,6 @@ impl TantivyIndex {
         (path, body, props)
     }
 
-    /// Build snippets: the BM25 fragment when available, else matching lines. When
-    /// the note matches only on its path (no body fragment or line), the clean path
-    /// is emitted as the single snippet, consistent with the simple backend.
     fn snippets(
         &self,
         doc: &TantivyDocument,
@@ -419,39 +416,19 @@ impl TantivyIndex {
         generator: Option<&SnippetGenerator>,
     ) -> Vec<String> {
         if let Some(generator) = generator {
-            let fragment = generator
-                .snippet_from_doc(doc)
-                .fragment()
-                .trim()
-                .to_string();
+            let snippet = generator.snippet_from_doc(doc);
+            let fragment = snippet.fragment().trim();
             if !fragment.is_empty() {
-                return vec![truncate(&fragment, MAX_SNIPPET_LEN)];
+                return vec![truncate_snippet(fragment)];
             }
         }
-        let mut out = Vec::new();
-        for line in body.lines() {
-            if out.len() >= MAX_SNIPPETS {
-                break;
-            }
-            // Only keep lines the query actually matches, so a path-only hit falls
-            // through to the path snippet below instead of emitting unrelated body
-            // lines (mirrors the simple backend's line selection).
-            let matched = match (&compiled.regex, &compiled.substring) {
+        compiled.line_snippets(path, body, |line| {
+            match (&compiled.regex, &compiled.substring) {
                 (Some(re), _) => re.is_match(line),
-                (None, Some(needle)) => line.to_lowercase().contains(needle.as_str()),
+                (None, Some(needle)) => line.to_lowercase().contains(needle),
                 (None, None) => true,
-            };
-            if matched {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    out.push(truncate(trimmed, MAX_SNIPPET_LEN));
-                }
             }
-        }
-        if out.is_empty() && path_matches(path, compiled) {
-            out.push(truncate(path, MAX_SNIPPET_LEN));
-        }
-        out
+        })
     }
 }
 
@@ -632,23 +609,6 @@ fn passes(path: &str, body: &str, props: &serde_json::Value, compiled: &Compiled
     compiled.filters.iter().all(|f| eval_filter(props, f))
 }
 
-/// Whether the supplied `query`/`regex` matchers match the clean virtual path. Used
-/// to decide whether to surface the path as a snippet for a path-only hit; the
-/// full-text check mirrors the substring semantics of the simple backend.
-fn path_matches(path: &str, compiled: &CompiledQuery) -> bool {
-    if let Some(needle) = &compiled.substring
-        && path.to_lowercase().contains(needle.as_str())
-    {
-        return true;
-    }
-    if let Some(re) = &compiled.regex
-        && re.is_match(path)
-    {
-        return true;
-    }
-    false
-}
-
 /// Evaluate one property predicate against the parsed frontmatter.
 fn eval_filter(props: &serde_json::Value, filter: &PropertyFilter) -> bool {
     let value = props.get(&filter.key);
@@ -727,20 +687,6 @@ fn mtime_to_nanos(mtime: SystemTime) -> u64 {
 /// The inverse of [`mtime_to_nanos`].
 fn nanos_to_mtime(nanos: u64) -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_nanos(nanos)
-}
-
-/// Truncate to at most `max` bytes on a char boundary, adding an ellipsis.
-fn truncate(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        return s.to_string();
-    }
-    let mut end = max;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut out = s[..end].to_string();
-    out.push('…');
-    out
 }
 
 #[cfg(test)]
