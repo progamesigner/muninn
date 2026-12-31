@@ -697,7 +697,12 @@ fn write_batch(
                 crate::storage::content_version(bytes) == format!("sha256:{}", doc.revision),
                 "revision mismatch"
             );
-            replace(&root.join(&doc.path), bytes, *modified)?;
+            let path = root.join(&doc.path);
+            // The notes that made this name a folder are gone, but the folder stays.
+            if path.is_dir() {
+                fs::remove_dir_all(&path)?;
+            }
+            replace(&path, bytes, *modified)?;
         }
         Ok(())
     };
@@ -935,6 +940,8 @@ mod tests {
                 )
             })
             .collect();
+        // A folder of deleted notes can leave its name to a new note.
+        fs::create_dir_all(root.path().join("folder/3.md/old"))?;
         write_batch(root.path(), &docs, &bodies)?;
         for ((doc, _), body) in docs.iter().zip(&bodies) {
             assert_eq!(fs::read(root.path().join(&doc.path))?, *body);
