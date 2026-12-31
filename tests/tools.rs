@@ -2896,6 +2896,51 @@ fn batch_write_mixes_append_and_replace() {
     assert_eq!(read_clean(&tb, "Agents/@/topics/fresh.md"), "- first\n");
 }
 
+/// One entry that cannot be stored must not hide which entries were.
+#[test]
+fn batch_write_failure_reports_and_finishes_the_applied_prefix() {
+    let tmp = TempDir::new().unwrap();
+    let tb = default_tb(&tmp);
+    call(
+        &tb,
+        "write_memory_note",
+        json!({"agent":"jarvis","user":"tony","path":"Agents/@/topics/ref.md","content":"[[topics/new]]"}),
+    )
+    .unwrap();
+    let long = format!("Agents/@/topics/{}.md", "筆".repeat(80));
+    let result = call(
+        &tb,
+        "write_memory_notes",
+        json!({"agent":"jarvis","user":"tony","notes":[
+            {"path":"Agents/@/topics/new.md","content":"- one\n","append":true},
+            {"path":long,"content":"too long"},
+            {"path":"Agents/@/topics/never.md","content":"x"},
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(result.is_error, Some(true));
+    let body = result.structured_content.unwrap();
+    assert_eq!(body["code"], "io");
+    assert_eq!(body["path"], long);
+    assert_eq!(
+        body["results"],
+        json!([{"path":"Agents/@/topics/new.md","bytes_written":6}])
+    );
+    let text = serde_json::to_string(&result.content).unwrap();
+    assert!(text.contains("Agents/@/topics/new.md"), "{text}");
+    let source = std::fs::read_to_string(common::note(
+        tmp.path(),
+        "Agents/@jarvis.tony/topics/ref.md",
+    ))
+    .unwrap();
+    assert!(
+        source.contains(&common::stem(tmp.path(), "topics/new")),
+        "{source}"
+    );
+    let never = common::note(tmp.path(), "Agents/@jarvis.tony/topics/never.md");
+    assert!(!never.exists());
+}
+
 #[test]
 fn batch_write_error_codes_match_single_write() {
     // Each failing target must yield the same code from the batch tool as from

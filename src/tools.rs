@@ -1457,11 +1457,10 @@ impl Toolbox {
         // --- Phase 2: apply in request order. ---
         let mut results = Vec::with_capacity(prepared.len());
         let mut created = Vec::new();
+        let mut failed = None;
         for (path, region, physical, content, append, core_spec) in prepared {
-            if !physical.as_path().exists() {
-                created.push((results.len(), VirtualPath::new(&path)?, region));
-            }
-            let written = if append {
+            let is_new = !physical.as_path().exists();
+            let outcome = if append {
                 // The locked read-modify-write, not precomputed bytes: an
                 // external edit between the phases must not be lost.
                 self.storage.read_modify_write(&physical, |current| {
@@ -1474,10 +1473,20 @@ impl Toolbox {
                         Self::check_core_bounds(spec, &clean_combined, &combined)?;
                     }
                     Ok(combined)
-                })?
+                })
             } else {
-                self.storage.write_atomic(&physical, &content)?
+                self.storage.write_atomic(&physical, &content)
             };
+            let written = match outcome {
+                Ok(written) => written,
+                Err(error) => {
+                    failed = Some((path, error));
+                    break;
+                }
+            };
+            if is_new {
+                created.push((results.len(), VirtualPath::new(&path)?, region));
+            }
             self.recall_on_write(&scope, region, &physical);
             self.backlinks_on_write(&scope, region, &physical);
             results.push(json!({ "path": path, "bytes_written": written }));
@@ -1487,7 +1496,17 @@ impl Toolbox {
                 results[i]["pending_links"] = json!(error.code().as_str());
             }
         }
-        Ok(ok_json(json!({ "results": results })))
+        let Some((path, error)) = failed else {
+            return Ok(ok_json(json!({ "results": results })));
+        };
+        let mut result = ok_json(json!({
+            "code": error.code().as_str(),
+            "message": format!("{error}; only the entries in `results` were saved, so retry from '{path}'"),
+            "path": path,
+            "results": results,
+        }));
+        result.is_error = Some(true);
+        Ok(result)
     }
 
     fn edit_memory_note(&self, args: &JsonObject) -> Result<CallToolResult, MuninnError> {
@@ -2590,7 +2609,7 @@ fn build_tools(scheme: &Scheme, recall_enabled: bool) -> Vec<Tool> {
         ),
         tool(
             "write_memory_notes",
-            "Write 1 to 20 notes in one call, validated all-or-nothing before writes; supports cross-links within the batch. In table rows, `|` inside a `[[link]]` is stored as `\\|`. Cannot target `AGENTS.md`.",
+            "Write 1 to 20 notes in one call, validated all-or-nothing before writes; supports cross-links within the batch. If a write fails, `results` lists the entries already saved. In table rows, `|` inside a `[[link]]` is stored as `\\|`. Cannot target `AGENTS.md`.",
             merge_schema(scheme, fields_schema::<BatchWriteFields>()),
         ),
         tool(

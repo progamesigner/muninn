@@ -375,7 +375,7 @@ expression: "schemas_for(\"\")"
     }
   },
   "write_memory_notes": {
-    "description": "Write 1 to 20 notes in one call, validated all-or-nothing before writes; supports cross-links within the batch. In table rows, `|` inside a `[[link]]` is stored as `\\|`. Cannot target `AGENTS.md`. Use Agents/@/ for private notes or Agents/<channel>/ for shared notes. Reuse listed paths without IDs.",
+    "description": "Write 1 to 20 notes in one call, validated all-or-nothing before writes; supports cross-links within the batch. If a write fails, `results` lists the entries already saved. In table rows, `|` inside a `[[link]]` is stored as `\\|`. Cannot target `AGENTS.md`. Use Agents/@/ for private notes or Agents/<channel>/ for shared notes. Reuse listed paths without IDs.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
