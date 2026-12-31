@@ -1,6 +1,7 @@
 use super::{Call, Empty, Grant, MuninnServer, Peer, Role, VaultTime, config};
 use crate::MuninnError;
 use anyhow::Result;
+use clap::Parser as _;
 use rmcp::{
     ErrorData,
     model::{CallToolResult, ContentBlock, JsonObject},
@@ -204,7 +205,7 @@ impl Remote {
 }
 
 pub async fn api() -> Result<()> {
-    let cli = super::parse_cli()?;
+    let cli = super::Cli::parse();
     let scratch = tempfile::tempdir()?;
     let root = scratch.path().join("schema");
     std::fs::create_dir(&root)?;

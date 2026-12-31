@@ -17,8 +17,8 @@ for your platform. Rename it to `muninn` (`muninn.exe` on Windows) and put it on
 your PATH. On Linux and macOS, run `chmod +x muninn` first. From a checkout with Rust 1.95 or newer, run
 `cargo install --locked --path .`. You can also [run the container](docs/deployment.md).
 
-**Upgrading a v1.7 vault?** [Migrate the files and permissions](docs/deployment.md#upgrading-from-v170)
-before starting the new server. Old channel files can become readable by other users.
+**Upgrading from v1.7?** Upgrade to v1.10.15 first by following
+[its upgrade guide](https://github.com/progamesigner/muninn/blob/v1.10.15/docs/deployment.md#upgrading-from-v170).
 
 ## Save your first note
 
@@ -98,7 +98,7 @@ When you are done, stop the server with Ctrl+C. For everyday use, set
 | Load rules automatically | [Session start hooks](docs/session-context-hooks.md) |
 | Set paths, scope keys, policies and channel access | [Configuration](docs/configuration.md) |
 | Restrict which users a client can act as | [Security and trust](docs/security.md) |
-| Deploy, share locks or migrate a vault | [Deployment and upgrades](docs/deployment.md) |
+| Deploy, share locks or upgrade | [Deployment and upgrades](docs/deployment.md) |
 | Scale API and Search independently of Vault | [Distributed roles](docs/distributed.md) |
 | Trace a request or change the implementation | [Architecture, trade-offs and tests](docs/architecture.md) |
 

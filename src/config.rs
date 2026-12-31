@@ -417,8 +417,6 @@ pub struct Config {
     about = "MCP server for multi-tenant agent memory"
 )]
 pub struct Cli {
-    #[command(subcommand)]
-    pub command: Option<crate::migration::Command>,
     /// Vault root directory (overrides MUNINN_ROOT_DIR).
     #[arg(long)]
     pub root_dir: Option<PathBuf>,

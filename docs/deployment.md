@@ -1,8 +1,8 @@
 # Deploy and upgrade Muninn
 
 For a new container, start with the image below. For an existing vault, check
-[writer coordination](deployment.md#write-locks-and-upgrades) first. If the vault uses the
-v1.7 layout, [migrate it offline](#upgrading-from-v170) before starting v1.8.
+[writer coordination](deployment.md#write-locks-and-upgrades) first. If you run
+v1.7, upgrade to v1.10.15 first. Later versions cannot convert its vault layout.
 
 ## Container image
 
@@ -192,41 +192,3 @@ Cold acquisition took 4,103 ms with per-target files versus 363 ms with stripes;
 warm acquisition took 359 ms versus 323 ms. These are single-machine synthetic
 results, excluding note writes and fsync; they do not establish an end-to-end
 throughput gain on a vault or shared filesystem.
-
-## Upgrading from v1.7.0
-
-Stop all writers, including sync clients, and back up the vault. **Files left in
-the old `Channels/` directory fall under the outside policy and may become
-readable by other scopes.** Keep the old server stopped until you either finish
-the cutover or restore both source trees.
-
-Run the offline commands with the same VFS scheme as the server. The first
-command previews the conversion without creating any files. The other commands
-require fresh output paths. Keep the output and the report outside the live vault.
-
-```sh
-muninn migrate --root-dir /vault --channels-file /config/channels.json
-muninn migrate --root-dir /vault --channels-file /config/channels.json --output /staging/new
-muninn migrate-acl --input /config/channels.json --output /staging/channels.json
-```
-
-The converter reads Markdown under `Agents/` and `Channels/`, allocates an ID
-for each note, then rewrites links and verifies the staged files. It checks
-personal filenames for collisions without changing personal notes. Symlinks,
-unsupported files, ambiguous scope folders and duplicate destinations stop
-the conversion. For an old folder such as `jarvis.tony.work`, supply
-`--scope-map '{"jarvis.tony.work":{"agent":"jarvis","user":"tony.work"}}'`.
-An explicit mapping accepts unsuffixed Markdown and can include a `prefix`
-such as `legacy/import` under the selected private channel.
-
-Review `migration.json` in the staging directory. It maps old paths to new
-paths and lists unresolved references by source. Ambiguous, missing or
-inaccessible managed targets stay unchanged. Use the deployed ACL for the
-access checks. The ACL converter preserves grants and updates channel paths.
-Protect both outputs as private information.
-
-Verify the file counts, IDs, links and permissions. Move the original trees
-outside the vault, install the staged `Agents/` tree and the updated ACL,
-then start v1.8.0. Keep the report and backup outside the vault. To roll back
-before accepting writes, stop the server and restore the original trees, ACL
-and binary together. The server has no compatibility mode.

@@ -102,7 +102,6 @@ the change, then update the linked guide if a user would see a difference.
 | Versions, locks and interrupted writes | [Storage](../src/storage.rs) | `conditional_storage`, `striped_locks`, `crash_safety`, `open_files` |
 | Search and backlink startup | [Recall](../src/recall/), [backlinks](../src/backlink.rs) | `recall_eviction`, `recall_build_logs`, `backlink_build_logs` |
 | [Session rendering](session-context.md) | [Renderer](../src/session_context.rs), [templates](../src/template.rs) | `session_context` |
-| [Vault upgrades](deployment.md#upgrading-from-v170) | [Migration](../src/migration.rs) | `migrate` |
 
 For example, run `cargo test --test channels` to check access rules.
 [CI](../.github/workflows/checks.yaml) checks both default and optional features.

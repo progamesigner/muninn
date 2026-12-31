@@ -48,15 +48,6 @@ fn check<T>(request: &Request<T>, role: Role) -> Result<(), Status> {
     }
 }
 
-fn parse_cli() -> Result<Cli> {
-    let cli = Cli::parse();
-    ensure!(
-        cli.command.is_none(),
-        "use standalone for migration commands"
-    );
-    Ok(cli)
-}
-
 fn config(mut cli: Cli, root: Option<&std::path::Path>) -> Result<Config> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     if let Some(path) = root {
@@ -489,7 +480,7 @@ async fn serve(config: Config, node: Node) -> Result<()> {
 }
 
 pub async fn vault() -> Result<()> {
-    let mut config = config(parse_cli()?, None)?;
+    let mut config = config(Cli::parse(), None)?;
     config.recall.backend = RecallBackendKind::Off;
     config.recall.freshness = Duration::ZERO;
     let journal = Journal::new(config.root_dir.clone())?;
@@ -520,7 +511,7 @@ pub async fn vault() -> Result<()> {
 }
 
 pub async fn search() -> Result<()> {
-    let cli = parse_cli()?;
+    let cli = Cli::parse();
     let dir = std::path::PathBuf::from(
         std::env::var("MUNINN_SEARCH_DIR").context("set MUNINN_SEARCH_DIR")?,
     );
