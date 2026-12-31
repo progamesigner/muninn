@@ -508,7 +508,7 @@ impl Storage {
                 .filter(|_| *physical == files[0].0)
                 .unwrap_or(physical);
             let content = self.unmask(physical, source, content)?;
-            let mut temp = self.open_temp_for(physical, &|_| {})?;
+            let mut temp = self.open_temp_for(physical, source, &|_| {})?;
             temp.write_all(content.as_bytes())
                 .map_err(|e| MuninnError::io("writing temp file", &e))?;
             start_writeback(temp.as_file());
@@ -546,7 +546,7 @@ impl Storage {
         content: &str,
     ) -> Result<usize, MuninnError> {
         let content = self.unmask(physical, physical, content)?;
-        let mut temp = self.open_temp_for(physical, &|_| {})?;
+        let mut temp = self.open_temp_for(physical, physical, &|_| {})?;
         temp.write_all(content.as_bytes())
             .map_err(|e| MuninnError::io("writing temp file", &e))?;
         temp.as_file()
@@ -638,10 +638,12 @@ impl Storage {
     /// Create the parent directories and a temp file beside the target. A
     /// concurrent prune can remove a freshly created parent before the temp file
     /// exists, so a missing parent is recreated a bounded number of times.
+    /// The temp file gets the mode of `source`, or the umask's when that is absent.
     /// `before_temp` runs before each temp-file attempt (a test seam).
     fn open_temp_for(
         &self,
         physical: &PhysicalPath,
+        source: &PhysicalPath,
         before_temp: &dyn Fn(u32),
     ) -> Result<tempfile::NamedTempFile, MuninnError> {
         const ATTEMPTS: u32 = 3;
@@ -653,8 +655,26 @@ impl Storage {
         loop {
             self.mkdirs_for(physical)?;
             before_temp(attempt);
-            match tempfile::NamedTempFile::new_in(parent) {
-                Ok(temp) => return Ok(temp),
+            let mut builder = tempfile::Builder::new();
+            #[cfg(unix)]
+            let kept = match std::fs::metadata(source.as_path()) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                kept => Some(kept.map_err(|e| MuninnError::io("reading file mode", &e))?),
+            };
+            #[cfg(unix)]
+            if kept.is_none() {
+                builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+            }
+            match builder.tempfile_in(parent) {
+                Ok(temp) => {
+                    #[cfg(unix)]
+                    if let Some(kept) = kept {
+                        temp.as_file()
+                            .set_permissions(kept.permissions())
+                            .map_err(|e| MuninnError::io("setting file mode", &e))?;
+                    }
+                    return Ok(temp);
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound && attempt + 1 < ATTEMPTS => {
                     attempt += 1;
                 }
@@ -1416,6 +1436,34 @@ mod tests {
         assert!(physical.as_path().exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn new_notes_follow_the_umask_and_others_keep_their_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let s = storage(&tmp, "Agents", "", true, false);
+        let note = s.resolver.resolve("s", &vp("Agents/@/n.md")).unwrap();
+        s.write_atomic(&note, "x").unwrap();
+        tmp.child("plain").write_str("x").unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode();
+        assert_eq!(mode(note.as_path()), mode(&tmp.path().join("plain")));
+        let moved = s.resolver.resolve("s", &vp("Agents/@/x/n.md")).unwrap();
+        for kept in [0o600, 0o666] {
+            let kept = std::fs::Permissions::from_mode(kept);
+            std::fs::set_permissions(note.as_path(), kept.clone()).unwrap();
+            s.write_atomic(&note, "y").unwrap();
+            assert_eq!(mode(note.as_path()) & 0o777, kept.mode());
+            s.rename_many(&note, "y", &[(&moved, "y", None)], |_| {})
+                .unwrap();
+            assert_eq!(mode(moved.as_path()) & 0o777, kept.mode());
+            s.delete(&moved).unwrap();
+            s.write_atomic(&note, "x").unwrap();
+        }
+        // A mode that cannot be read is not a new note's: here a parent of the source is a file.
+        let odd = s.resolver.resolve("s", &vp("plain/n.md")).unwrap();
+        assert!(s.open_temp_for(&note, &odd, &|_| {}).is_err());
+    }
+
     #[test]
     fn edit_unique_succeeds_missing_and_ambiguous_fail() {
         let tmp = TempDir::new().unwrap();
@@ -1538,7 +1586,7 @@ mod tests {
             .unwrap();
         let parent = physical.as_path().parent().unwrap().to_path_buf();
         let temp = s
-            .open_temp_for(&physical, &|attempt| {
+            .open_temp_for(&physical, &physical, &|attempt| {
                 if attempt == 0 {
                     std::fs::remove_dir(&parent).unwrap();
                 }
@@ -1557,7 +1605,9 @@ mod tests {
             .unwrap();
         let parent = physical.as_path().parent().unwrap().to_path_buf();
         let err = s
-            .open_temp_for(&physical, &|_| std::fs::remove_dir(&parent).unwrap())
+            .open_temp_for(&physical, &physical, &|_| {
+                std::fs::remove_dir(&parent).unwrap()
+            })
             .unwrap_err();
         assert!(matches!(
             err,
