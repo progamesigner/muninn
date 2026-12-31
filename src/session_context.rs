@@ -120,7 +120,7 @@ Root core files support `read_memory_note`, `write_memory_note`, `edit_memory_no
 ## Subfolders and links
 
 - Place all other notes in subfolders under `{{agents_dir}}`. Only `{{agents_prefix}}diary/<YYYY-MM-DD>.md` is server-managed: use `append_diary_entry` to add timestamped entries.
-- Link notes with the shortest unambiguous `[[name]]` (or `[[dir/name]]` on collision), within a channel. Use full virtual paths across channels and prefix personal vault paths with /.
+- Link notes with the shortest unambiguous `[[name]]` (or `[[dir/name]]` on collision or when the note does not exist yet), within a channel. Use full virtual paths across channels and prefix personal vault paths with /.
 - Use `rename_memory_note` to move notes so incoming links are rewritten automatically.
 - A link may only point at a note that every reader of the linking note can read: shared notes outside `{{agents_dir}}` link only to shared notes, and cross-channel links require every source reader to have target access.
 {{channels}}";
