@@ -663,45 +663,7 @@ impl RecallEngine {
         // and each hit's `modified_at` — no filesystem stats on the query path.
         let mut mtimes: HashMap<String, SystemTime> = HashMap::new();
 
-        if include_scope {
-            self.ensure_scope_resident(&mut state, rendered_scope);
-            if let Some(idx) = state.scopes.get_mut(rendered_scope) {
-                self.refresh(idx)?;
-                idx.last_access = Instant::now();
-                if has_content {
-                    let scan = idx
-                        .backend
-                        .query(&compiled, self.config.regex_scan_byte_cap);
-                    truncated |= scan.truncated;
-                    push_normalized(&mut merged, scan.hits);
-                }
-                for meta in idx.manifest.values() {
-                    mtimes.insert(meta.clean_path.clone(), meta.source.mtime);
-                }
-            }
-        }
-        // Only the channels the caller may read are opened: a channel the caller
-        // cannot read is never touched, so its content cannot reach the results.
-        for region in regions {
-            let Region::Channel(id) = region else {
-                continue;
-            };
-            if let Some(idx) = state.channels.get_mut(id) {
-                self.refresh(idx)?;
-                if has_content {
-                    let scan = idx
-                        .backend
-                        .query(&compiled, self.config.regex_scan_byte_cap);
-                    truncated |= scan.truncated;
-                    push_normalized(&mut merged, scan.hits);
-                }
-                for meta in idx.manifest.values() {
-                    mtimes.insert(meta.clean_path.clone(), meta.source.mtime);
-                }
-            }
-        }
-        if include_shared && let Some(idx) = state.shared.as_mut() {
-            self.refresh(idx)?;
+        let mut collect = |idx: &RegionIndex| {
             if has_content {
                 let scan = idx
                     .backend
@@ -712,6 +674,30 @@ impl RecallEngine {
             for meta in idx.manifest.values() {
                 mtimes.insert(meta.clean_path.clone(), meta.source.mtime);
             }
+        };
+
+        if include_scope {
+            self.ensure_scope_resident(&mut state, rendered_scope);
+            if let Some(idx) = state.scopes.get_mut(rendered_scope) {
+                self.refresh(idx)?;
+                idx.last_access = Instant::now();
+                collect(idx);
+            }
+        }
+        // Only the channels the caller may read are opened: a channel the caller
+        // cannot read is never touched, so its content cannot reach the results.
+        for region in regions {
+            let Region::Channel(id) = region else {
+                continue;
+            };
+            if let Some(idx) = state.channels.get_mut(id) {
+                self.refresh(idx)?;
+                collect(idx);
+            }
+        }
+        if include_shared && let Some(idx) = state.shared.as_mut() {
+            self.refresh(idx)?;
+            collect(idx);
         }
         if let Some(started) = retry {
             self.finish_build(&mut state, started);
