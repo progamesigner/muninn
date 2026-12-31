@@ -163,7 +163,7 @@ pub enum MuninnError {
 
     /// An IO failure. Only the kind and a static context label are retained so no
     /// raw OS error string ever reaches the client.
-    #[error("io error while {context}")]
+    #[error("io error while {context}: {kind}")]
     Io {
         kind: std::io::ErrorKind,
         context: &'static str,
@@ -296,7 +296,7 @@ mod tests {
         assert!(!message.contains("os error 13"));
         assert!(!message.contains("/etc/shadow"));
         assert!(!message.contains("Permission denied"));
-        assert_eq!(message, "io error while reading note");
+        assert_eq!(message, "io error while reading note: permission denied");
 
         let result = err.into_tool_result();
         let rendered = serde_json::to_string(&result.structured_content).unwrap();
