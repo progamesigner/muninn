@@ -171,13 +171,17 @@ impl Cluster for Arc<Node> {
         &self,
         request: Request<Empty>,
     ) -> Result<Response<Self::SubscribeStream>, Status> {
-        use tokio_stream::{StreamExt, wrappers::WatchStream};
+        use futures_util::StreamExt;
+        use tokio_stream::wrappers::WatchStream;
         check(&request, Role::Search)?;
         // The initial wake closes the race between subscribing and requesting the first delta.
-        let stream = WatchStream::new(self.wake.subscribe()).map(|_| Ok(Empty {}));
+        let stream = WatchStream::new(self.wake.subscribe())
+            .map(|_| Ok(Empty {}))
+            .take_until(crate::transport::shutdown_signal());
         Ok(Response::new(Box::pin(stream)))
     }
-    type CampaignStream = election::Events;
+    type CampaignStream =
+        std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<Leader, Status>> + Send>>;
     async fn campaign(
         &self,
         request: Request<tonic::Streaming<Candidate>>,
@@ -187,9 +191,15 @@ impl Cluster for Arc<Node> {
             .election
             .clone()
             .ok_or_else(|| Status::failed_precondition("not Vault"))?;
-        Ok(Response::new(
-            election.campaign(request.into_inner()).await?,
-        ))
+        let mut stop = Box::pin(crate::transport::shutdown_signal());
+        let events = tokio::select! {
+            biased; // Listen for the signal before waiting for the first candidate.
+            _ = &mut stop => return Err(Status::unavailable("shutting down")),
+            events = election.campaign(request.into_inner()) => events?,
+        };
+        Ok(Response::new(Box::pin(
+            futures_util::StreamExt::take_until(events, stop),
+        )))
     }
     async fn verify(&self, request: Request<Leader>) -> Result<Response<Empty>, Status> {
         check(&request, Role::Search)?;

@@ -442,9 +442,9 @@ async fn publisher_failover_and_rejoin() {
             .env("MUNINN_VAULT_URL", &vault.url)
             .env("MUNINN_SEARCH_DIR", root.join(dir));
     }
-    let _writer = vault.start(&http).await;
+    let writer = vault.start(&http).await;
     let mut leader = first.start(&http).await;
-    let _follower = second.start(&http).await;
+    let follower = second.start(&http).await;
     let mut api = Role::new(env!("CARGO_BIN_EXE_muninn-api"), root);
     api.command
         .env("MUNINN_SEARCH_URL", &second.url)
@@ -506,6 +506,13 @@ async fn publisher_failover_and_rejoin() {
             .any(|l| l == "muninn_publisher_elections_total 2"),
         "{stats}"
     );
+    // Open subscriptions must not keep the publisher, then Vault, running after SIGTERM.
+    #[cfg(unix)]
+    for (name, mut child) in [("publisher", follower), ("Vault", writer)] {
+        unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGTERM) };
+        let exit = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+        assert!(exit.expect(name).unwrap().success());
+    }
 }
 
 mod wire {
@@ -879,7 +886,7 @@ async fn a_restarted_vault_elects_the_fastest_ready_peer_not_the_first() {
         .command
         .env("MUNINN_ROOT_DIR", &data)
         .env("MUNINN_SEARCH_PEERS", urls.join(","));
-    let _vault = vault.start(&Client::new()).await;
+    let mut running = vault.start(&Client::new()).await;
     let mut campaigns = Vec::new();
     for (url, open_micros) in urls.iter().zip([None, Some(41_000_000), Some(7_000_000)]) {
         let mut client = wire::cluster_client::ClusterClient::connect(vault.url.clone())
@@ -911,4 +918,34 @@ async fn a_restarted_vault_elects_the_fastest_ready_peer_not_the_first() {
         .unwrap()
         .unwrap();
     assert_eq!(next.url, urls[1]);
+    // SIGTERM must also end a campaign that is still waiting for its first candidate.
+    #[cfg(unix)]
+    {
+        let mut client = wire::cluster_client::ClusterClient::connect(vault.url.clone())
+            .await
+            .unwrap();
+        let (send, beats) = tokio::sync::mpsc::channel(1);
+        let beats = tokio_stream::wrappers::ReceiverStream::new(beats);
+        let late = tokio::spawn(async move { client.campaign(authorized(beats)).await });
+        sleep(Duration::from_millis(500)).await;
+        unsafe { libc::kill(running.id().unwrap() as i32, libc::SIGTERM) };
+        let url = urls[3].clone();
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(500)).await;
+            let open_micros = None;
+            while send
+                .send(wire::Candidate {
+                    url: url.clone(),
+                    open_micros,
+                })
+                .await
+                .is_ok()
+            {
+                sleep(Duration::from_millis(200)).await;
+            }
+        });
+        let exit = tokio::time::timeout(Duration::from_secs(10), running.wait()).await;
+        assert!(exit.expect("Vault still runs").unwrap().success());
+        drop(late);
+    }
 }

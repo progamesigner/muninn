@@ -1688,6 +1688,7 @@ dependencies = [
  "chrono-tz",
  "clap",
  "criterion",
+ "futures-util",
  "getrandom 0.4.4",
  "globset",
  "ignore",

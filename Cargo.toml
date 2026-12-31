@@ -21,7 +21,7 @@ name = "muninn"
 path = "src/lib.rs"
 
 [features]
-distributed = ["transport-http", "recall-tantivy", "dep:tonic", "dep:rustls", "dep:tokio-stream", "dep:tonic-prost", "dep:prost", "dep:tonic-prost-build", "dep:protoc-bin-vendored", "serde/rc"]
+distributed = ["transport-http", "recall-tantivy", "dep:tonic", "dep:rustls", "dep:tokio-stream", "dep:futures-util", "dep:tonic-prost", "dep:prost", "dep:tonic-prost-build", "dep:protoc-bin-vendored", "serde/rc"]
 default = ["transport-http"]
 transport-http = ["dep:axum", "rmcp/transport-streamable-http-server"]
 # The opt-in tantivy recall backend (BM25 ranking + frontmatter property filters).
@@ -33,6 +33,7 @@ recall-tantivy = ["dep:tantivy"]
 [dependencies]
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"], optional = true }
 tonic = { version = "0.14", features = ["tls-aws-lc"], optional = true }
+futures-util = { version = "0.3", default-features = false, optional = true }
 tokio-stream = { version = "0.1", features = ["net", "sync"], optional = true }
 tonic-prost = { version = "0.14", optional = true }
 prost = { version = "0.14", optional = true }
