@@ -45,7 +45,7 @@ run `muninn --root-dir /path/to/vault --print-config` with an existing directory
 | Variable | Default | Description |
 |---|---|---|
 | `MUNINN_TIMEZONE` | `UTC` | IANA timezone used to date diary entries. |
-| `MUNINN_HONOR_IGNORE_FILES` | `true` | Honour `.ignore` / `.gitignore` / `.obsidianignore` (nested, composed per-directory like `git`) for list and direct addressing. Strict boolean (`true`/`false`). |
+| `MUNINN_HONOR_IGNORE_FILES` | `true` | Honour `.ignore` / `.gitignore` / `.obsidianignore` (nested, composed per-directory like `git`; `.obsidianignore` overrides `.ignore`, which overrides `.gitignore`) for list and direct addressing. Strict boolean (`true`/`false`). |
 | `MUNINN_INCLUDE_HIDDEN` | `false` | Include dotfiles/dot-directories. Strict boolean. |
 | `MUNINN_INCLUDE_HIDDEN_GLOBS` | *(empty)* | Comma-separated gitignore-style globs (relative to the vault root) whose matches — and their whole subtree — are exempt from hidden filtering while other dotfiles stay excluded. E.g. `.obsidian/**,**/.config`. Ignore-file rules still apply unless also disabled. |
 | `MUNINN_PRUNE_EMPTY_DIRS` | `true` | Remove the parent folders that `delete_memory_note` and `rename_memory_note` leave empty, up to the vault root, agents folder, or per-scope root. Folders that still hold anything, including hidden or ignored files, are kept. Strict boolean. |

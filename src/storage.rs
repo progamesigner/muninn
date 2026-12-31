@@ -977,39 +977,24 @@ impl Storage {
             .is_ignore()
     }
 
-    /// Whether `rel` (relative to the vault root) is matched by a `.ignore`,
-    /// `.gitignore`, or `.obsidianignore` rule, assembled from the vault root
-    /// down to the file's parent directory.
+    /// Whether the walker would skip `rel` (relative to the vault root). Each ignore file applies
+    /// below its own folder, the nearest one wins, and an ignored folder hides all it holds.
     fn is_ignored(&self, rel: &Utf8Path) -> bool {
         let root = self.resolver.vault_root();
-        let mut builder = GitignoreBuilder::new(root);
-
-        // Collect ignore files from root down to the file's parent directory, so
-        // nested ignore files compose per-directory exactly like `git` (matching
-        // the walker's `WalkBuilder` behaviour).
-        let mut dir = root.to_path_buf();
-        let add_for = |b: &mut GitignoreBuilder, d: &Path| {
-            b.add(d.join(".ignore"));
-            b.add(d.join(".gitignore"));
-            b.add(d.join(".obsidianignore"));
-        };
-        add_for(&mut builder, &dir);
-        if let Some(parent) = rel.parent() {
-            for comp in parent.components() {
-                if let Utf8Component::Normal(seg) = comp {
-                    dir.push(seg);
-                    add_for(&mut builder, &dir);
-                }
-            }
-        }
-
-        let Ok(gitignore) = builder.build() else {
-            return false;
-        };
-        let abs = root.join(rel.as_str());
-        gitignore
-            .matched_path_or_any_parents(&abs, false)
-            .is_ignore()
+        let target = root.join(rel);
+        let paths: Vec<_> = target.ancestors().take_while(|p| *p != root).collect();
+        // The walker tries every file of one kind before the next kind.
+        let rules = [".obsidianignore", ".ignore", ".gitignore"].map(|name| {
+            let load = |path: &&Path| Gitignore::new(path.with_file_name(name)).0;
+            paths.iter().map(load).collect::<Vec<_>>()
+        });
+        (0..paths.len()).rev().any(|i| {
+            let nearest = |kind: &Vec<Gitignore>| {
+                let mut matches = kind[i..].iter().map(|r| r.matched(paths[i], i > 0));
+                matches.find(|m| !m.is_none()).map(|m| m.is_ignore())
+            };
+            rules.iter().find_map(nearest).unwrap_or(false)
+        })
     }
 
     fn lock_paths(
@@ -1840,6 +1825,39 @@ mod tests {
             );
             assert!(!s.is_visible(&nested), "{filename}: direct access agrees");
             assert!(s.is_visible(&outside));
+        }
+    }
+
+    /// Direct access follows the walker: a pattern stays in its folder, `.obsidianignore` beats
+    /// `.ignore` beats `.gitignore` at any depth, and an ignored folder hides all it holds.
+    #[test]
+    fn direct_access_agrees_with_listing_on_nested_ignore_files() {
+        let tmp = TempDir::new().unwrap();
+        for (path, rules) in [
+            (".gitignore", "*.wip.*.md\n/closed/\nall/*\n"),
+            (".ignore", "ig.*.md\n"),
+            (".obsidianignore", "ob.*.md\n"),
+            (
+                "Agents/@s/a/.gitignore",
+                "/top.*.md\n!keep.wip.*.md\n!ig.*.md\n",
+            ),
+            ("Agents/@s/a/.ignore", "sub/x.*.md\n!ob.*.md\n"),
+            ("Agents/@s/closed/.gitignore", "!*.md\n"),
+            ("closed/.gitignore", "!*.md\n"),
+        ] {
+            tmp.child(path).write_str(rules).unwrap();
+        }
+        let s = storage(&tmp, "Agents", "", true, false);
+        for dir in ["", "a/", "a/sub/", "a/sub/sub/", "closed/", "all/"] {
+            for name in ["top", "x", "ig", "ob", "keep.wip", "other.wip"] {
+                for root in ["Agents/@/", ""] {
+                    let path = vp(&format!("{root}{dir}{name}.md"));
+                    let physical = s.resolver.resolve("s", &path).unwrap();
+                    s.write_atomic(&physical, "x").unwrap();
+                    let listed = visible_strs(&s).contains(&path.to_string());
+                    assert_eq!(s.is_visible(&physical), listed, "{path}");
+                }
+            }
         }
     }
 

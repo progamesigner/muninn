@@ -146,8 +146,8 @@ two filters apply to listing **and** to direct read/write/edit/delete:
   The configured agents folder is exempt even if it begins with `.` (e.g.
   `MUNINN_AGENTS_DIR=.agents` stays traversable). Toggle off with
   `MUNINN_INCLUDE_HIDDEN=true`.
-- **Ignore-file filter** — `.gitignore` and `.obsidianignore` patterns are honoured
-  hierarchically (the same machinery `ripgrep` uses). Toggle off with
+- **Ignore-file filter** — `.ignore`, `.gitignore` and `.obsidianignore` patterns are
+  honoured hierarchically (the same machinery `ripgrep` uses). Toggle off with
   `MUNINN_HONOR_IGNORE_FILES=false`.
 
 Direct addressing of an excluded path returns `path_not_permitted` — **not**
